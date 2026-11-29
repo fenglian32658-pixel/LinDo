@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { DiagRuntimeSnapshot } from "./types";
 
-export const DESKTOP_APP_VERSION = "1.1.15";
+export const DESKTOP_APP_VERSION = "1.1.16";
 
 export type DiagCategory = "NETWORK" | "AUTH" | "ERROR" | "SYSTEM";
 export type DiagLevel = "INFO" | "WARN" | "ERROR";
@@ -41,7 +41,7 @@ const SENSITIVE_PATTERNS: Array<[RegExp, string]> = [
 export function redactDiagText(raw: string): string {
   if (!raw) return "";
   let out = raw;
-  out = out.replace(/(?:lindo|lindo-v2):\/\/\/?qr-login\?[^\s"']+/gi, (match) =>
+  out = out.replace(/lindo:\/\/\/?qr-login\?[^\s"']+/gi, (match) =>
     match.replace(/([?&](?:k|o)=)([^&#\s"']+)/gi, "$1<REDACTED>")
   );
   for (const [re, rep] of SENSITIVE_PATTERNS) {
