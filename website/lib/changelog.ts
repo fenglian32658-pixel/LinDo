@@ -7,6 +7,15 @@ export type Release = {
 
 export const CHANGELOG: Release[] = [
   {
+    date: "2026-11-30",
+    version: "v1.1.17",
+    items: [
+      "优化 Android 同源请求通道初始化：由本地内存合成同源空白桥接页替代联网加载 /about，消除开启 VPN 或弱网握手阶段的 8s~16s 空转等待。",
+      "收敛智能网络路由与连接回收：开启 VPN 或系统代理时直接走系统网络（关闭本地 ECH 接管），未开启时走本地 ECH 直连，移除切后台恢复、VPN 下基站切换与单次超时后的冗余 WebView 重建。",
+      "修复安全验证提前收起窗口的问题：移除按中间态 Cookie 轮询提前中断加载的逻辑，等待 /challenge 提交并落地源站响应后再完成放行。",
+    ],
+  },
+  {
     date: "2026-11-29",
     version: "v1.1.16",
     items: [
