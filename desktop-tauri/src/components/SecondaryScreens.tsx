@@ -4365,62 +4365,31 @@ export const ProfileSettingsView: React.FC<{
           {/* 5. 通用 */}
           <div className="lindo-hairline-b">
             <GroupHeader title="通用" />
-            {echStatus?.supported &&
-              (() => {
-                const rawMode = preferences.echRoutingMode;
-                const normalizedEchMode: EchRoutingModePref =
-                  rawMode === "ech_priority" || rawMode === "direct_only"
-                    ? "ech_priority"
-                    : rawMode === "system_default"
-                      ? "system_default"
-                      : "smart_auto";
-                const echModeTitle =
-                  normalizedEchMode === "ech_priority"
-                    ? "直连优先"
-                    : normalizedEchMode === "system_default"
-                      ? "系统默认"
-                      : "智能推荐";
-                const echModeDesc =
-                  normalizedEchMode === "ech_priority"
-                    ? "优先使用内置 DoH + TLS 1.3 ECH 直连绕过系统代理；若遇到全局 TUN 接管默认路由则自动安全回退至 VPN 通道。切换后立即生效，无需重启应用。"
-                    : normalizedEchMode === "system_default"
-                      ? "完全关闭内置 ECH 网关，所有请求交由操作系统默认网络或代理处理。切换后立即生效，无需重启应用。"
-                      : "未开代理/VPN 时自动启用原生 DoH + TLS 1.3 ECH 直连；检测到系统代理或 VPN 时自动无缝让行代理通道，切换后立即生效，无需重启应用。";
-                return (
-                  <ExpandableSetting
-                    icon={<LinDoIcons.Globe size={19} />}
-                    title="网络加速 (ECH)"
-                    value={echModeTitle}
-                    expanded={expandedRow === "ech"}
-                    onToggle={() => {
-                      const next = expandedRow === "ech" ? null : "ech";
-                      setExpandedRow(next);
-                      if (next === "ech") onRefreshEchStatus?.();
-                    }}
-                  >
-                    <SettingsSegmentedChoices
-                      options={[
-                        { key: "smart_auto" as const, label: "智能推荐" },
-                        { key: "ech_priority" as const, label: "直连优先" },
-                        { key: "system_default" as const, label: "系统默认" },
-                      ]}
-                      selected={normalizedEchMode}
-                      onSelect={(next) =>
-                        onUpdatePreferences({ ...preferences, echRoutingMode: next })
-                      }
-                    />
-                    <div
-                      className="px-1 pt-2.5 pb-1 text-[12px] leading-[1.55]"
-                      style={{ color: "var(--ink-tertiary)" }}
-                    >
-                      <div>{echModeDesc}</div>
-                      <div className="mt-1">
-                        当前状态：{echStatus.statusSubtitle || "正在检测网络环境…"}
-                      </div>
-                    </div>
-                  </ExpandableSetting>
-                );
-              })()}
+            {echStatus?.supported && (
+              <ExpandableSetting
+                icon={<LinDoIcons.Globe size={19} />}
+                title="网络加速 (ECH)"
+                value="智能推荐"
+                expanded={expandedRow === "ech"}
+                onToggle={() => {
+                  const next = expandedRow === "ech" ? null : "ech";
+                  setExpandedRow(next);
+                  if (next === "ech") onRefreshEchStatus?.();
+                }}
+              >
+                <div
+                  className="px-1 pt-1.5 pb-1 text-[12px] leading-[1.55]"
+                  style={{ color: "var(--ink-tertiary)" }}
+                >
+                  <div>
+                    未开代理/VPN 时自动启用原生 DoH + TLS 1.3 ECH 直连；检测到系统代理或 VPN 时自动无缝让行代理通道。
+                  </div>
+                  <div className="mt-1">
+                    当前状态：{echStatus.statusSubtitle || "正在检测网络环境…"}
+                  </div>
+                </div>
+              </ExpandableSetting>
+            )}
             <SettingRow
               icon={<LinDoIcons.ShieldCheck size={19} />}
               title="站点安全验证"

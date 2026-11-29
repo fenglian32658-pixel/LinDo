@@ -116,7 +116,6 @@ fn register_linux_url_protocols_once() {
                         "lindo-url-handler.desktop",
                         "x-scheme-handler/discourse",
                         "x-scheme-handler/lindo",
-                        "x-scheme-handler/lindo-v2",
                     ])
                     .status();
                 let _ = std::process::Command::new("update-desktop-database")
@@ -156,7 +155,7 @@ fn is_forum_host(host: Option<&str>) -> bool {
 }
 
 fn is_auth_redirect_scheme(url: &Url) -> bool {
-    matches!(url.scheme(), "discourse" | "lindo" | "lindo-v2")
+    matches!(url.scheme(), "discourse" | "lindo")
 }
 
 fn apply_proxy_and_certs_on_inner(inner: &webkit2gtk::WebView, port: u16) {

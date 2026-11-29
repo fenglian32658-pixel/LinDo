@@ -59,7 +59,7 @@ class CloudflareAlignmentRegressionTest {
         assertNull(CfClearanceAuthority.challenged)
         assertEquals("fresh_cf_v2", CfClearanceAuthority.incumbent)
 
-        // v2 Pure Incumbent Stickiness (v2 invariant): verified rotation clears `challenged`
+        // v2 Pure Incumbent Stickiness: verified rotation clears `challenged`
         // and NEVER permanently blacklists prior values, while active `noteChallenged("fresh_cf_v2")` still opens rotation!
         assertFalse(CfClearanceAuthority.isChallenged("live_cf_v1"))
         CfClearanceAuthority.noteChallenged("fresh_cf_v2")

@@ -2104,23 +2104,15 @@ internal fun LinDoApp(
         topicDetailUiCache.clear()
     }
 
-    fun blockedByChallengeLoopGuard(): Boolean {
-        if (!do_.linux.lindo.core.network.ChallengeLoopGuard.ENABLED) return false
-        val remain = do_.linux.lindo.core.network.NetworkPolicyEngine.challengeLoopGuard.backoffRemainMs()
-        if (remain <= 0L) return false
-        do_.linux.lindo.core.network.NetworkPolicyEngine.updateVerifyAttentionNeeded(false)
-        PlatformSessionRecovery.verifyPillVisible = false
-        verificationFeedbackNotice = do_.linux.lindo.core.network.ChallengeLoopGuard.backoffMessage(remain)
-        return true
-    }
-
     fun openManualSiteVerifyFromSettings() {
         if (isVerificationModalOpen() || openingVerifyModal) return
-        if (blockedByChallengeLoopGuard()) return
         if (handleConnectionAction()) return
         rootFocusManager.clearFocus(force = true)
         rootKeyboardController?.hide()
         guestLoginPrompt = null
+        // 用户主动点验证时立即清除自动冷却，永远允许打开 `/challenge`
+        do_.linux.lindo.core.network.NetworkPolicyEngine.verifyCoordinator.clearCooldownForManualVerify()
+        LinuxDoRepository.clearChallengeCooldown()
         scope.launch { LinuxDoRepository.prepareForManualRecovery() }
         do_.linux.lindo.core.network.NetworkPolicyEngine.clearUserDismissedVerify()
         do_.linux.lindo.core.network.NetworkPolicyEngine.updateVerifyAttentionNeeded(false)
@@ -2152,7 +2144,14 @@ internal fun LinDoApp(
         val trimmed = url.trim()
         val isExplicitVerifyTarget = trimmed.endsWith("#lindo-verify", ignoreCase = true)
         val isSiteRecovery = trimmed.trimEnd('/').equals("https://linux.do", ignoreCase = true)
-        if ((isExplicitVerifyTarget || isSiteRecovery) && (isVerificationModalOpen() || openingVerifyModal || blockedByChallengeLoopGuard() || handleConnectionAction())) return
+        if ((isExplicitVerifyTarget || isSiteRecovery) && (isVerificationModalOpen() || openingVerifyModal || handleConnectionAction())) return
+        if (isExplicitVerifyTarget || isSiteRecovery) {
+            do_.linux.lindo.core.network.NetworkPolicyEngine.verifyCoordinator.clearCooldownForManualVerify()
+            LinuxDoRepository.clearChallengeCooldown()
+            do_.linux.lindo.core.network.NetworkPolicyEngine.clearUserDismissedVerify()
+            do_.linux.lindo.core.network.NetworkPolicyEngine.updateVerifyAttentionNeeded(false)
+            PlatformSessionRecovery.verifyPillVisible = false
+        }
         if (isExplicitVerifyTarget) {
             // 统一将所有站点验证入口路由至轻量 /challenge 端点（Cloudflare WAF 必拦截签发读写级 cf_clearance，且通过后仅落入轻量 404 而非重型主站或 Rails Oops）
             pendingVerifyTargetUrl = "https://linux.do/challenge#lindo-verify"
@@ -2821,9 +2820,7 @@ internal fun LinDoApp(
     DisposableEffect(hasEmbeddedWebLogin) {
         PlatformSessionRecovery.openEmbeddedVerifyModal = { onResult ->
             val target = "https://linux.do/challenge#lindo-verify"
-            if ((do_.linux.lindo.core.network.ChallengeLoopGuard.ENABLED &&
-                    do_.linux.lindo.core.network.NetworkPolicyEngine.challengeLoopGuard.isBackingOff()) ||
-                PlatformSessionRecovery.forumConnection.stage != ForumConnectionStage.Idle ||
+            if (PlatformSessionRecovery.forumConnection.stage != ForumConnectionStage.Idle ||
                 (activeWebLoginUrl != null && activeWebLoginUrl != target)
             ) {
                 onResult(VerificationDialogResult.Unavailable)
@@ -4028,13 +4025,9 @@ internal fun LinDoApp(
                         delayedVerifyPill = false
                     }
                 }
-                val loopGuardBackoffUntil = do_.linux.lindo.core.network.NetworkPolicyEngine.challengeLoopBackoffUntilMs
-                val loopGuardBackingOff = do_.linux.lindo.core.network.ChallengeLoopGuard.ENABLED &&
-                    (loopGuardBackoffUntil > System.currentTimeMillis() ||
-                        do_.linux.lindo.core.network.NetworkPolicyEngine.challengeLoopGuard.isBackingOff())
-                val showVerifyAttentionPill = !loopGuardBackingOff && do_.linux.lindo.core.network.NetworkPolicyEngine.verifyAttentionNeeded
+                val showVerifyAttentionPill = do_.linux.lindo.core.network.NetworkPolicyEngine.verifyAttentionNeeded
                 val forumStage = PlatformSessionRecovery.forumConnection.stage
-                val showVerificationStatus = !loopGuardBackingOff && (forumStage != ForumConnectionStage.Idle || delayedVerifyPill || PlatformSessionRecovery.verifyPillVisible || showVerifyAttentionPill) && !showSiteVerifySheet && activeWebLoginUrl == null && !authCompleting
+                val showVerificationStatus = (forumStage != ForumConnectionStage.Idle || delayedVerifyPill || PlatformSessionRecovery.verifyPillVisible || showVerifyAttentionPill) && !showSiteVerifySheet && activeWebLoginUrl == null && !authCompleting
                 val activeExpiredUser = sessionExpiredBannerUser?.takeIf {
                     !isAuthorized && !showAuthSheet && activeWebLoginUrl == null && guestLoginPrompt == null
                 }
@@ -4091,8 +4084,9 @@ internal fun LinDoApp(
                                 .border(0.5.dp, palette.hairline, CircleShape)
                                 .clickable {
                                     if (isVerificationModalOpen() || openingVerifyModal) return@clickable
-                                    if (blockedByChallengeLoopGuard()) return@clickable
                                     if (handleConnectionAction()) return@clickable
+                                    do_.linux.lindo.core.network.NetworkPolicyEngine.verifyCoordinator.clearCooldownForManualVerify()
+                                    LinuxDoRepository.clearChallengeCooldown()
                                     PlatformWebLoginHost.armOneShotForceRefresh(false)
                                     do_.linux.lindo.core.network.NetworkPolicyEngine.clearUserDismissedVerify()
                                     do_.linux.lindo.core.network.NetworkPolicyEngine.updateVerifyAttentionNeeded(false)
@@ -15367,23 +15361,13 @@ internal fun CommunityProfileScreen(
                     LinDoGroupHeader(text = "网络")
 
                     if (do_.linux.lindo.core.network.EchRoutingPolicy.snapshot.supported) {
-                        val currentEchMode = do_.linux.lindo.core.network.EchRoutingPolicy.mode
                         ExpandableSetting(
                             icon = LinDoIcons.Globe,
                             title = "网络加速 (ECH)",
-                            value = currentEchMode.labelZh
+                            value = do_.linux.lindo.core.network.EchRoutingMode.SMART_AUTO.labelZh
                         ) {
-                            SettingsChoices(
-                                options = do_.linux.lindo.core.network.EchRoutingMode.entries,
-                                selected = currentEchMode,
-                                label = { it.labelZh },
-                                maxLines = 1,
-                                onSelect = { selectedMode ->
-                                    do_.linux.lindo.core.network.EchRoutingPolicy.selectMode(selectedMode)
-                                }
-                            )
                             Text(
-                                text = "${currentEchMode.descZh}\n当前状态：${do_.linux.lindo.core.network.EchRoutingPolicy.statusSubtitle()}",
+                                text = "${do_.linux.lindo.core.network.EchRoutingMode.SMART_AUTO.descZh}\n当前状态：${do_.linux.lindo.core.network.EchRoutingPolicy.statusSubtitle()}",
                                 fontSize = 11.5.sp,
                                 lineHeight = 16.5.sp,
                                 color = palette.inkTertiary,
@@ -15392,14 +15376,10 @@ internal fun CommunityProfileScreen(
                         }
                     }
 
-                    val loopGuardBackingOff = do_.linux.lindo.core.network.ChallengeLoopGuard.ENABLED &&
-                        (do_.linux.lindo.core.network.NetworkPolicyEngine.challengeLoopBackoffUntilMs > System.currentTimeMillis() ||
-                            do_.linux.lindo.core.network.NetworkPolicyEngine.challengeLoopGuard.isBackingOff())
-                    val siteVerifyAttention = !loopGuardBackingOff && (
+                    val siteVerifyAttention =
                         do_.linux.lindo.core.network.NetworkPolicyEngine.verifyAttentionNeeded ||
                             PlatformSessionRecovery.verifyPillVisible ||
                             LinuxDoRepository.isChallengeCooldownActive()
-                        )
                     val siteVerifyActive = PlatformSessionRecovery.verifying
                     var siteVerifyNowMs by remember(lastSiteVerifiedAtMs) { mutableStateOf(System.currentTimeMillis()) }
                     LaunchedEffect(lastSiteVerifiedAtMs) {

@@ -13,7 +13,7 @@ import {
 import { redactDiagText } from "../lib/diagnostics";
 
 describe("Cross-device QR login protocol & ISO/IEC 18004 codec", () => {
-  it("parses and encodes lindo:// and lindo-v2:// v2 payloads with exact mobile parity", () => {
+  it("parses and encodes lindo:// v2 payloads with exact mobile parity", () => {
     const now = 1_795_436_436_560;
     const uri = encodeQrLoginPayload("key_64_hex", "otp_64_hex", "中文昵称_lucas", 0);
     expect(isQrLoginUri(uri)).toBe(true);
@@ -30,11 +30,11 @@ describe("Cross-device QR login protocol & ISO/IEC 18004 codec", () => {
       });
     }
 
-    const alt = parseQrLoginPayload(
-      "lindo-v2://qr-login?v=2&k=alt_k&o=alt_o&u=alice&exp=1895436436560",
+    const tripleSlash = parseQrLoginPayload(
+      "lindo:///qr-login?v=2&k=alt_k&o=alt_o&u=alice&exp=1895436436560",
       now
     );
-    expect(alt.valid).toBe(true);
+    expect(tripleSlash.valid).toBe(true);
 
     const expired = parseQrLoginPayload(
       "lindo://qr-login?v=2&k=k1&o=o1&u=bob&exp=1700000000000",

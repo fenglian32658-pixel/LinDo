@@ -101,6 +101,8 @@ object EchGatewayManager {
     private var routeChangedListener: (() -> Unit)? = null
 
     private val physicalNetworks = LinkedHashMap<Long, PhysicalNetInfo>()
+    @Volatile
+    internal var testForceSystemDefault: Boolean = false
     private var currentMode: EchRoutingMode = EchRoutingMode.SMART_AUTO
     private var lastAppliedMode: EchRoutingMode? = null
     private var vpnActive: Boolean = false
@@ -150,8 +152,11 @@ object EchGatewayManager {
             return
         }
 
-        val prefs = appContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-        currentMode = EchRoutingMode.fromPref(prefs.getString(PREF_KEY_MODE, null))
+        currentMode = if (testForceSystemDefault) {
+            EchRoutingMode.SYSTEM_DEFAULT
+        } else {
+            EchRoutingMode.SMART_AUTO
+        }
 
         EchRoutingPolicy.leafVerifier = { der, host ->
             NativeEchBridge.loaded && NativeEchBridge.nativeVerifyLeafDer(der, host)

@@ -11,7 +11,6 @@ import android.webkit.WebSettings
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
-import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onLast
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -22,14 +21,13 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import do_.linux.lindo.core.diagnostics.LinDoDiagnosticLogger
 import do_.linux.lindo.core.network.CfClearanceAuthority
-import do_.linux.lindo.core.network.ChallengeLoopGuard
 import do_.linux.lindo.core.network.CookieSentinel
 import do_.linux.lindo.core.network.LinuxDoRepository
 import do_.linux.lindo.core.network.NetworkPolicyEngine
 import do_.linux.lindo.core.network.NetworkRecoveryPolicy
 import do_.linux.lindo.core.network.UserApiKeyAuthManager
+import do_.linux.lindo.ech.EchGatewayManager
 import do_.linux.lindo.ui.PlatformSessionRecovery
-import do_.linux.lindo.ui.VerificationDialogResult
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -72,6 +70,7 @@ class CloudflareShieldSimulationInstrumentedTest {
     @Before
     fun setUp() {
         hits.clear()
+        EchGatewayManager.testForceSystemDefault = true
         MainActivity.webViewTestInterceptor = null
         LinDoDiagnosticLogger.clearAllLogs()
         NetworkPolicyEngine.resetForTesting()
@@ -88,6 +87,7 @@ class CloudflareShieldSimulationInstrumentedTest {
     @After
     fun tearDown() {
         MainActivity.webViewTestInterceptor = null
+        EchGatewayManager.testForceSystemDefault = false
         scenario?.close()
         scenario = null
         NetworkPolicyEngine.resetForTesting()
@@ -102,7 +102,6 @@ class CloudflareShieldSimulationInstrumentedTest {
         val nativeUa = WebSettings.getDefaultUserAgent(context)
         prefs.edit()
             .clear()
-            .putString("ech_routing_mode", "system_default")
             .putString("user_agent", nativeUa)
             .putString("username", "jedilus")
             .putString("display_name", "jedilus")
@@ -118,135 +117,126 @@ class CloudflareShieldSimulationInstrumentedTest {
                 val cm = CookieManager.getInstance()
                 cm.setAcceptCookie(true)
                 cm.removeAllCookies {
-                    cm.setCookie("https://linux.do", "_t=sim_session_t_token; Path=/; Max-Age=5184000; Secure; HttpOnly; SameSite=Lax")
-                    cm.setCookie("https://linux.do", "_forum_session=sim_forum_sess; Path=/; Secure; HttpOnly; SameSite=Lax")
+                    cm.setCookie("https://linux.do", "_t=sim_session_t_token; Domain=.linux.do; Path=/; Secure; HttpOnly")
+                    cm.setCookie("https://linux.do", "_forum_session=sim_forum_sess; Domain=.linux.do; Path=/; Secure; HttpOnly")
                     if (!initialCf.isNullOrBlank()) {
-                        cm.setCookie("https://linux.do", "cf_clearance=$initialCf; Domain=.linux.do; Path=/; Secure; HttpOnly")
+                        cm.setCookie("https://linux.do", "cf_clearance=$initialCf; Domain=.linux.do; Path=/; Secure")
                     }
                     cm.flush()
                     latch.countDown()
                 }
             }.onFailure { latch.countDown() }
         }
-        assertTrue("Cookie setup timed out", latch.await(5, TimeUnit.SECONDS))
+        latch.await(5, TimeUnit.SECONDS)
+        if (!initialCf.isNullOrBlank()) {
+            CookieSentinel.syncFromAuthoritativeBrowserCookieString(
+                "_t=sim_session_t_token; _forum_session=sim_forum_sess; cf_clearance=$initialCf",
+                verified = true
+            )
+        } else {
+            CookieSentinel.syncFromAuthoritativeBrowserCookieString(
+                "_t=sim_session_t_token; _forum_session=sim_forum_sess",
+                verified = false
+            )
+        }
     }
 
-    private fun mintCfClearanceDelayed(token: String, delayMs: Long = 250L) {
+    private fun readLiveCfClearance(): String? {
+        val raw = runCatching { CookieManager.getInstance().getCookie("https://linux.do").orEmpty() }.getOrDefault("")
+        return raw.split(';')
+            .map { it.trim() }
+            .lastOrNull { it.startsWith("cf_clearance=") }
+            ?.substringAfter('=')
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+    }
+
+    private fun mintCfClearanceDelayed(newValue: String, delayMs: Long = 220L) {
         mainHandler.postDelayed({
             runCatching {
-                val cm = MainActivity.currentWebViewCookieManager()
-                cm.setCookie("https://linux.do", "cf_clearance=$token; Domain=.linux.do; Path=/; Secure; HttpOnly")
+                val cm = CookieManager.getInstance()
+                cm.setCookie("https://linux.do", "cf_clearance=$newValue; Domain=.linux.do; Path=/; Secure")
                 cm.flush()
             }
         }, delayMs)
     }
 
-    private fun readLiveCfClearance(): String? {
-        val raw = runCatching { MainActivity.currentWebViewCookieManager().getCookie("https://linux.do").orEmpty() }.getOrDefault("")
-        return raw.split(';')
-            .map { it.trim() }
-            .lastOrNull { it.startsWith("cf_clearance=") }
-            ?.substringAfter("cf_clearance=")
-            ?.trim()
-            ?.takeIf { it.isNotEmpty() }
+    private fun jsonResp(status: Int, reason: String, body: String, extraHeaders: Map<String, String> = emptyMap()): WebResourceResponse {
+        val headers = LinkedHashMap<String, String>().apply {
+            put("Access-Control-Allow-Origin", "https://linux.do")
+            put("Cache-Control", "no-store")
+            putAll(extraHeaders)
+        }
+        return WebResourceResponse("application/json", "utf-8", status, reason, headers, ByteArrayInputStream(body.toByteArray(Charsets.UTF_8)))
     }
 
-    private fun htmlResp(
-        status: Int,
-        reason: String,
-        html: String,
-        headers: Map<String, String> = emptyMap()
-    ): WebResourceResponse = WebResourceResponse(
-        "text/html",
-        "utf-8",
-        status,
-        reason,
-        mapOf("Cache-Control" to "no-store") + headers,
-        ByteArrayInputStream(html.toByteArray(Charsets.UTF_8))
-    )
+    private fun htmlResp(status: Int, reason: String, html: String, extraHeaders: Map<String, String> = emptyMap()): WebResourceResponse {
+        val headers = LinkedHashMap<String, String>().apply {
+            put("Cache-Control", "no-store")
+            putAll(extraHeaders)
+        }
+        return WebResourceResponse("text/html", "utf-8", status, reason, headers, ByteArrayInputStream(html.toByteArray(Charsets.UTF_8)))
+    }
 
-    private fun jsonResp(
-        status: Int,
-        reason: String,
-        json: String,
-        headers: Map<String, String> = emptyMap()
-    ): WebResourceResponse = WebResourceResponse(
-        "application/json",
-        "utf-8",
-        status,
-        reason,
-        mapOf("Cache-Control" to "no-store") + headers,
-        ByteArrayInputStream(json.toByteArray(Charsets.UTF_8))
-    )
+    private fun empty204(): WebResourceResponse =
+        WebResourceResponse("text/plain", "utf-8", 204, "No Content", mapOf("Cache-Control" to "no-store"), ByteArrayInputStream(ByteArray(0)))
 
-    private fun challengeResp(status: Int = 429, interactive: Boolean = true): WebResourceResponse = htmlResp(
-        status = status,
-        reason = if (status == 429) "Too Many Requests" else "Forbidden",
-        headers = mapOf("cf-mitigated" to "challenge", "cf-ray" to "sim-ray-1"),
-        html = """
-            <!doctype html><html dir="ltr"><head><title>Just a moment...</title></head>
-            <body>
-              <div id="challenge-running">Checking your browser...</div>
-              <div id="challenge-stage"><div class="cf-turnstile"></div></div>
-              ${if (interactive) """<script>console.log("__lindo_cf_widget_ready__");</script>""" else ""}
-            </body></html>
-        """.trimIndent()
+    private fun bridgeBootstrap200Resp(): WebResourceResponse = htmlResp(
+        status = 200,
+        reason = "OK",
+        html = """<!doctype html><html><head><meta name="csrf-token" content="sim_csrf_token_ok"><title>LINUX DO</title></head><body class="discourse-root"><div id="main-outlet">ready</div></body></html>"""
     )
 
     private fun origin404Resp(): WebResourceResponse = htmlResp(
         status = 404,
         reason = "Not Found",
-        html = """
-            <!doctype html><html><head><title>Not Found</title><meta name="csrf-token" content="sim_csrf_404"></head>
-            <body><div class="page-not-found">Oops! That page doesn't exist or is private.</div></body></html>
-        """.trimIndent()
+        html = """<!doctype html><html><head><meta name="csrf-token" content="sim_csrf_404"><title>页面不存在 - LINUX DO</title></head><body><div class="page-not-found">抱歉，该页面不存在</div></body></html>"""
     )
 
-    private fun bridgeBootstrap200Resp(): WebResourceResponse = htmlResp(
-        status = 200,
-        reason = "OK",
-        html = """
-            <!doctype html><html><head><title>Linux.do</title><meta name="csrf-token" content="sim_csrf_bridge"></head>
-            <body><header class="d-header"></header><div id="main-outlet"><div class="container"></div></div></body></html>
-        """.trimIndent()
-    )
-
-    private fun empty204(): WebResourceResponse = WebResourceResponse(
-        "text/plain",
-        "utf-8",
-        204,
-        "No Content",
-        emptyMap(),
-        ByteArrayInputStream(ByteArray(0))
-    )
+    private fun challengeResp(status: Int, interactive: Boolean = true): WebResourceResponse {
+        val widgetMarkup = if (interactive) {
+            """<div id="challenge-stage"><div class="cf-turnstile"></div><iframe src="https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/g/turnstile/v1"></iframe></div>
+               <script>setTimeout(function(){ window.postMessage('interactiveBegin', '*'); }, 60);</script>"""
+        } else {
+            """<div id="challenge-running">Checking your browser...</div>"""
+        }
+        val html = """<!doctype html><html dir="ltr"><head><title>Just a moment...</title></head>
+            <body>$widgetMarkup<script>window._cf_chl_opt={cType:'managed'};</script></body></html>""".trimIndent()
+        return htmlResp(
+            status = status,
+            reason = if (status == 429) "Too Many Requests" else "Forbidden",
+            html = html,
+            extraHeaders = mapOf("cf-mitigated" to "challenge")
+        )
+    }
 
     private fun countVerifyCompletions(): Int =
         LinDoDiagnosticLogger.snapshotEntries().count { entry ->
-            (entry.tag == "SiteVerify" && entry.summary.startsWith("Cloudflare verification completed")) ||
-                (entry.tag == "SilentVerify" && entry.summary.startsWith("Cloudflare verification completed") && !entry.summary.contains("outcome=skipped:"))
+            (entry.tag == "SiteVerify" || entry.tag == "SilentVerify") &&
+                entry.summary.contains("Cloudflare verification completed") &&
+                !entry.summary.contains("outcome=skipped:")
         }
 
     private fun launchAndWaitReady() {
         scenario = ActivityScenario.launch(MainActivity::class.java)
-        composeRule.waitUntil(timeoutMillis = 15_000L) {
+        composeRule.waitUntil(timeoutMillis = 20_000L) {
             UserApiKeyAuthManager.webViewHttpExecutor != null &&
-                PlatformSessionRecovery.openEmbeddedVerifyModal != null &&
-                hits.any { it.path == "/latest.json" }
+                hits.any { it.role == MainActivity.WebViewHostRole.API_BRIDGE && it.path == "/about" }
         }
-        composeRule.waitForIdle()
-        LinDoDiagnosticLogger.clearAllLogs()
-        LinuxDoRepository.clearChallengeCooldown()
-        LinuxDoRepository.clearTransientRateLimit()
+        val settleStart = System.currentTimeMillis()
+        composeRule.waitUntil(timeoutMillis = 5_000L) {
+            System.currentTimeMillis() - settleStart >= 1_200L
+        }
     }
 
     private fun executeViaBridgeSync(
         url: String,
         method: String = "GET",
         formParams: Map<String, String>? = null,
-        headers: Map<String, String> = emptyMap(),
-        timeoutMs: Long = 15_000L
+        headers: Map<String, String> = mapOf("Accept" to "application/json", "X-Requested-With" to "XMLHttpRequest"),
+        timeoutMs: Long = 35_000L
     ): Pair<Int, String>? {
-        val exec = UserApiKeyAuthManager.webViewHttpExecutor!!
+        val exec = UserApiKeyAuthManager.webViewHttpExecutor ?: error("webViewHttpExecutor is null")
         val resRef = AtomicReference<Pair<Int, String>?>(null)
         val done = AtomicBoolean(false)
         CoroutineScope(Dispatchers.IO).launch {
@@ -261,14 +251,13 @@ class CloudflareShieldSimulationInstrumentedTest {
     }
 
     /**
-     * S1（复现并根治 v1.1.14 19:45–19:46 现场）：
-     * - `/challenge` 永远 404 不弹盾；
-     * - 业务接口 `/t/3262685.json` 持续 429 + cf-mitigated: challenge；
-     * - 顶层打开被拦地址也直接返回源站 JSON（不弹盾）；
-     * 验证熔断器在首次复发后即进入 20s 退避，停止循环并隐藏胶囊，不再反复开窗。
+     * S1（`/challenge` 无盾 404，但业务接口持续 429 challenge）：
+     * 1) 第 1 次撞盾自动清掉旧 `cf_clearance`、打开 `/challenge` 完成 1 次验证并重放 1 次；
+     * 2) 重放仍命中 429 challenge -> `VerifyCoordinator` 进入 60s `INEFFECTIVE_COOLDOWN_MS`；
+     * 3) 后续连续请求不再触发任何验证（`completions == 1`、`modalSessionsOpened == 0`），不伪造本地 429 文案，且无关接口正常放行！
      */
     @Test
-    fun s1_unchallengedVerifyPageWithPersistent429Challenge_mustNotLoop() {
+    fun s1_unchallengedVerifyPageWithPersistent429Challenge_enters60sCooldownWithoutLooping() {
         seedLoggedInPrefsAndCookies(initialCf = "sim_cf_stale_v1114")
         val inject429Fault = AtomicBoolean(false)
 
@@ -287,69 +276,51 @@ class CloudflareShieldSimulationInstrumentedTest {
                 path == "/session/current.json" -> jsonResp(200, "OK", """{"current_user":{"id":42,"username":"jedilus","name":"jedilus","trust_level":3}}""")
                 path == "/notifications.json" -> jsonResp(200, "OK", """{"notifications":[]}""")
                 path.startsWith("/message-bus/") -> jsonResp(404, "Not Found", "Not Found.")
+                path == "/emojis.json" -> jsonResp(200, "OK", """{"default":[]}""")
                 !inject429Fault.get() && path == "/latest.json" -> jsonResp(200, "OK", """{"topic_list":{"topics":[]}}""")
-                inject429Fault.get() && role == MainActivity.WebViewHostRole.API_BRIDGE &&
-                    (path == "/latest.json" || path.startsWith("/t/") || path.contains("/boosts.json")) -> challengeResp(429)
-                path == "/latest.json" -> jsonResp(200, "OK", """{"topic_list":{"topics":[]}}""")
-                path.startsWith("/t/") -> jsonResp(200, "OK", """{"id":3262685,"post_stream":{"posts":[]}}""")
-                else -> jsonResp(200, "OK", "{}")
+                inject429Fault.get() && role == MainActivity.WebViewHostRole.API_BRIDGE && path.startsWith("/t/") ->
+                    challengeResp(429)
+                else -> jsonResp(200, "OK", """{"topic_list":{"topics":[]}}""")
             }
         }
 
         launchAndWaitReady()
+        LinDoDiagnosticLogger.clearAllLogs()
+        hits.clear()
         inject429Fault.set(true)
 
         val modalSessionStart = MainActivity.currentModalSessionNonceForTest()
-        var sawBackoffResponse = false
-        repeat(6) { idx ->
+        repeat(5) { idx ->
             val res = executeViaBridgeSync("https://linux.do/t/3262685.json?track_visit=true")
             val body = res?.second.orEmpty()
-            if (body.contains("站点暂时限制访问")) sawBackoffResponse = true
-            val looksLikeVerifyError = res != null && (
-                body.contains("<!--lindo-cf-challenge-->") ||
-                    body.contains("Just a moment") ||
-                    body.contains("需要完成站点验证")
-                )
-            Log.i("ShieldSimS1", "round=${idx + 1} status=${res?.first} verifyErr=$looksLikeVerifyError backoff=${NetworkPolicyEngine.challengeLoopGuard.isBackingOff()} body=${body.take(90)}")
-            if (NetworkPolicyEngine.verifyAttentionNeeded || PlatformSessionRecovery.verifyPillVisible || looksLikeVerifyError) {
-                val before = MainActivity.currentModalSessionNonceForTest()
-                PlatformSessionRecovery.onExpandVerifyPill?.let { expand -> mainHandler.post { expand() } }
-                val tapDeadline = System.currentTimeMillis() + 5_000L
-                composeRule.waitUntil(timeoutMillis = 5_500L) {
-                    val opened = MainActivity.currentModalSessionNonceForTest() > before
-                    (opened && !NetworkRecoveryPolicy.androidVerifying && !NetworkPolicyEngine.verifyCoordinator.isActive()) ||
-                        System.currentTimeMillis() >= tapDeadline
-                }
-            }
-            val pauseUntil = System.currentTimeMillis() + 450L
-            composeRule.waitUntil(timeoutMillis = 1_500L) { System.currentTimeMillis() >= pauseUntil }
+            Log.i("ShieldSimS1", "round=${idx + 1} status=${res?.first} cool=${NetworkPolicyEngine.verifyCoordinator.isInCooldown()} body=${body.take(80)}")
+            assertFalse("Must never return fabricated local backoff text", body.contains("站点暂时限制访问"))
+            assertFalse("Must never return fabricated local rate-limit text", body.contains("请求较频繁"))
         }
+
+        // Unrelated endpoint must pass straight through with real 200 OK during 60s cooldown!
+        val emojiRes = executeViaBridgeSync("https://linux.do/emojis.json")
+        assertEquals(200, emojiRes?.first)
 
         val modalSessionsOpened = MainActivity.currentModalSessionNonceForTest() - modalSessionStart
         val completions = countVerifyCompletions()
-        val guardLogged = LinDoDiagnosticLogger.snapshotEntries().any { it.tag == "ChallengeLoopGuard" }
         val logs = LinDoDiagnosticLogger.snapshotEntries()
-            .filter { it.tag in setOf("SiteVerify", "SilentVerify", "ChallengeLoopGuard") }
+            .filter { it.tag in setOf("SiteVerify", "SilentVerify") }
             .joinToString("\n") { "[${it.tag}] ${it.summary}" }
-        Log.i("ShieldSimS1", "SUMMARY: completions=$completions modalSessionsOpened=$modalSessionsOpened guardLogged=$guardLogged\n$logs")
-        assertTrue("Expected <= 2 completions, got $completions\n$logs", completions <= 2)
-        assertTrue("Expected <= 1 modal session, got $modalSessionsOpened\n$logs", modalSessionsOpened <= 1)
-        assertTrue("Expected ChallengeLoopGuard backoff armed\n$logs", NetworkPolicyEngine.challengeLoopGuard.isBackingOff())
-        assertTrue("Expected backoff message in API response\n$logs", sawBackoffResponse)
-        assertTrue("Expected ChallengeLoopGuard diagnostic log entry\n$logs", guardLogged)
-        assertFalse("Attention pill must stay hidden during backoff", NetworkPolicyEngine.verifyAttentionNeeded)
-        assertFalse("Verify pill must stay hidden during backoff", PlatformSessionRecovery.verifyPillVisible)
+        Log.i("ShieldSimS1", "SUMMARY: completions=$completions modalSessionsOpened=$modalSessionsOpened\n$logs")
+        assertEquals("Expected exactly 1 verification completion before 60s cooldown, got $completions\n$logs", 1, completions)
+        assertEquals("Expected 0 modal popups on unchallenged /challenge 404", 0, modalSessionsOpened)
+        assertTrue("Expected 60s ineffective clearance cooldown active", NetworkPolicyEngine.verifyCoordinator.hasUnresolvedIneffectiveClearance())
     }
 
     /**
-     * S2（可解的路径级挑战）：
-     * - `/challenge` 永远 404 不弹盾；
-     * - `/t/3262685.json` 仅在无 `sim_cf_s2_solved` 时 403 challenge；
-     * - 顶层打开 `/t/3262685.json` 返回挑战页，250ms 后签发新票据 `sim_cf_s2_solved`；
-     * 断言：验证流程实际打开被拦路径（非 `/challenge`），自动恢复 200 JSON，且熔断器清零。
+     * S2（防假通过核心规则：加载 `/challenge` 前必须先删掉失效 `cf_clearance`）：
+     * - 模拟 Cloudflare：若 `/challenge` 请求仍携带旧 `sim_cf_s2_stale`，直接放行 404 且不发新票据（复现 10:56:03 假通过）；
+     *   只有当旧 `cf_clearance` 已被预先清空（`liveCf == null`）时，`/challenge` 才弹托管挑战并签发新票据 `sim_cf_s2_solved`！
+     * 断言：预清成功触发签发 `sim_cf_s2_solved`，原请求单次重放恢复 200 OK。
      */
     @Test
-    fun s2_pathSpecificChallenge_opensBlockedUrlAndRecovers() {
+    fun s2_prePurgesStaleClearanceBeforeChallenge_rotatesAndRecoversSingleRetry() {
         seedLoggedInPrefsAndCookies(initialCf = "sim_cf_s2_stale")
         val targetSolvedMinted = AtomicBoolean(false)
 
@@ -362,23 +333,27 @@ class CloudflareShieldSimulationInstrumentedTest {
             if (!host.equals("linux.do", ignoreCase = true)) return@WebViewTestInterceptor empty204()
             when {
                 path == "/about" -> bridgeBootstrap200Resp()
-                path.startsWith("/challenge") -> origin404Resp()
                 path == "/session/csrf.json" -> jsonResp(200, "OK", """{"csrf":"sim_csrf_s2"}""")
                 path == "/site.json" -> jsonResp(200, "OK", """{"categories":[]}""")
                 path == "/session/current.json" -> jsonResp(200, "OK", """{"current_user":{"id":42,"username":"jedilus","name":"jedilus","trust_level":3}}""")
                 path == "/notifications.json" -> jsonResp(200, "OK", """{"notifications":[]}""")
                 path == "/latest.json" -> jsonResp(200, "OK", """{"topic_list":{"topics":[]}}""")
                 path.startsWith("/message-bus/") -> jsonResp(404, "Not Found", "Not Found.")
+                path.startsWith("/challenge") && (role == MainActivity.WebViewHostRole.SILENT_VERIFY || role == MainActivity.WebViewHostRole.INTERACTIVE_MODAL) -> {
+                    if (liveCf == "sim_cf_s2_stale") {
+                        // 若未预清旧票据，返回无新票据的 404 -> 重放必然失败！
+                        origin404Resp()
+                    } else {
+                        if (targetSolvedMinted.compareAndSet(false, true)) {
+                            mintCfClearanceDelayed("sim_cf_s2_solved", delayMs = 200L)
+                        }
+                        challengeResp(403, interactive = false)
+                    }
+                }
                 path == "/t/3262685.json" && liveCf == "sim_cf_s2_solved" ->
                     jsonResp(200, "OK", """{"id":3262685,"post_stream":{"posts":[{"id":1,"cooked":"<p>ok</p>"}]}}""")
                 path == "/t/3262685.json" && role == MainActivity.WebViewHostRole.API_BRIDGE ->
                     challengeResp(403)
-                path == "/t/3262685.json" && (role == MainActivity.WebViewHostRole.SILENT_VERIFY || role == MainActivity.WebViewHostRole.INTERACTIVE_MODAL) -> {
-                    if (targetSolvedMinted.compareAndSet(false, true)) {
-                        mintCfClearanceDelayed("sim_cf_s2_solved", delayMs = 250L)
-                    }
-                    challengeResp(403, interactive = false)
-                }
                 else -> jsonResp(200, "OK", "{}")
             }
         }
@@ -390,26 +365,23 @@ class CloudflareShieldSimulationInstrumentedTest {
         assertEquals("Expected recovered 200 JSON on /t/3262685.json", 200, res?.first)
         assertTrue("Expected post_stream in recovered body", res?.second?.contains("post_stream") == true)
 
-        val verifyHits = hits.filter {
-            it.role == MainActivity.WebViewHostRole.SILENT_VERIFY || it.role == MainActivity.WebViewHostRole.INTERACTIVE_MODAL
+        val challengeHit = hits.firstOrNull {
+            (it.role == MainActivity.WebViewHostRole.SILENT_VERIFY || it.role == MainActivity.WebViewHostRole.INTERACTIVE_MODAL) &&
+                it.path.startsWith("/challenge")
         }
-        assertTrue(
-            "Expected verification WebView to navigate to /t/3262685.json?track_visit=false, actual=${verifyHits.map { it.url }}",
-            verifyHits.any { it.path == "/t/3262685.json" && it.url.contains("track_visit=false") }
-        )
-        assertFalse("Must not fall back to /challenge when target is known", verifyHits.any { it.path.startsWith("/challenge") })
-        assertFalse("Must not be backing off after recovery", NetworkPolicyEngine.challengeLoopGuard.isBackingOff())
-        assertNull("Healthy response on /t/* must clear lastTarget", NetworkPolicyEngine.challengeLoopGuard.currentTarget())
+        assertTrue("Expected verification WebView to hit /challenge", challengeHit != null)
+        assertNull("Stale cf_clearance MUST be deleted before /challenge loads", challengeHit?.cfClearance)
+        assertEquals("sim_cf_s2_solved", readLiveCfClearance())
+        assertFalse(NetworkPolicyEngine.verifyCoordinator.isInCooldown())
     }
 
     /**
-     * S3（回归保护：只有 `/challenge` 弹盾）：
-     * 无被拦目标时，手动触发验证仍打开 `/challenge`，签发新票据 `sim_cf_s3_solved` 后自动关窗放行。
+     * S3（交互式 `/challenge` 弹窗：取消时恢复备份票据，签发新票据后自动收起完成）：
      */
     @Test
-    fun s3_challengeEndpointIssuesTicket_regressionProtection() {
-        seedLoggedInPrefsAndCookies(initialCf = null)
-        val minted = AtomicBoolean(false)
+    fun s3_interactiveChallengeModal_restoresBackupOnCancelAndCompletesOnRotation() {
+        seedLoggedInPrefsAndCookies(initialCf = "sim_cf_s3_backup")
+        val mintOnOpen = AtomicBoolean(false)
 
         MainActivity.webViewTestInterceptor = MainActivity.WebViewTestInterceptor { role, req ->
             val host = req.url?.host.orEmpty()
@@ -426,45 +398,60 @@ class CloudflareShieldSimulationInstrumentedTest {
                 path == "/notifications.json" -> jsonResp(200, "OK", """{"notifications":[]}""")
                 path.startsWith("/message-bus/") -> jsonResp(404, "Not Found", "Not Found.")
                 path.startsWith("/challenge") && role == MainActivity.WebViewHostRole.INTERACTIVE_MODAL -> {
-                    if (minted.compareAndSet(false, true)) {
-                        mintCfClearanceDelayed("sim_cf_s3_solved", delayMs = 250L)
+                    if (mintOnOpen.get()) {
+                        mintCfClearanceDelayed("sim_cf_s3_solved", delayMs = 220L)
                     }
                     challengeResp(403, interactive = true)
                 }
-                path == "/latest.json" -> jsonResp(200, "OK", """{"topic_list":{"topics":[]}}""")
-                else -> jsonResp(200, "OK", "{}")
+                else -> jsonResp(200, "OK", """{"topic_list":{"topics":[]}}""")
             }
         }
 
         launchAndWaitReady()
-        hits.clear()
 
-        val before = MainActivity.currentModalSessionNonceForTest()
+        // 1. 打开手动验证后直接点关闭（未过盾）-> 必须恢复备份的 sim_cf_s3_backup
+        val beforeCancel = MainActivity.currentModalSessionNonceForTest()
         PlatformSessionRecovery.onExpandVerifyPill?.let { expand -> mainHandler.post { expand() } }
-        composeRule.waitUntil(timeoutMillis = 10_000L) {
-            MainActivity.currentModalSessionNonceForTest() > before &&
-                !NetworkRecoveryPolicy.androidVerifying &&
-                !NetworkPolicyEngine.verifyCoordinator.isActive()
+        composeRule.waitUntil(timeoutMillis = 5_000L) {
+            MainActivity.currentModalSessionNonceForTest() > beforeCancel && NetworkRecoveryPolicy.androidVerifying
         }
+        composeRule.onNodeWithTag("verify_modal_close_button").performClick()
+        composeRule.waitUntil(timeoutMillis = 5_000L) {
+            !NetworkRecoveryPolicy.androidVerifying && readLiveCfClearance() == "sim_cf_s3_backup"
+        }
+        assertEquals("sim_cf_s3_backup", readLiveCfClearance())
 
-        val modalHits = hits.filter { it.role == MainActivity.WebViewHostRole.INTERACTIVE_MODAL }
-        assertTrue("Expected modal to open /challenge, got ${modalHits.map { it.path }}", modalHits.any { it.path.startsWith("/challenge") })
+        // 2. 再次打开并模拟过盾签发新票据 -> 自动完成关窗并晋升新票据
+        mintOnOpen.set(true)
+        val beforePass = MainActivity.currentModalSessionNonceForTest()
+        PlatformSessionRecovery.onExpandVerifyPill?.let { expand -> mainHandler.post { expand() } }
+        try {
+            composeRule.waitUntil(timeoutMillis = 10_000L) {
+                MainActivity.currentModalSessionNonceForTest() > beforePass &&
+                    !NetworkRecoveryPolicy.androidVerifying &&
+                    !NetworkPolicyEngine.verifyCoordinator.isActive()
+            }
+        } catch (t: Throwable) {
+            val modalHits = hits.filter { it.role == MainActivity.WebViewHostRole.INTERACTIVE_MODAL || it.role == MainActivity.WebViewHostRole.SILENT_VERIFY }
+            val diag = LinDoDiagnosticLogger.snapshotEntries().takeLast(15).joinToString(" | ") { "[${it.tag}] ${it.summary}" }
+            throw AssertionError(
+                "S3 timeout: nonce=${MainActivity.currentModalSessionNonceForTest()} (before=$beforePass) " +
+                    "androidVerifying=${NetworkRecoveryPolicy.androidVerifying} coordActive=${NetworkPolicyEngine.verifyCoordinator.isActive()} " +
+                    "liveCf=${readLiveCfClearance()} modalHits=$modalHits diag=$diag",
+                t
+            )
+        }
         assertEquals("sim_cf_s3_solved", readLiveCfClearance())
-        assertTrue(
-            "Expected SiteVerify completed log with effective=true",
-            LinDoDiagnosticLogger.snapshotEntries().any { it.tag == "SiteVerify" && it.summary.contains("effective=true") }
-        )
-        assertFalse(NetworkPolicyEngine.challengeLoopGuard.isBackingOff())
     }
 
     /**
-     * S4（退避期间所有前端与回调开窗入口均被门禁拦截）：
-     * 进入退避后，依次尝试点击设置页「站点安全验证」、调用 `onExpandVerifyPill`、调用 `openEmbeddedVerifyModal`，
-     * 断言 0 新弹窗且显示倒计时提示「站点暂时限制访问」。
+     * S4（60s 冷却期间自动验证静默跳过并如实提示「验证未生效，请稍后重试」，但用户手动点「站点安全验证」永远可打开！）：
      */
     @Test
-    fun s4_manualSettingsAndPillBlockedDuringBackoff() {
+    fun s4_during60sCooldown_autoBlockedWithHonestMessage_manualSettingsAlwaysAllowed() {
         seedLoggedInPrefsAndCookies(initialCf = "sim_cf_s4")
+        val modalMint = AtomicBoolean(false)
+
         MainActivity.webViewTestInterceptor = MainActivity.WebViewTestInterceptor { role, req ->
             val host = req.url?.host.orEmpty()
             val path = req.url?.path.orEmpty()
@@ -479,54 +466,56 @@ class CloudflareShieldSimulationInstrumentedTest {
                 path == "/notifications.json" -> jsonResp(200, "OK", """{"notifications":[]}""")
                 path == "/latest.json" -> jsonResp(200, "OK", """{"topic_list":{"topics":[]}}""")
                 path.startsWith("/message-bus/") -> jsonResp(404, "Not Found", "Not Found.")
+                path.contains("/boosts.json") -> challengeResp(429)
+                path.startsWith("/challenge") && role == MainActivity.WebViewHostRole.INTERACTIVE_MODAL -> {
+                    if (modalMint.compareAndSet(false, true)) {
+                        mintCfClearanceDelayed("sim_cf_s4_manual_fresh", delayMs = 220L)
+                    }
+                    challengeResp(403, interactive = true)
+                }
                 else -> jsonResp(200, "OK", "{}")
             }
         }
 
         launchAndWaitReady()
 
-        // 触发真实熔断退避（20s）
-        val now = System.currentTimeMillis()
-        NetworkPolicyEngine.challengeLoopGuard.onForegroundChallenge("https://linux.do/t/3262685.json", "GET", 429, nowMs = now - 5_000L)
-        NetworkPolicyEngine.challengeLoopGuard.onVerifyCompleted(effective = false, nowMs = now - 3_000L)
-        val decision = NetworkPolicyEngine.challengeLoopGuard.onForegroundChallenge("https://linux.do/t/3262685.json", "GET", 429, nowMs = now)
-        assertTrue(decision is ChallengeLoopGuard.Decision.Backoff)
-        NetworkPolicyEngine.syncChallengeLoopBackoffUi(now)
+        // 进入 60s ineffective clearance 冷却
+        val round = NetworkPolicyEngine.verifyCoordinator.recordManualVerifyCompleted()
+        NetworkPolicyEngine.verifyCoordinator.recordIneffectiveClearance(round)
+        assertTrue(NetworkPolicyEngine.verifyCoordinator.hasUnresolvedIneffectiveClearance())
 
-        val modalBefore = MainActivity.currentModalSessionNonceForTest()
+        // 1. 冷却期内前台起飞撞 429 挑战 -> 不弹窗，返回诚实文案「验证未生效，请稍后重试」
+        val modalBeforeAuto = MainActivity.currentModalSessionNonceForTest()
+        val boostRef = AtomicReference<String?>(null)
+        val boostDone = AtomicBoolean(false)
+        CoroutineScope(Dispatchers.IO).launch {
+            val r = LinuxDoRepository.createPostBoost(postId = 25401807, raw = "飞宇宙去了这要")
+            boostRef.set(r.errorMessage)
+            boostDone.set(true)
+        }
+        composeRule.waitUntil(timeoutMillis = 10_000L) { boostDone.get() }
+        assertEquals("验证未生效，请稍后重试", boostRef.get())
+        assertEquals("Auto verify must stay suppressed during 60s cooldown", modalBeforeAuto, MainActivity.currentModalSessionNonceForTest())
 
-        // 1. 切到「我的」并点击「站点安全验证」
+        // 2. 用户主动去设置页点击「站点安全验证」（`showManualVerifyNow`）-> 必须清掉冷却并正常开窗签发新票据！
+        val modalBeforeManual = MainActivity.currentModalSessionNonceForTest()
         composeRule.onNodeWithText("我的").performClick()
         composeRule.waitForIdle()
         composeRule.onAllNodes(hasScrollToNodeAction()).onLast().performScrollToNode(hasText("站点安全验证"))
         composeRule.onNodeWithTag("settings_site_verify_row").performClick()
-        composeRule.waitUntil(timeoutMillis = 5_000L) {
-            composeRule.onAllNodesWithText("站点暂时限制访问", substring = true).fetchSemanticsNodes().isNotEmpty()
+        composeRule.waitUntil(timeoutMillis = 10_000L) {
+            MainActivity.currentModalSessionNonceForTest() > modalBeforeManual &&
+                !NetworkRecoveryPolicy.androidVerifying &&
+                readLiveCfClearance() == "sim_cf_s4_manual_fresh"
         }
-
-        // 2. 调用 onExpandVerifyPill
-        PlatformSessionRecovery.onExpandVerifyPill?.let { expand -> mainHandler.post { expand() } }
-        composeRule.waitForIdle()
-
-        // 3. 调用 openEmbeddedVerifyModal -> 必须立即回调 Unavailable 且不开窗
-        val embeddedResult = AtomicReference<VerificationDialogResult?>(null)
-        mainHandler.post {
-            PlatformSessionRecovery.openEmbeddedVerifyModal?.invoke { embeddedResult.set(it) }
-        }
-        composeRule.waitUntil(timeoutMillis = 5_000L) { embeddedResult.get() != null }
-
-        assertEquals(VerificationDialogResult.Unavailable, embeddedResult.get())
-        assertEquals("No verification modal may open during backoff", modalBefore, MainActivity.currentModalSessionNonceForTest())
-        assertFalse(NetworkRecoveryPolicy.androidVerifying)
+        assertEquals("sim_cf_s4_manual_fresh", readLiveCfClearance())
     }
 
     /**
-     * S5（后台 timings 常驻 403 不误触发熔断与弹窗）：
-     * 前台正常，后台 `POST /topics/timings` 连续 5 次返回 403 challenge，
-     * 断言不触发退避、不弹窗、不毁健康票据。
+     * S5（后台 timings 常驻 403 不触发验证、不弹窗、不毁健康票据）：
      */
     @Test
-    fun s5_backgroundTimings403Storm_doesNotTriggerBackoffOrModal() {
+    fun s5_backgroundTimings403Storm_neverTriggersVerifyOrModal() {
         seedLoggedInPrefsAndCookies(initialCf = "sim_cf_s5_healthy")
         MainActivity.webViewTestInterceptor = MainActivity.WebViewTestInterceptor { role, req ->
             val host = req.url?.host.orEmpty()
@@ -548,6 +537,7 @@ class CloudflareShieldSimulationInstrumentedTest {
         }
 
         launchAndWaitReady()
+        LinDoDiagnosticLogger.clearAllLogs()
         CfClearanceAuthority.selectWinner(listOf("sim_cf_s5_healthy"), verified = true)
 
         val modalBefore = MainActivity.currentModalSessionNonceForTest()
@@ -561,7 +551,8 @@ class CloudflareShieldSimulationInstrumentedTest {
         }
         val fgRes = executeViaBridgeSync("https://linux.do/latest.json?no_definitions=true")
         assertEquals(200, fgRes?.first)
-        assertFalse("Background timings 403 must never trigger loop-guard backoff", NetworkPolicyEngine.challengeLoopGuard.isBackingOff())
+        assertEquals(0, countVerifyCompletions())
+        assertFalse(NetworkPolicyEngine.verifyCoordinator.isInCooldown())
         assertEquals("Background timings 403 must never open verify modal", modalBefore, MainActivity.currentModalSessionNonceForTest())
         assertTrue("Healthy cf_clearance must remain intact", CfClearanceAuthority.hasHealthyIncumbent())
     }

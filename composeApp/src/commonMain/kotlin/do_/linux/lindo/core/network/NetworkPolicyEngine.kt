@@ -93,7 +93,7 @@ class VerifyCoordinator {
         const val FAILURE_COOLDOWN_MS = 30_000L
         const val INEFFECTIVE_COOLDOWN_MS = 60_000L
         const val SILENT_BACKOFF_MS = 45_000L
-        const val RECENT_PASS_COALESCE_MS = 5_000L
+        const val RECENT_PASS_COALESCE_MS = 8_000L
         const val PILL_DELAY_MS = 2_000L
     }
 
@@ -134,6 +134,72 @@ class VerifyCoordinator {
             failureCountedRound = null
         }
         return unresolvedIneffectiveClearance || (cooldownIsIneffective && cooldownUntilMs > nowMs)
+    }
+
+    @Synchronized
+    fun isInCooldown(nowMs: Long = System.currentTimeMillis()): Boolean {
+        if (cooldownUntilMs > 0L && nowMs >= cooldownUntilMs) {
+            cooldownUntilMs = 0L
+            cooldownIsIneffective = false
+            unresolvedIneffectiveClearance = false
+            consecutiveFailures = 0
+            failureCountedRound = null
+            return false
+        }
+        return cooldownUntilMs > nowMs
+    }
+
+    /**
+     * 用户主动触发手动验证：立即清除自动冷却与上次通过合并窗，确保随时可打开验证。
+     */
+    @Synchronized
+    fun clearCooldownForManualVerify() {
+        consecutiveFailures = 0
+        failureCountedRound = null
+        cooldownUntilMs = 0L
+        cooldownIsIneffective = false
+        silentBackoffUntilMs = 0L
+        unresolvedIneffectiveClearance = false
+        lastPassedAtMs = 0L
+    }
+
+    /**
+     * 记录独立手动验证面板完成（非 `joinOrStart` 启动的场景）：
+     * 使紧随其后的自动重刷请求若仍撞盾，能够识别刚完成过验证并直接转入 60s `INEFFECTIVE_COOLDOWN_MS`，杜绝关窗瞬间二次弹窗。
+     */
+    @Synchronized
+    fun recordManualVerifyCompleted(nowMs: Long = System.currentTimeMillis()): Long {
+        consecutiveFailures = 0
+        failureCountedRound = null
+        cooldownUntilMs = 0L
+        cooldownIsIneffective = false
+        silentBackoffUntilMs = 0L
+        unresolvedIneffectiveClearance = false
+        if (active == null) {
+            round += 1L
+            lastPassedRound = round
+            lastPassedAtMs = nowMs
+        }
+        return lastPassedRound
+    }
+
+    /**
+     * 若当前已有验证轮次在进行中，
+     * 前台业务请求在此排队等待本轮验证结束并自动升级展示等级，避免带着旧票据并发撞盾。
+     */
+    suspend fun awaitActiveFlightIfAny(upgradeTo: VerifyPresentation? = null): VerifyOutcome? {
+        val deferred = synchronized(this) {
+            val currentFlight = active ?: return null
+            if (upgradeTo != null) {
+                val prev = currentFlight.presentation.getAndAccumulate(upgradeTo.level) { a, b -> max(a, b) }
+                if (upgradeTo.level > prev) {
+                    val upgraded = VerifyPresentation.fromLevel(upgradeTo.level)
+                    currentFlight.listeners.forEach { runCatching { it(upgraded) } }
+                }
+            }
+            currentFlight.deferred
+        }
+        return runCatching { deferred.await() }.getOrNull()
     }
 
     @Synchronized
@@ -298,7 +364,7 @@ class VerifyCoordinator {
 }
 
 /**
- * 自适应两段式 CF 429 分类器（双端统一 · 双端统一策略）：
+ * 自适应两段式 CF 429 分类器（双端统一）：
  * - 存在健康在位票据且首次突发 `429 + cf-mitigated: challenge`：先执行短冷却退让（保护健康票据不被突发速率误杀）；
  * - 12 秒窗内连续第 2 次命中，或当前无健康票据：立即判定票据失效，升级进入单飞 `VerifyCoordinator` 轮换！
  */
@@ -728,16 +794,14 @@ data class NetworkHealthSnapshot(
     val api429Total: Int,
     val mediaRatePerSec: Double,
     val media429Total: Int,
-    val csrfInCooldown: Boolean,
-    val loopGuard: String = ""
+    val csrfInCooldown: Boolean
 ) {
     fun toDiagnosticLine(): String =
-        "profile=$profileName gen=$webViewGeneration net=$networkSignature cfHealthy=$hasHealthyCfClearance cfAge=${cfClearanceAgeSecs ?: -1}s cfRot=$cfTotalRotations verifyActive=$verifyActive round=$verifyRound fail=$verifyConsecutiveFailures cool=${verifyCooldownRemainMs}ms breaker=$verifyIneffectiveBreaker apiRate=${"%.2f".format(apiRatePerSec)} api429=$api429Total mediaRate=${"%.2f".format(mediaRatePerSec)} csrfCool=$csrfInCooldown" +
-            (if (loopGuard.isNotBlank()) " loopGuard=$loopGuard" else "")
+        "profile=$profileName gen=$webViewGeneration net=$networkSignature cfHealthy=$hasHealthyCfClearance cfAge=${cfClearanceAgeSecs ?: -1}s cfRot=$cfTotalRotations verifyActive=$verifyActive round=$verifyRound fail=$verifyConsecutiveFailures cool=${verifyCooldownRemainMs}ms breaker=$verifyIneffectiveBreaker apiRate=${"%.2f".format(apiRatePerSec)} api429=$api429Total mediaRate=${"%.2f".format(mediaRatePerSec)} csrfCool=$csrfInCooldown"
 }
 
 /**
- * 波次去重式连接池黑洞检测器（遵循熔断去重与连接阶段分离原则）：
+ * 波次去重式连接池黑洞检测器（遵循熔断去重与 OkHttp 建连/读体阶段分离原则）：
  * 1. `http_fetch_body` / `*_body` 说明 TCP/TLS/QUIC 已建连且响应头已回传，绝不计入连接池黑洞；
  * 2. 同一时间窗（默认 4s）内并发超时的多条请求归并为「1 波」，杜绝单次点击并发 2 个 GET 瞬间误判黑洞；
  * 3. 仅在至少 2 个独立时间波次均发生建连阶段超时、且距上次 Profile 轮换超过 5 分钟冷却时，才允许作为最后逃生舱轮换 Profile。
@@ -1110,7 +1174,6 @@ object NetworkPolicyEngine {
     val priorityGate = PriorityGate(maxInflight = 4, maxLowInflight = 1)
     val timeoutBlackholeDetector = TimeoutBlackholeDetector()
     val backgroundChallengeTracker = BackgroundChallengeTracker()
-    val challengeLoopGuard = ChallengeLoopGuard()
 
     /** 由平台层（如 MainActivity）挂载的只读实时运行态元数据提供器：(profileName, webViewGen, netSignature) */
     @Volatile
@@ -1119,18 +1182,6 @@ object NetworkPolicyEngine {
     /** 右下角常驻轻量提醒（「需安全确认」）：在打字保护期或用户点 `×` 关闭后的免打扰期展示，点击立即打开验证面板 */
     var verifyAttentionNeeded by mutableStateOf(false)
         private set
-
-    /** Compose 可观察的熔断退避截止时间（与 [challengeLoopGuard] 同步，用于在退避期隐藏胶囊与「待验证」）。 */
-    var challengeLoopBackoffUntilMs by mutableStateOf(0L)
-        private set
-
-    fun syncChallengeLoopBackoffUi(nowMs: Long = System.currentTimeMillis()) {
-        val remain = challengeLoopGuard.backoffRemainMs(nowMs)
-        val until = if (remain > 0L) nowMs + remain else 0L
-        runUiSafeStateWrite {
-            challengeLoopBackoffUntilMs = until
-        }
-    }
 
     private val snoozeLock = Any()
     private var userDismissedUntilMs: Long = 0L
@@ -1353,8 +1404,7 @@ object NetworkPolicyEngine {
             api429Total = apiTokenBucket.total429s(),
             mediaRatePerSec = mediaTokenBucket.currentRate(),
             media429Total = mediaTokenBucket.total429s(),
-            csrfInCooldown = isCsrfInCooldown(nowMs),
-            loopGuard = challengeLoopGuard.snapshot(nowMs)
+            csrfInCooldown = isCsrfInCooldown(nowMs)
         )
     }
 
@@ -1461,8 +1511,6 @@ object NetworkPolicyEngine {
         priorityGate.resetForTesting()
         timeoutBlackholeDetector.resetForTesting()
         backgroundChallengeTracker.reset()
-        challengeLoopGuard.reset()
-        syncChallengeLoopBackoffUi()
         clearCsrfCooldown()
         clearVerifyAttentionAndSnooze()
         lastUserTypingAtMs = 0L

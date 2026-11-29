@@ -304,12 +304,6 @@ internal fun PostInlineBoostComposerPanel(
         val imeBottomPx = WindowInsets.ime.getBottom(LocalDensity.current)
 
         LaunchedEffect(Unit) {
-            if (UserApiKeyAuthManager.isAuthorized() &&
-                (!do_.linux.lindo.core.network.CfClearanceAuthority.hasHealthyIncumbent() ||
-                    do_.linux.lindo.core.network.NetworkPolicyEngine.backgroundChallengeTracker.hasUnresolvedWriteChallenges())
-            ) {
-                runCatching { UserApiKeyAuthManager.onRequestClearancePrewarm?.invoke("composer_open") }
-            }
             if (!floorActionError.isSiteVerificationError() && !PlatformSessionRecovery.verifying) {
                 delay(60L)
                 runCatching { boostFocusRequester.requestFocus() }

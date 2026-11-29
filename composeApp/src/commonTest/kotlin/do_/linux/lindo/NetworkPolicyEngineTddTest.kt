@@ -51,7 +51,7 @@ class NetworkPolicyEngineTddTest {
         CfClearanceAuthority.confirmHealthy("cf_good", t0)
         assertTrue(CfClearanceAuthority.hasHealthyIncumbent())
 
-        // Incumbent clearance rotation replay:
+        // Transient burst challenge replay:
         // cf_good briefly gets challenged once -> opens rotation, then cf_new takes over.
         CfClearanceAuthority.noteChallenged("cf_good")
         assertTrue(CfClearanceAuthority.isChallenged("cf_good"))

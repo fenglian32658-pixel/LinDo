@@ -14,7 +14,7 @@ enum class VerifyTicketOutcome {
 /**
  * `cf_clearance` v2 权威状态机（纯「在位值粘性」· 彻底废除墓碑黑名单）：
  *
- * 与 PC Rust `CfClearanceAuthority v2` 100% 同构：
+ * 与桌面端 Rust `CfClearanceAuthority v2` 100% 同构：
  * 1. **绝不维护永久墓碑黑名单**：健康票据在瞬时速率波动下可能偶然撞上 429 挑战，
  *    永久拉黑会导致后续启动/恢复反复误拒健康票据并死循环弹盾；
  * 2. 仅跟踪单一在位值 `incumbent` 与单一 `challenged`：

@@ -1,6 +1,6 @@
 /**
  * 跨端扫码登录协议编解码、ISO/IEC 18004 二维码矢量生成（v1~v20）与本地图片二维码识别器
- * 对齐移动端 `QrLoginManager.kt` 与 旧版客户端 v2 协议：
+ * 对齐移动端 `QrLoginManager.kt` v2 协议：
  * `lindo://qr-login?v=2&k=<api_key>&o=<otp>&u=<username>&exp=<unix_ms|0>`
  */
 
@@ -44,7 +44,7 @@ export function isQrLoginUri(raw: string | null | undefined): boolean {
   if (!raw) return false;
   const parsed = extractSchemeAndAction(raw);
   if (!parsed) return false;
-  return (parsed.scheme === "lindo" || parsed.scheme === "lindo-v2") && parsed.action === "qr-login";
+  return parsed.scheme === "lindo" && parsed.action === "qr-login";
 }
 
 export function encodeQrLoginPayload(
@@ -72,7 +72,7 @@ export function parseQrLoginPayload(raw: string, nowMs: number = Date.now()): Qr
   if (!parts) {
     return { valid: false, message: "无效的登录二维码" };
   }
-  if ((parts.scheme !== "lindo" && parts.scheme !== "lindo-v2") || parts.action !== "qr-login") {
+  if (parts.scheme !== "lindo" || parts.action !== "qr-login") {
     return { valid: false, message: "不是 Lindo 登录二维码" };
   }
   const params = new Map<string, string>();

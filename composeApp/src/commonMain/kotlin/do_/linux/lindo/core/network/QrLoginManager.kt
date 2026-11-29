@@ -33,9 +33,8 @@ sealed class QrParseResult {
 }
 
 /**
- * 跨设备扫码登录协议与编解码器（对齐 旧版客户端 v2 协议）：
+ * 跨设备扫码登录协议与编解码器（v2 协议）：
  * `lindo://qr-login?v=2&k=<api_key>&o=<otp>&u=<username>&exp=<unix_ms|0>`
- * - 兼容扫描 旧版客户端 生成的 `lindo-v2://qr-login?...`；
  * - 待登录端用 `o` (OTP) 兑换出 `_t` 后，立即在后台调用 `/user-api-key/revoke.json` 销毁临时 `k`。
  */
 object QrLoginManager {
@@ -73,7 +72,7 @@ object QrLoginManager {
         if (trimmed.isEmpty()) return false
         val uri = runCatching { URI(trimmed) }.getOrNull() ?: return false
         val (scheme, action) = extractSchemeAndAction(uri)
-        return scheme in setOf("lindo", "lindo-v2") && action == "qr-login"
+        return scheme == "lindo" && action == "qr-login"
     }
 
     fun parsePayload(raw: String, nowMs: Long = System.currentTimeMillis()): QrParseResult {
@@ -81,7 +80,7 @@ object QrLoginManager {
         if (trimmed.isEmpty()) return QrParseResult.Invalid("无效的登录二维码")
         val uri = runCatching { URI(trimmed) }.getOrNull() ?: return QrParseResult.Invalid("无效的登录二维码")
         val (scheme, action) = extractSchemeAndAction(uri)
-        if (scheme !in setOf("lindo", "lindo-v2") || action != "qr-login") {
+        if (scheme != "lindo" || action != "qr-login") {
             return QrParseResult.Invalid("不是 Lindo 登录二维码")
         }
         val params = LinkedHashMap<String, String>()

@@ -978,7 +978,7 @@ pub fn is_qr_login_uri(raw: &str) -> bool {
         return false;
     };
     let (scheme, action) = extract_qr_scheme_and_action(&uri);
-    matches!(scheme.as_str(), "lindo" | "lindo-v2") && action == "qr-login"
+    scheme == "lindo" && action == "qr-login"
 }
 
 pub fn parse_qr_login_uri(raw: &str, now_ms: u64) -> Result<QrLoginPayload, String> {
@@ -990,7 +990,7 @@ pub fn parse_qr_login_uri(raw: &str, now_ms: u64) -> Result<QrLoginPayload, Stri
         return Err("无效的登录二维码".to_string());
     };
     let (scheme, action) = extract_qr_scheme_and_action(&uri);
-    if !matches!(scheme.as_str(), "lindo" | "lindo-v2") || action != "qr-login" {
+    if scheme != "lindo" || action != "qr-login" {
         return Err("不是 Lindo 登录二维码".to_string());
     }
     let mut params = HashMap::new();
@@ -7708,9 +7708,7 @@ impl BridgeEngine {
         let lower_trimmed = trimmed.to_ascii_lowercase();
         if is_qr_login_uri(trimmed)
             || lower_trimmed.starts_with("lindo://qr-login")
-            || lower_trimmed.starts_with("lindo-v2://qr-login")
             || lower_trimmed.starts_with("lindo:///qr-login")
-            || lower_trimmed.starts_with("lindo-v2:///qr-login")
         {
             return self.redeem_qr_login_uri(app, trimmed, false).await;
         }
@@ -8283,7 +8281,7 @@ mod tests {
     }
 
     #[test]
-    fn qr_login_uri_codec_matches_mobile_and_v2_contract() {
+    fn qr_login_uri_codec_matches_mobile_v2_contract() {
         let now = 1_795_436_436_560u64;
         let uri = encode_qr_login_uri("api_key_abc123", "otp_xyz_789", "测试佬友_01", 0);
         assert!(is_qr_login_uri(&uri));
@@ -8294,14 +8292,13 @@ mod tests {
         assert_eq!(parsed.username, "测试佬友_01");
         assert_eq!(parsed.expires_at_epoch_ms, 0);
 
-        // Compatible with v2 and triple-slash URIs
-        let alt_uri = "lindo-v2://qr-login?v=2&k=fk_001&o=fo_002&u=alt_user&exp=1895436436560";
-        assert!(is_qr_login_uri(alt_uri));
-        let alt_parsed = parse_qr_login_uri(alt_uri, now).expect("valid compat URI");
-        assert_eq!(alt_parsed.api_key, "fk_001");
-        assert_eq!(alt_parsed.otp, "fo_002");
-        assert_eq!(alt_parsed.username, "alt_user");
-        assert_eq!(alt_parsed.expires_at_epoch_ms, 1_895_436_436_560);
+        let future_uri = "lindo://qr-login?v=2&k=lk_001&o=lo_002&u=lindo_user&exp=1895436436560";
+        assert!(is_qr_login_uri(future_uri));
+        let future_parsed = parse_qr_login_uri(future_uri, now).expect("valid lindo URI");
+        assert_eq!(future_parsed.api_key, "lk_001");
+        assert_eq!(future_parsed.otp, "lo_002");
+        assert_eq!(future_parsed.username, "lindo_user");
+        assert_eq!(future_parsed.expires_at_epoch_ms, 1_895_436_436_560);
 
         let triple_slash = "lindo:///qr-login?v=2&k=k3&o=o3&u=alice&exp=0";
         assert!(is_qr_login_uri(triple_slash));

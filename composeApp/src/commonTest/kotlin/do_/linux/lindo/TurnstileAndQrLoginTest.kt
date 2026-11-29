@@ -76,9 +76,9 @@ class TurnstileAndQrLoginTest {
         assertEquals("otp_abc/xyz", parsedLindo.payload.otp)
         assertEquals("lucas dev", parsedLindo.payload.username)
 
-        val compatUri = lindoUri.replaceFirst("lindo://", "lindo-v2://")
-        assertTrue(QrLoginManager.isQrLoginUri(compatUri))
-        assertTrue(QrLoginManager.parsePayload(compatUri, nowMs = 1_700_000_000_000L) is QrParseResult.Valid)
+        val tripleSlashUri = lindoUri.replaceFirst("lindo://", "lindo:///")
+        assertTrue(QrLoginManager.isQrLoginUri(tripleSlashUri))
+        assertTrue(QrLoginManager.parsePayload(tripleSlashUri, nowMs = 1_700_000_000_000L) is QrParseResult.Valid)
 
         assertTrue(QrLoginManager.parsePayload("lindo://qr-login?v=1&k=a&o=b&u=lucas&exp=0") is QrParseResult.Invalid)
         assertTrue(QrLoginManager.parsePayload("lindo://qr-login?v=2&o=b&u=lucas&exp=0") is QrParseResult.Invalid)

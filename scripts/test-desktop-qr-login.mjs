@@ -29,7 +29,7 @@ import {
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SRC_ROOT = path.resolve(__dirname, "../desktop-tauri/src");
 
-test("QR login URI parser & encoder match Android QrLoginManager v2 and compat v2", () => {
+test("QR login URI parser & encoder match Android QrLoginManager v2", () => {
   const now = 1_795_436_436_560;
   const uri = encodeQrLoginPayload("key_64_hex", "otp_64_hex", "中文昵称_lucas", 0);
   assert.equal(isQrLoginUri(uri), true);
@@ -44,11 +44,11 @@ test("QR login URI parser & encoder match Android QrLoginManager v2 and compat v
     expiresAtEpochMs: 0,
   });
 
-  const alt = parseQrLoginPayload(
-    "lindo-v2://qr-login?v=2&k=alt_k&o=alt_o&u=alice&exp=1895436436560",
+  const tripleSlash = parseQrLoginPayload(
+    "lindo:///qr-login?v=2&k=alt_k&o=alt_o&u=alice&exp=1895436436560",
     now
   );
-  assert.equal(alt.valid, true);
+  assert.equal(tripleSlash.valid, true);
 
   assert.deepEqual(
     parseQrLoginPayload("lindo://qr-login?v=2&k=k1&o=o1&u=bob&exp=1700000000000", now),
@@ -475,11 +475,10 @@ test("Desktop ECH 4-char labels, macOS challenge tunnel, and CF dismiss/typing U
     path.join(repoRoot, "desktop-tauri/src/components/SecondaryScreens.tsx"),
     "utf8"
   );
-  assert.ok(secondarySrc.includes('{ key: "smart_auto" as const, label: "智能推荐" }'));
-  assert.ok(secondarySrc.includes('{ key: "ech_priority" as const, label: "直连优先" }'));
-  assert.ok(secondarySrc.includes('{ key: "system_default" as const, label: "系统默认" }'));
-  assert.equal(secondarySrc.includes("智能模式（推荐）"), false);
-  assert.ok(secondarySrc.includes("切换后立即生效，无需重启应用。"));
+  assert.ok(secondarySrc.includes("智能推荐"));
+  assert.equal(secondarySrc.includes('{ key: "ech_priority" as const, label: "直连优先" }'), false);
+  assert.equal(secondarySrc.includes('{ key: "system_default" as const, label: "系统默认" }'), false);
+  assert.equal(secondarySrc.includes("切换后立即生效，无需重启应用。"), false);
 
   const macWebkitSrc = fs.readFileSync(
     path.join(repoRoot, "desktop-tauri/src-tauri/native/macos_webkit_bridge.m"),

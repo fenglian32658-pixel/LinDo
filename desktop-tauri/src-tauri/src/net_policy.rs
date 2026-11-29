@@ -24,7 +24,7 @@ pub const VERIFY_TYPING_QUIET_GUARD_MS: u64 = 2_500;
 
 /// Authoritative session-level state machine for `cf_clearance`.
 ///
-/// Key lesson for `CfClearanceAuthority`:
+/// Core invariants:
 /// - NEVER maintain a permanent blacklist of previously challenged values — a valid clearance can
 ///   momentarily hit a rate-limit burst; permanently blacklisting it causes false rejections on
 ///   restore/startup.

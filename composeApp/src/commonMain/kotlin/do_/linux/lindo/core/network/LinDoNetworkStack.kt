@@ -651,6 +651,13 @@ object UserApiKeyAuthManager {
     @Volatile
     var requireBrowserTransportOnly: Boolean = false
 
+    /**
+     * 当真实平台宿主（Android `MainActivity`）自行执行单飞过盾、单次重放与 60s 冷却时置为 `true`，
+     * 共享层不再制造本地假 429（「请求较频繁」）或 12s 全局 `challengeBlockedUntilMs` 短路，一律透传真实响应。
+     */
+    @Volatile
+    var platformHandlesChallengeAndRateLimit: Boolean = false
+
     var webViewJsonFetcher: (suspend (String) -> String?)? = null
     var webViewBinaryFetcher: (suspend (String) -> BinaryHttpPayload?)? = null
     var webViewHttpExecutor: (suspend (
@@ -1747,8 +1754,6 @@ object LinuxDoRepository {
         clearReadTopics()
         followFeedCursors.clear()
         userFollowFeedActivityCursors.clear()
-        NetworkPolicyEngine.challengeLoopGuard.reset()
-        NetworkPolicyEngine.syncChallengeLoopBackoffUi()
         synchronized(badgeCacheLock) {
             cachedUserBadgesByUsername = emptyMap()
         }
@@ -3043,10 +3048,16 @@ object LinuxDoRepository {
         val key = "${UserApiKeyAuthManager.sessionGeneration}|$method|$url|${extraHeaders.toSortedMap()}|${System.identityHashCode(clientOverride)}"
         val generation = UserApiKeyAuthManager.sessionGeneration
         NetworkRecoveryPolicy.shareRead(key) {
-            readRateLimitRecovery.read(foreground = extraHeaders["Discourse-Background"] != "true") {
+            val sendBlock: suspend () -> Pair<Int, String>? = {
                 if (generation != UserApiKeyAuthManager.sessionGeneration) throw CancellationException("Session changed while waiting")
                 executeHttpUncoalesced(url, method, formParams, extraHeaders, true, clientOverride, onPreSendFailure = onPreSendFailure)
-            }?.takeIf { preserveFailure || isSuccessfulApiResponse(it.first, it.second) }
+            }
+            val result = if (UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit) {
+                sendBlock()
+            } else {
+                readRateLimitRecovery.read(foreground = extraHeaders["Discourse-Background"] != "true", send = sendBlock)
+            }
+            result?.takeIf { preserveFailure || isSuccessfulApiResponse(it.first, it.second) }
         }
     }
 
@@ -3066,10 +3077,12 @@ object LinuxDoRepository {
         val isExplicitForegroundWrite = !isReadMethod &&
             extraHeaders["Discourse-Background"] != "true" &&
             !NetworkRecoveryPolicy.verifying
-        if (!explicitAuthExchange && !isExplicitForegroundWrite && shouldPauseForSiteVerification(url)) {
-            return@withContext if (preserveFailure) 403 to "${CF_MITIGATED_CHALLENGE_PREFIX}<html>cf-browser-verification</html>" else null
+        if (!UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit) {
+            if (!explicitAuthExchange && !isExplicitForegroundWrite && shouldPauseForSiteVerification(url)) {
+                return@withContext if (preserveFailure) 403 to "${CF_MITIGATED_CHALLENGE_PREFIX}<html>cf-browser-verification</html>" else null
+            }
+            if (NetworkRecoveryPolicy.enabled && isRateLimitedNow()) return@withContext if (preserveFailure) 429 to "{\"errors\":[\"请求较频繁，请稍后再试\"]}" else null
         }
-        if (NetworkRecoveryPolicy.enabled && isRateLimitedNow()) return@withContext if (preserveFailure) 429 to "{\"errors\":[\"请求较频繁，请稍后再试\"]}" else null
         val winningCookies = CookieSentinel.resolveWinningCookies()
         val rawT = winningCookies["_t"]?.value.orEmpty()
         val hasWebCookie = rawT.isNotBlank() && rawT != "demo_session_token"
@@ -3156,7 +3169,9 @@ object LinuxDoRepository {
                         }
                     }
                     lastWebViewDiagReason = diagReason
-                    if (diagReason in setOf("csrf_timeout", "csrf_net_err", "csrf_failed")) {
+                    if (!UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit &&
+                        diagReason in setOf("csrf_timeout", "csrf_net_err", "csrf_failed")
+                    ) {
                         NetworkPolicyEngine.noteCsrfRefreshFailed()
                     }
                     if (result == null && diagReason != null && diagReason in setOf(
@@ -3174,7 +3189,8 @@ object LinuxDoRepository {
                     ) {
                         onPreSendFailure?.invoke(diagReason)
                     }
-                    val isLocalSyntheticPause = result != null && isLocalPausedVerificationResponse(result.second)
+                    val isLocalSyntheticPause = (result != null && isLocalPausedVerificationResponse(result.second)) ||
+                        diagReason == "silent_blocked_during_verify"
                     if (!isSilentTiming && !isLocalSyntheticPause && (result == null || !isExpectedResponse(result.first, result.second))) {
                         val cfFlag = if (result != null && looksLikeCloudflareChallenge(result.second)) "challenge" else null
                         val cleanSnippet = when {
@@ -3216,24 +3232,28 @@ object LinuxDoRepository {
             if (!isReadMethod && UserApiKeyAuthManager.webViewHttpExecutor != null) {
                 val writeResult = callWebView()
                 val writeIsCfChallenge = writeResult != null && looksLikeCloudflareChallenge(writeResult.second)
-                val writeIsLoopGuardBackoff = writeResult?.first == 429 && writeResult.second.contains("站点暂时限制访问")
-                if (!isSilentTiming && !writeIsLoopGuardBackoff && writeResult?.first == 429 && !writeIsCfChallenge && (!NetworkRecoveryPolicy.enabled || !isRateLimitedNow())) noteRateLimitHit()
-                if (writeIsCfChallenge && !isLocalPausedVerificationResponse(writeResult?.second)) {
-                    if (SilentVerifyPolicy.backgroundChallengeArmsGlobalPause(!isForegroundRequest)) {
-                        noteChallengeHit()
-                    } else {
-                        noteBackgroundChallenge(method, url, writeResult.first)
+                if (!UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit) {
+                    if (!isSilentTiming && writeResult?.first == 429 && !writeIsCfChallenge && (!NetworkRecoveryPolicy.enabled || !isRateLimitedNow())) noteRateLimitHit()
+                    if (writeIsCfChallenge && !isLocalPausedVerificationResponse(writeResult?.second)) {
+                        if (SilentVerifyPolicy.backgroundChallengeArmsGlobalPause(!isForegroundRequest)) {
+                            noteChallengeHit()
+                        } else {
+                            noteBackgroundChallenge(method, url, writeResult.first)
+                        }
                     }
-                } else if (writeResult != null && isSuccessfulApiResponse(writeResult.first, writeResult.second)) {
+                }
+                if (!writeIsCfChallenge && writeResult != null && isSuccessfulApiResponse(writeResult.first, writeResult.second)) {
                     challengeBlockedUntilMs.set(0L)
                     challenge429Streak.set(0)
                     NetworkPolicyEngine.timeoutBlackholeDetector.noteHealthyResponse()
-                    NetworkPolicyEngine.verifyCoordinator.resetOnHealthyResponse()
+                    if (!isSilentTiming || !NetworkPolicyEngine.verifyCoordinator.hasUnresolvedIneffectiveClearance()) {
+                        NetworkPolicyEngine.verifyCoordinator.resetOnHealthyResponse()
+                        NetworkPolicyEngine.clearVerifyAttentionAndSnooze()
+                        CfClearanceAuthority.confirmHealthy(
+                            CookieSentinel.resolveWinningCookies(targetHost = "linux.do")["cf_clearance"]?.value
+                        )
+                    }
                     NetworkPolicyEngine.backgroundChallengeTracker.noteHealthyResponse(isWrite = true)
-                    NetworkPolicyEngine.clearVerifyAttentionAndSnooze()
-                    CfClearanceAuthority.confirmHealthy(
-                        CookieSentinel.resolveWinningCookies(targetHost = "linux.do")["cf_clearance"]?.value
-                    )
                 } else if (!isSessionProbeUrl &&
                     !NetworkPolicyEngine.isLogoutExemptFromSessionRecovery(method, url) &&
                     writeResult != null &&
@@ -3266,13 +3286,14 @@ object LinuxDoRepository {
                         }
                     }
                     val candidateIsCfChallenge = candidate != null && looksLikeCloudflareChallenge(candidate.second)
-                    val candidateIsLoopGuardBackoff = candidate?.first == 429 && candidate.second.contains("站点暂时限制访问")
-                    if (!candidateIsLoopGuardBackoff && candidate?.first == 429 && !candidateIsCfChallenge && (!NetworkRecoveryPolicy.enabled || !isRateLimitedNow())) noteRateLimitHit()
-                    if (candidateIsCfChallenge && !isLocalPausedVerificationResponse(candidate?.second)) {
-                        if (SilentVerifyPolicy.backgroundChallengeArmsGlobalPause(!isForegroundRequest)) {
-                            noteChallengeHit()
-                        } else {
-                            noteBackgroundChallenge(method, url, candidate.first)
+                    if (!UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit) {
+                        if (candidate?.first == 429 && !candidateIsCfChallenge && (!NetworkRecoveryPolicy.enabled || !isRateLimitedNow())) noteRateLimitHit()
+                        if (candidateIsCfChallenge && !isLocalPausedVerificationResponse(candidate?.second)) {
+                            if (SilentVerifyPolicy.backgroundChallengeArmsGlobalPause(!isForegroundRequest)) {
+                                noteChallengeHit()
+                            } else {
+                                noteBackgroundChallenge(method, url, candidate.first)
+                            }
                         }
                     }
                     if (candidate != null && isExpectedResponse(candidate.first, candidate.second)) {
@@ -3705,8 +3726,6 @@ object LinuxDoRepository {
             clearChallengeCooldown()
             // 新会话：清掉登录前（如切去系统浏览器授权期间）遗留的静默退避与循环熔断
             NetworkPolicyEngine.verifyCoordinator.resetOnSessionChange()
-            NetworkPolicyEngine.challengeLoopGuard.reset()
-            NetworkPolicyEngine.syncChallengeLoopBackoffUi()
             val epochBefore = UserApiKeyAuthManager.authStateNotifyEpoch
             if (currentT == previousT) {
                 val preservedApiKey = UserApiKeyAuthManager.getApiKey()
@@ -5953,6 +5972,12 @@ object LinuxDoRepository {
         val (status, body) = res
         val isCfChallenge = looksLikeCloudflareChallenge(body)
         if (isCfChallenge) {
+            if (NetworkPolicyEngine.verifyCoordinator.hasUnresolvedIneffectiveClearance()) {
+                return "验证未生效，请稍后重试"
+            }
+            if (NetworkPolicyEngine.verifyCoordinator.isInCooldown()) {
+                return "操作被安全验证拦截，请先完成验证"
+            }
             return LinDoNetworkCopy.SITE_VERIFICATION_REQUIRED.text
         }
         val trimmed = body.removePrefix(CF_MITIGATED_CHALLENGE_PREFIX).trimStart()
@@ -8498,7 +8523,7 @@ object LinuxDoRepository {
 
     /**
      * 编辑器 `@用户 / @群组` 实时搜索自动补全 (`GET /u/search/users.json?term=...&include_groups=true`)
-     * 对齐 `COMPOSE-028/029` 提及自动补全规范
+     * 对齐 Discourse `COMPOSE-028/029`
      */
     suspend fun searchMentionCandidates(term: String): List<MentionCandidate> = withContext(Dispatchers.IO) {
         val cleanTerm = term.trim().removePrefix("@")

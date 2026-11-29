@@ -1511,7 +1511,6 @@ pub fn run() {
                 if lower.starts_with("discourse://auth_redirect")
                     || lower.starts_with("lindo://auth_redirect")
                     || lower.starts_with("lindo://qr-login")
-                    || lower.starts_with("lindo-v2://qr-login")
                 {
                     let app_clone = app.clone();
                     tauri::async_runtime::spawn(async move {
@@ -1622,7 +1621,6 @@ pub fn run() {
                         let lower = arg.to_ascii_lowercase();
                         if lower.starts_with("discourse://")
                             || lower.starts_with("lindo://")
-                            || lower.starts_with("lindo-v2://")
                         {
                             let _ = eng.handle_auth_redirect(&handle, &arg).await;
                         }
@@ -1717,7 +1715,6 @@ pub fn run() {
                 let lower = raw.to_ascii_lowercase();
                 if lower.starts_with("discourse://")
                     || lower.starts_with("lindo://")
-                    || lower.starts_with("lindo-v2://")
                 {
                     let app_clone = app_handle.clone();
                     tauri::async_runtime::spawn(async move {
