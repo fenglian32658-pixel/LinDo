@@ -216,8 +216,8 @@ class EchRoutingAndVerifyFixTest {
     }
 
     @Test
-    fun smartAutoYieldsToHealthyVpnAndAutomaticallyPromotesToEchOnFakeOrDeadVpn() {
-        // Healthy VPN under SMART_AUTO yields cleanly
+    fun smartAutoStrictlyUsesSystemVpnWhenVpnActiveAndEchWhenDirect() {
+        // VPN active under SMART_AUTO -> strictly uses system VPN (never starts ECH, even if tunnel fluctuates)
         assertEquals(
             EchRouteDecision(shouldRun = false, bypassVpn = false, yielded = false),
             decideEchGatewayRoute(
@@ -228,9 +228,8 @@ class EchRoutingAndVerifyFixTest {
                 proxyTunnelUnreachable = false
             )
         )
-        // Fake/local VPN (e.g. AdGuard) with bypass allowed -> SMART_AUTO promotes to ECH + physical NIC bind
         assertEquals(
-            EchRouteDecision(shouldRun = true, bypassVpn = true, yielded = false),
+            EchRouteDecision(shouldRun = false, bypassVpn = false, yielded = false),
             decideEchGatewayRoute(
                 mode = EchRoutingMode.SMART_AUTO,
                 vpnNow = true,
@@ -239,9 +238,8 @@ class EchRoutingAndVerifyFixTest {
                 proxyTunnelUnreachable = true
             )
         )
-        // Fake/local VPN with lockdown (`canBindPhys = false`) -> SMART_AUTO still promotes to ECH over encrypted IP literals
         assertEquals(
-            EchRouteDecision(shouldRun = true, bypassVpn = false, yielded = false),
+            EchRouteDecision(shouldRun = false, bypassVpn = false, yielded = false),
             decideEchGatewayRoute(
                 mode = EchRoutingMode.SMART_AUTO,
                 vpnNow = true,
@@ -250,7 +248,18 @@ class EchRoutingAndVerifyFixTest {
                 proxyTunnelUnreachable = true
             )
         )
-        // SYSTEM_DEFAULT never activates ECH even if proxy is unreachable
+        // Direct network (no VPN/proxy) -> SMART_AUTO activates ECH direct
+        assertEquals(
+            EchRouteDecision(shouldRun = true, bypassVpn = false, yielded = false),
+            decideEchGatewayRoute(
+                mode = EchRoutingMode.SMART_AUTO,
+                vpnNow = false,
+                hasSysProxy = false,
+                canBindPhys = true,
+                proxyTunnelUnreachable = false
+            )
+        )
+        // SYSTEM_DEFAULT never activates ECH
         assertEquals(
             EchRouteDecision(shouldRun = false, bypassVpn = false, yielded = false),
             decideEchGatewayRoute(
@@ -264,7 +273,7 @@ class EchRoutingAndVerifyFixTest {
     }
 
     @Test
-    fun smartAutoYieldsWhenUpstreamFakeIpDetectedWhileEchPriorityAndUnreachableFallbackStillWork() {
+    fun smartAutoYieldsWhenUpstreamFakeIpDetectedWhileEchPriorityStillWorks() {
         // 1. Fake-IP classification (RFC 2544 198.18.0.0/15 Clash/Mihomo/Sing-box TUN range)
         assertTrue(isFakeOrTunIpv4Bytes(byteArrayOf(198.toByte(), 18, 1, 183.toByte())))
         assertTrue(isFakeOrTunIpv4Bytes(byteArrayOf(198.toByte(), 19, 255.toByte(), 254.toByte())))
@@ -281,7 +290,7 @@ class EchRoutingAndVerifyFixTest {
         assertFalse(isFakeOrTunIpv4String("104.18.10.118"))
         assertFalse(isFakeOrTunIpv4String("not-an-ip"))
 
-        // 2. SMART_AUTO yields ECH cleanly when upstream Fake-IP DNS is detected (no Android VPN/http_proxy)
+        // 2. SMART_AUTO yields ECH cleanly when upstream Fake-IP DNS is detected (strict binary routing)
         assertEquals(
             EchRouteDecision(shouldRun = false, bypassVpn = false, yielded = false),
             decideEchGatewayRoute(
@@ -293,10 +302,8 @@ class EchRoutingAndVerifyFixTest {
                 upstreamFakeIpDetected = true
             )
         )
-
-        // 3. SMART_AUTO promotes back to ECH if the upstream Fake-IP proxy tunnel is confirmed unreachable
         assertEquals(
-            EchRouteDecision(shouldRun = true, bypassVpn = false, yielded = false),
+            EchRouteDecision(shouldRun = false, bypassVpn = false, yielded = false),
             decideEchGatewayRoute(
                 mode = EchRoutingMode.SMART_AUTO,
                 vpnNow = false,

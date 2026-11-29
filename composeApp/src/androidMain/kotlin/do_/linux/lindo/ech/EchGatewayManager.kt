@@ -203,33 +203,7 @@ object EchGatewayManager {
      */
     fun isUpstreamFakeIpDetected(): Boolean = synchronized(stateLock) { upstreamFakeIpDetected }
 
-    fun noteProxyTunnelUnreachable(): Boolean {
-        if (!initialized.get() || !NativeEchBridge.loaded) return false
-        val armed = synchronized(stateLock) {
-            val hasSysProxy = isSystemHttpProxySet()
-            if (currentMode == EchRoutingMode.SMART_AUTO &&
-                (vpnActive || hasSysProxy || upstreamFakeIpDetected) &&
-                !proxyTunnelUnreachable
-            ) {
-                proxyTunnelUnreachable = true
-                true
-            } else {
-                false
-            }
-        }
-        if (armed) {
-            LinDoDiagnosticLogger.warn(
-                DiagnosticCategory.NETWORK,
-                "EchGateway",
-                "SMART_AUTO detected unreachable/local VPN tunnel; automatically promoting to ECH direct fallback"
-            )
-            reconcileExecutor.execute {
-                runCatching { reconcileInternal(forceModeRefresh = true) }
-            }
-            scheduleDelayedStatusRefresh()
-        }
-        return armed
-    }
+    fun noteProxyTunnelUnreachable(): Boolean = false
 
     fun consumeRouteStackFlip(): Boolean = routeStackFlipped.getAndSet(false)
 

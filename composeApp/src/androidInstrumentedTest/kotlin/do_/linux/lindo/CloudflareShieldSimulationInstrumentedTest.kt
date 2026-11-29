@@ -193,15 +193,20 @@ class CloudflareShieldSimulationInstrumentedTest {
         html = """<!doctype html><html><head><meta name="csrf-token" content="sim_csrf_404"><title>页面不存在 - LINUX DO</title></head><body><div class="page-not-found">抱歉，该页面不存在</div></body></html>"""
     )
 
-    private fun challengeResp(status: Int, interactive: Boolean = true): WebResourceResponse {
+    private fun challengeResp(status: Int, interactive: Boolean = true, autoSubmitAfterMs: Long? = null): WebResourceResponse {
         val widgetMarkup = if (interactive) {
             """<div id="challenge-stage"><div class="cf-turnstile"></div><iframe src="https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/g/turnstile/v1"></iframe></div>
                <script>setTimeout(function(){ window.postMessage('interactiveBegin', '*'); }, 60);</script>"""
         } else {
             """<div id="challenge-running">Checking your browser...</div>"""
         }
+        val autoNavScript = if (autoSubmitAfterMs != null) {
+            """<script>setTimeout(function(){ window.location.replace('https://linux.do/challenge'); }, $autoSubmitAfterMs);</script>"""
+        } else {
+            ""
+        }
         val html = """<!doctype html><html dir="ltr"><head><title>Just a moment...</title></head>
-            <body>$widgetMarkup<script>window._cf_chl_opt={cType:'managed'};</script></body></html>""".trimIndent()
+            <body>$widgetMarkup<script>window._cf_chl_opt={cType:'managed'};</script>$autoNavScript</body></html>""".trimIndent()
         return htmlResp(
             status = status,
             reason = if (status == 429) "Too Many Requests" else "Forbidden",
@@ -219,13 +224,13 @@ class CloudflareShieldSimulationInstrumentedTest {
 
     private fun launchAndWaitReady() {
         scenario = ActivityScenario.launch(MainActivity::class.java)
-        composeRule.waitUntil(timeoutMillis = 20_000L) {
+        composeRule.waitUntil(timeoutMillis = 15_000L) {
             UserApiKeyAuthManager.webViewHttpExecutor != null &&
-                hits.any { it.role == MainActivity.WebViewHostRole.API_BRIDGE && it.path == "/about" }
+                MainActivity.isApiWebViewReadyForTest()
         }
         val settleStart = System.currentTimeMillis()
         composeRule.waitUntil(timeoutMillis = 5_000L) {
-            System.currentTimeMillis() - settleStart >= 1_200L
+            System.currentTimeMillis() - settleStart >= 800L
         }
     }
 
@@ -340,14 +345,14 @@ class CloudflareShieldSimulationInstrumentedTest {
                 path == "/latest.json" -> jsonResp(200, "OK", """{"topic_list":{"topics":[]}}""")
                 path.startsWith("/message-bus/") -> jsonResp(404, "Not Found", "Not Found.")
                 path.startsWith("/challenge") && (role == MainActivity.WebViewHostRole.SILENT_VERIFY || role == MainActivity.WebViewHostRole.INTERACTIVE_MODAL) -> {
-                    if (liveCf == "sim_cf_s2_stale") {
-                        // 若未预清旧票据，返回无新票据的 404 -> 重放必然失败！
+                    if (liveCf == "sim_cf_s2_stale" || liveCf == "sim_cf_s2_solved") {
+                        // 若未预清旧票据返回无新票据 404；签发新票据后跳转回 /challenge 返回源站 404 完成闭环！
                         origin404Resp()
                     } else {
                         if (targetSolvedMinted.compareAndSet(false, true)) {
-                            mintCfClearanceDelayed("sim_cf_s2_solved", delayMs = 200L)
+                            mintCfClearanceDelayed("sim_cf_s2_solved", delayMs = 180L)
                         }
-                        challengeResp(403, interactive = false)
+                        challengeResp(403, interactive = false, autoSubmitAfterMs = 280L)
                     }
                 }
                 path == "/t/3262685.json" && liveCf == "sim_cf_s2_solved" ->
@@ -398,10 +403,14 @@ class CloudflareShieldSimulationInstrumentedTest {
                 path == "/notifications.json" -> jsonResp(200, "OK", """{"notifications":[]}""")
                 path.startsWith("/message-bus/") -> jsonResp(404, "Not Found", "Not Found.")
                 path.startsWith("/challenge") && role == MainActivity.WebViewHostRole.INTERACTIVE_MODAL -> {
-                    if (mintOnOpen.get()) {
-                        mintCfClearanceDelayed("sim_cf_s3_solved", delayMs = 220L)
+                    if (liveCf == "sim_cf_s3_solved") {
+                        origin404Resp()
+                    } else if (mintOnOpen.get()) {
+                        mintCfClearanceDelayed("sim_cf_s3_solved", delayMs = 180L)
+                        challengeResp(403, interactive = true, autoSubmitAfterMs = 280L)
+                    } else {
+                        challengeResp(403, interactive = true)
                     }
-                    challengeResp(403, interactive = true)
                 }
                 else -> jsonResp(200, "OK", """{"topic_list":{"topics":[]}}""")
             }
@@ -456,7 +465,8 @@ class CloudflareShieldSimulationInstrumentedTest {
             val host = req.url?.host.orEmpty()
             val path = req.url?.path.orEmpty()
             val method = req.method.orEmpty().uppercase()
-            hits.add(InterceptedHit(role, method, path, req.url.toString(), readLiveCfClearance(), req.isForMainFrame))
+            val liveCf = readLiveCfClearance()
+            hits.add(InterceptedHit(role, method, path, req.url.toString(), liveCf, req.isForMainFrame))
             if (!host.equals("linux.do", ignoreCase = true)) return@WebViewTestInterceptor empty204()
             when {
                 path == "/about" -> bridgeBootstrap200Resp()
@@ -468,10 +478,14 @@ class CloudflareShieldSimulationInstrumentedTest {
                 path.startsWith("/message-bus/") -> jsonResp(404, "Not Found", "Not Found.")
                 path.contains("/boosts.json") -> challengeResp(429)
                 path.startsWith("/challenge") && role == MainActivity.WebViewHostRole.INTERACTIVE_MODAL -> {
-                    if (modalMint.compareAndSet(false, true)) {
-                        mintCfClearanceDelayed("sim_cf_s4_manual_fresh", delayMs = 220L)
+                    if (liveCf == "sim_cf_s4_manual_fresh") {
+                        origin404Resp()
+                    } else {
+                        if (modalMint.compareAndSet(false, true)) {
+                            mintCfClearanceDelayed("sim_cf_s4_manual_fresh", delayMs = 180L)
+                        }
+                        challengeResp(403, interactive = true, autoSubmitAfterMs = 280L)
                     }
-                    challengeResp(403, interactive = true)
                 }
                 else -> jsonResp(200, "OK", "{}")
             }
@@ -521,7 +535,8 @@ class CloudflareShieldSimulationInstrumentedTest {
             val host = req.url?.host.orEmpty()
             val path = req.url?.path.orEmpty()
             val method = req.method.orEmpty().uppercase()
-            hits.add(InterceptedHit(role, method, path, req.url.toString(), readLiveCfClearance(), req.isForMainFrame))
+            val liveCf = readLiveCfClearance()
+            hits.add(InterceptedHit(role, method, path, req.url.toString(), liveCf, req.isForMainFrame))
             if (!host.equals("linux.do", ignoreCase = true)) return@WebViewTestInterceptor empty204()
             when {
                 path == "/about" -> bridgeBootstrap200Resp()
@@ -555,5 +570,72 @@ class CloudflareShieldSimulationInstrumentedTest {
         assertFalse(NetworkPolicyEngine.verifyCoordinator.isInCooldown())
         assertEquals("Background timings 403 must never open verify modal", modalBefore, MainActivity.currentModalSessionNonceForTest())
         assertTrue("Healthy cf_clearance must remain intact", CfClearanceAuthority.hasHealthyIncumbent())
+    }
+
+    /**
+     * S6（精确复现 23:12:52.915 VPN 验盾失败根因）：
+     * - Turnstile 挑战页在 `t = 80ms` 先产生中间态 Cookie `sim_cf_s6_intermediate`（此时页面仍停留在 `Just a moment...`）；
+     * - 在 `t = 480ms` 才真正提交重定向回 `/challenge`（`origin404=true`）并签发最终有效票据 `sim_cf_s6_final`；
+     * - 业务接口拒绝 `sim_cf_s6_intermediate`（返回 429 challenge），仅接受 `sim_cf_s6_final`（返回 200 OK）；
+     * 断言：
+     * 1) 绝不在中间态 Cookie 出现时提前 `stopLoading()` 关窗；
+     * 2) 严格等到 `/challenge` 主框架抵达源站 404（`origin404=true`）拿到 `sim_cf_s6_final` 后才完成，单次重放直接 200 OK，0 冷却！
+     */
+    @Test
+    fun s6_intermediateCookieDuringTurnstile_waitsForOrigin404AndNeverAbortsFinalClearance() {
+        seedLoggedInPrefsAndCookies(initialCf = "sim_cf_s6_stale")
+        val challengeStarted = AtomicBoolean(false)
+
+        MainActivity.webViewTestInterceptor = MainActivity.WebViewTestInterceptor { role, req ->
+            val host = req.url?.host.orEmpty()
+            val path = req.url?.path.orEmpty()
+            val method = req.method.orEmpty().uppercase()
+            val liveCf = readLiveCfClearance()
+            hits.add(InterceptedHit(role, method, path, req.url.toString(), liveCf, req.isForMainFrame))
+            if (!host.equals("linux.do", ignoreCase = true)) return@WebViewTestInterceptor empty204()
+            when {
+                path == "/session/csrf.json" -> jsonResp(200, "OK", """{"csrf":"sim_csrf_s6"}""")
+                path == "/site.json" -> jsonResp(200, "OK", """{"categories":[]}""")
+                path == "/session/current.json" -> jsonResp(200, "OK", """{"current_user":{"id":42,"username":"jedilus","name":"jedilus","trust_level":3}}""")
+                path == "/notifications.json" -> jsonResp(200, "OK", """{"notifications":[]}""")
+                path == "/latest.json" -> jsonResp(200, "OK", """{"topic_list":{"topics":[]}}""")
+                path.startsWith("/message-bus/") -> jsonResp(404, "Not Found", "Not Found.")
+                path.startsWith("/challenge") && (role == MainActivity.WebViewHostRole.SILENT_VERIFY || role == MainActivity.WebViewHostRole.INTERACTIVE_MODAL) -> {
+                    if (liveCf == "sim_cf_s6_final") {
+                        origin404Resp()
+                    } else {
+                        if (challengeStarted.compareAndSet(false, true)) {
+                            // 60ms 产生中间态未提交票据（覆盖静默探测与交棒弹窗双阶段），600ms 产生最终提交票据，680ms 表单重定向落地源站 404
+                            mintCfClearanceDelayed("sim_cf_s6_intermediate", delayMs = 60L)
+                            mintCfClearanceDelayed("sim_cf_s6_final", delayMs = 600L)
+                        }
+                        challengeResp(403, interactive = true, autoSubmitAfterMs = 680L)
+                    }
+                }
+                path.contains("/custom-reactions/") && liveCf == "sim_cf_s6_final" ->
+                    jsonResp(200, "OK", """{"id":25420863,"reaction_users_count":1}""")
+                path.contains("/custom-reactions/") ->
+                    challengeResp(429)
+                else -> jsonResp(200, "OK", "{}")
+            }
+        }
+
+        launchAndWaitReady()
+        LinDoDiagnosticLogger.clearAllLogs()
+        hits.clear()
+
+        // 同时验证 apiWebView 内存同源初始化从未请求过 /about
+        val res = executeViaBridgeSync(
+            url = "https://linux.do/discourse-reactions/posts/25420863/custom-reactions/heart/toggle.json",
+            method = "PUT"
+        )
+        assertEquals("Expected 200 OK after waiting for final /challenge 404, got ${res?.first}: ${res?.second?.take(80)}", 200, res?.first)
+        assertEquals("sim_cf_s6_final", readLiveCfClearance())
+        assertFalse("Must NOT enter 60s ineffective cooldown when final clearance succeeded", NetworkPolicyEngine.verifyCoordinator.isInCooldown())
+        assertTrue("apiWebView must initialize in-memory without hitting /about", hits.none { it.path == "/about" })
+        val modalCompleteLog = LinDoDiagnosticLogger.snapshotEntries().lastOrNull {
+            it.tag == "SiteVerify" && it.summary.contains("Cloudflare verification completed")
+        }?.summary.orEmpty()
+        assertTrue("Expected origin404=true in SiteVerify log, got: $modalCompleteLog", modalCompleteLog.contains("origin404=true"))
     }
 }

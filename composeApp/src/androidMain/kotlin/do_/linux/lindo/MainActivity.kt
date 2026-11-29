@@ -194,7 +194,20 @@ class MainActivity : ComponentActivity() {
     companion object {
         private const val REBUILD_ABORTED_STATUS = -2
         private const val REBUILD_ABORTED_BODY = "__REBUILD_ABORTED__"
-        private const val BRIDGE_BOOTSTRAP_URL = "https://linux.do/about"
+        private const val BRIDGE_BOOTSTRAP_PATH = "/__lindo_bridge__"
+        private const val BRIDGE_BOOTSTRAP_URL = "https://linux.do/__lindo_bridge__"
+        private const val BRIDGE_BOOTSTRAP_HTML =
+            "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><link rel=\"icon\" href=\"data:,\"><title>Lindo</title></head><body></body></html>"
+
+        private fun createSyntheticBridgeOriginResponse(): android.webkit.WebResourceResponse =
+            android.webkit.WebResourceResponse(
+                "text/html",
+                "utf-8",
+                200,
+                "OK",
+                mapOf("Cache-Control" to "no-store"),
+                java.io.ByteArrayInputStream(BRIDGE_BOOTSTRAP_HTML.toByteArray(Charsets.UTF_8))
+            )
         private const val ROTATED_PROFILE_PREFIX = "lindo_net_"
 
         @Volatile
@@ -274,6 +287,11 @@ class MainActivity : ComponentActivity() {
 
         internal fun nextModalSessionNonce(): Long = modalSessionNonceCounter.getAndIncrement()
         internal fun currentModalSessionNonceForTest(): Long = modalSessionNonceCounter.get() - 1L
+        internal fun isApiWebViewReadyForTest(): Boolean {
+            val inst = activeInstance ?: return false
+            return inst.apiWebView != null && inst.apiWebViewReady.isCompleted && inst.apiWebViewOriginHealthy
+        }
+        internal fun currentApiWebViewGenerationForTest(): Long = activeInstance?.apiWebViewGeneration ?: 0L
 
         internal fun discardHandoffVerifyWebView() {
             handoffInitialClearances = emptySet()
@@ -1275,26 +1293,7 @@ class MainActivity : ComponentActivity() {
             )
         }
         UserApiKeyAuthManager.onPrepareManualRecovery = {
-            // 仅在非 ECH 网关激活态、且波次黑洞检测器确认「连续 >= 2 个独立建连波次超时 + 5 分钟轮换冷却已过」时才动用 ProfileStore 逃生舱；
-            // ECH 网关激活时只轮换 Sticky IP 并回收 WebView，严禁切入 lindo_net_* 造成跨桶分裂！
-            val echActive = do_.linux.lindo.core.network.EchRoutingPolicy.snapshot.active
-            if (do_.linux.lindo.core.network.NetworkPolicyEngine.timeoutBlackholeDetector.shouldRotateProfile() &&
-                UserPresenceService.isForeground &&
-                activeValidatedNetworkHandle != 0L &&
-                !NetworkRecoveryPolicy.verifying &&
-                !do_.linux.lindo.core.network.NetworkPolicyEngine.verifyCoordinator.isActive()
-            ) {
-                if (echActive) {
-                    do_.linux.lindo.ech.EchGatewayManager.rotateStickyIpAsync()
-                    pendingTransportRecycleOnNextUse = true
-                } else if (isMultiProfileSupported()) {
-                    rotateWebViewNetworkProfile(
-                        reason = "confirmed_connect_blackhole_escape",
-                        expectedGeneration = apiWebViewGeneration
-                    )
-                }
-            }
-            ensureHealthyApiWebView(forceCheck = true)
+            ensureHealthyApiWebView(forceCheck = false)
             runOnCookieIo {
                 val cm = MainActivity.currentWebViewCookieManager()
                 ensureAuthCookiesInWebKit(cm)
@@ -2101,7 +2100,7 @@ class MainActivity : ComponentActivity() {
         }
         val observedGen = apiWebViewGeneration
         val current = apiWebView
-        if (current == null || pendingTransportRecycleOnNextUse || !apiWebViewOriginHealthy || consecutiveBridgeFailures.get() >= 1) {
+        if (current == null || pendingTransportRecycleOnNextUse || !apiWebViewOriginHealthy) {
             val forceRecycle = pendingTransportRecycleOnNextUse || !apiWebViewOriginHealthy
             if (pendingTransportRecycleOnNextUse) {
                 do_.linux.lindo.ech.EchGatewayManager.awaitReconcileAndProxyReady()
@@ -2110,8 +2109,7 @@ class MainActivity : ComponentActivity() {
                 reason = when {
                     current == null -> "missing_webview"
                     pendingTransportRecycleOnNextUse -> "network_changed_recycle"
-                    !apiWebViewOriginHealthy -> "unhealthy_origin_doc"
-                    else -> "prior_bridge_failure"
+                    else -> "unhealthy_origin_doc"
                 },
                 force = forceRecycle,
                 expectedGeneration = observedGen
@@ -2236,6 +2234,14 @@ class MainActivity : ComponentActivity() {
                     view: WebView?,
                     request: WebResourceRequest?
                 ): android.webkit.WebResourceResponse? {
+                    if (request != null &&
+                        request.isForMainFrame &&
+                        request.url?.scheme.equals("https", ignoreCase = true) &&
+                        request.url?.host.equals("linux.do", ignoreCase = true) &&
+                        request.url?.path == BRIDGE_BOOTSTRAP_PATH
+                    ) {
+                        return createSyntheticBridgeOriginResponse()
+                    }
                     if (request != null) {
                         MainActivity.webViewTestInterceptor?.intercept(MainActivity.WebViewHostRole.API_BRIDGE, request)?.let { return it }
                     }
@@ -2477,17 +2483,17 @@ class MainActivity : ComponentActivity() {
                 wv.onResume()
                 wv.resumeTimers()
             }
-            // 若冷启动或路由翻转时 ProxyController 正在异步下发 ECH 代理规则，等待代理挂载完成后再导航 /about，
-            // 防止首包在代理切换中途撞上 ERR_PROXY_CONNECTION_FAILED / ERR_NETWORK_CHANGED 落入 chrome-error://。
+            // 通过 shouldInterceptRequest 内存级返回 https://linux.do/__lindo_bridge__ 同源空文档（不发起外部网络请求），
+            // 避免联网加载 /about 在 VPN 握手或触发挑战时造成 8s~16s 空转等待与 chrome-error:// 掉源。
             if (do_.linux.lindo.ech.EchGatewayManager.hasPendingProxyOverride()) {
                 activityScope.launch(Dispatchers.Main.immediate) {
-                    do_.linux.lindo.ech.EchGatewayManager.awaitPendingProxyOverride(1_200L)
+                    do_.linux.lindo.ech.EchGatewayManager.awaitPendingProxyOverride(600L)
                     if (apiWebView === wv && !isFinishing && !isDestroyed) {
-                        wv.loadUrl(BRIDGE_BOOTSTRAP_URL)
+                        loadBridgeOriginDocument(wv)
                     }
                 }
             } else {
-                wv.loadUrl(BRIDGE_BOOTSTRAP_URL)
+                loadBridgeOriginDocument(wv)
             }
         }.onFailure {
             apiWebView = null
@@ -2499,11 +2505,14 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun loadBridgeOriginDocument(wv: WebView) {
+        wv.loadUrl(BRIDGE_BOOTSTRAP_URL)
+    }
+
     /**
-     * 过盾成功拿到新 `cf_clearance` 或检测到 `origin_lost` 后，确保常驻 `apiWebView` 处于健康真实 `/about` 上下文：
-     * - 快路径：已处于健康 `/about` 时仅注入最新 CSRF，绝不调用 `loadUrl` 腰斩并发在途 `fetch()`；
-     * - 重载路径：使用权威 `apiWebViewCommitSignal` + `apiWebViewDocEpoch` 严格等待**新导航真正 Commit**，
-     *   彻底消除旧 403 文档尚未卸载时 `readyState !== 'loading'` 提前假就绪放行屏障导致的 24s `kotlin_timeout`！
+     * 过盾成功拿到新 `cf_clearance` 或检测到 `origin_lost` 后，确保常驻 `apiWebView` 处于健康同源文档上下文：
+     * - 快路径：已处于健康同源文档时仅清理冷却标记，绝不重载文档腰斩在途 `fetch()`；
+     * - 重载路径：使用内存级 `loadBridgeOriginDocument` 秒级恢复同源上下文，零网络阻塞。
      */
     internal suspend fun refreshApiWebViewOriginAfterVerify(forceReload: Boolean = false): Boolean =
         apiWebViewNavMutex.withLock {
@@ -2513,7 +2522,7 @@ class MainActivity : ComponentActivity() {
                 apiWebView
             } ?: return@withLock false
             if (!forceReload && !apiWebViewReady.isCompleted) {
-                withTimeoutOrNull(5_000L) { apiWebViewReady.await() }
+                withTimeoutOrNull(3_000L) { apiWebViewReady.await() }
             }
             suspend fun documentReady(): Boolean = withContext(Dispatchers.Main) {
                 val ready = apiWebView === target && apiWebViewOriginHealthy &&
@@ -2544,7 +2553,7 @@ class MainActivity : ComponentActivity() {
                         apiWebViewCommitSignal = commitSignal
                         apiWebViewBootstrapChallenged = false
                         apiMainDocumentFailed = false
-                        target.loadUrl(BRIDGE_BOOTSTRAP_URL)
+                        loadBridgeOriginDocument(target)
                     } else commitSignal.complete(false)
                 }
                 val committed = withTimeoutOrNull(8_000L) { commitSignal.await() } == true
@@ -3040,16 +3049,6 @@ class MainActivity : ComponentActivity() {
                             return@withContext do_.linux.lindo.core.network.SilentProbeSignal.PASSED
                         }
 
-                        // Cloudflare ONLY sets Set-Cookie: cf_clearance=<new> AFTER Turnstile / Managed Challenge succeeds:
-                        // pass immediately after a brief ~200ms settle without requiring a secondary in-page XHR!
-                        if ((rotatedCandidate != null || !freshCf.isNullOrBlank()) &&
-                            freshCf !in initialSilentClearances &&
-                            freshCfDetectedAtMs > 0L &&
-                            (now - freshCfDetectedAtMs) >= 200L
-                        ) {
-                            return@withContext do_.linux.lindo.core.network.SilentProbeSignal.PASSED
-                        }
-
                         val jsInteractive = jsConsoleWidgetReady.get() ||
                             parsed?.optBoolean("interactive") == true ||
                             decodeJsStringResult(evalJs(wv, "window.__lindoTurnstileInteractiveBegin === true ? '1' : '0'")) == "1"
@@ -3062,7 +3061,7 @@ class MainActivity : ComponentActivity() {
                         }
                         if (jsInteractive) interactiveWidgetReady = true
                         val mountedMs = if (widgetFirstSeenAtMs > 0L) now - widgetFirstSeenAtMs else 0L
-                        if (!cfRotatedNow && do_.linux.lindo.core.network.SilentVerifyPolicy.isInteractiveConfirmed(jsInteractive, mountedMs)) {
+                        if (do_.linux.lindo.core.network.SilentVerifyPolicy.isInteractiveConfirmed(jsInteractive, mountedMs)) {
                             return@withContext do_.linux.lindo.core.network.SilentProbeSignal.INTERACTIVE_REQUIRED
                         }
                         do_.linux.lindo.core.network.SilentProbeSignal.PENDING
@@ -3558,34 +3557,8 @@ class MainActivity : ComponentActivity() {
                         "Deferred apiWebView rebuild on background timeout to protect in-flight foreground request (gen=$observedGen)"
                     )
                 } else {
-                    val echActive = do_.linux.lindo.core.network.EchRoutingPolicy.snapshot.active
-                    val promotedFakeVpnToEch = !echActive &&
-                        !isBackground &&
-                        do_.linux.lindo.ech.EchGatewayManager.noteProxyTunnelUnreachable()
-                    val shouldRotate = !echActive &&
-                        !promotedFakeVpnToEch &&
-                        !isBackground &&
-                        activeValidatedNetworkHandle != 0L &&
-                        !NetworkRecoveryPolicy.verifying &&
-                        !do_.linux.lindo.core.network.NetworkPolicyEngine.verifyCoordinator.isActive() &&
-                        isMultiProfileSupported() &&
-                        do_.linux.lindo.core.network.NetworkPolicyEngine.timeoutBlackholeDetector.recordConnectTimeout("kotlin_timeout")
                     activityScope.launch {
-                        if (promotedFakeVpnToEch) {
-                            do_.linux.lindo.ech.EchGatewayManager.awaitReconcileAndProxyReady()
-                            rebuildApiWebView(
-                                reason = "smart_auto_vpn_fallback_ech",
-                                force = true,
-                                expectedGeneration = observedGen
-                            )
-                        } else if (shouldRotate) {
-                            rotateWebViewNetworkProfile(
-                                reason = "confirmed_connect_blackhole",
-                                expectedGeneration = observedGen
-                            )
-                        } else {
-                            rebuildApiWebView(reason = "js_bridge_no_callback", expectedGeneration = observedGen)
-                        }
+                        rebuildApiWebView(reason = "js_bridge_no_callback", expectedGeneration = observedGen)
                     }
                 }
             }
@@ -3614,51 +3587,8 @@ class MainActivity : ComponentActivity() {
                 rawZero.startsWith("[BRIDGE_DIAG:csrf_timeout]") ||
                 rawZero.startsWith("[BRIDGE_DIAG:js_fetch_err]") ||
                 rawZero.startsWith("[BRIDGE_DIAG:csrf_net_err]")
-            if (isRealNetTimeoutOrDrop) {
+            if (isRealNetTimeoutOrDrop && do_.linux.lindo.core.network.EchRoutingPolicy.snapshot.active) {
                 do_.linux.lindo.ech.EchGatewayManager.rotateStickyIpAsync()
-            }
-            if (isRealNetTimeoutOrDrop &&
-                !isBackground &&
-                UserPresenceService.isForeground &&
-                activeValidatedNetworkHandle != 0L &&
-                !NetworkRecoveryPolicy.verifying &&
-                !do_.linux.lindo.core.network.NetworkPolicyEngine.verifyCoordinator.isActive()
-            ) {
-                val diagPhase = Regex("""phase=([a-zA-Z0-9_]+)""").find(rawZero)?.groupValues?.getOrNull(1)
-                if (do_.linux.lindo.core.network.NetworkPolicyEngine.timeoutBlackholeDetector.recordConnectTimeout(diagPhase)) {
-                    val echActive = do_.linux.lindo.core.network.EchRoutingPolicy.snapshot.active
-                    val hasInFlightFgWrite = pendingHttpMeta.values.any { !it.isBackground && !it.isRead }
-                    val promotedFakeVpnToEch = !echActive &&
-                        do_.linux.lindo.ech.EchGatewayManager.noteProxyTunnelUnreachable()
-                    if (echActive || promotedFakeVpnToEch) {
-                        // ECH 激活或假 VPN 自动升舱 ECH 时：不切 lindo_net_* Profile，等待 ECH 代理就绪并重建 apiWebView
-                        if (hasInFlightFgWrite) {
-                            pendingTransportRecycleOnNextUse = true
-                        } else {
-                            activityScope.launch {
-                                if (promotedFakeVpnToEch) {
-                                    do_.linux.lindo.ech.EchGatewayManager.awaitReconcileAndProxyReady()
-                                }
-                                rebuildApiWebView(
-                                    reason = if (promotedFakeVpnToEch) "smart_auto_vpn_fallback_ech" else "ech_connect_blackhole_recycle",
-                                    force = true,
-                                    expectedGeneration = observedGen
-                                )
-                            }
-                        }
-                    } else if (isMultiProfileSupported()) {
-                        if (hasInFlightFgWrite) {
-                            pendingTransportRecycleOnNextUse = true
-                        } else {
-                            activityScope.launch {
-                                rotateWebViewNetworkProfile(
-                                    reason = "confirmed_connect_blackhole",
-                                    expectedGeneration = observedGen
-                                )
-                            }
-                        }
-                    }
-                }
             }
             val enriched = if (rawZero.startsWith("[BRIDGE_DIAG:")) {
                 "$rawZero ${buildKotlinDiagContext()} profile=$activeWebViewProfileName"
@@ -4803,19 +4733,15 @@ class MainActivity : ComponentActivity() {
 
     private suspend fun handleNetworkRestoreRecycle() {
         do_.linux.lindo.ech.EchGatewayManager.awaitReconcileAndProxyReady()
-        val routeFlipped = do_.linux.lindo.ech.EchGatewayManager.consumeRouteStackFlip() ||
-            pendingVpnRouteFlipped
+        val routeFlipped = do_.linux.lindo.ech.EchGatewayManager.consumeRouteStackFlip()
         pendingVpnRouteFlipped = false
         if (routeFlipped) {
             discardHandoffVerifyWebView()
             pendingTransportRecycleOnNextUse = true
         }
-        ensureHealthyApiWebView(forceCheck = true)
+        ensureHealthyApiWebView(forceCheck = false)
         withContext(Dispatchers.Main) {
             UserApiKeyAuthManager.notifyNetworkRestored()
-        }
-        if (routeFlipped && UserPresenceService.isForeground && UserApiKeyAuthManager.isAuthorized()) {
-            scheduleSilentChallengePrewarmIfNeeded(delayMs = 500L, reason = "route_changed")
         }
     }
 
@@ -4900,7 +4826,6 @@ class MainActivity : ComponentActivity() {
                             if (settledPhys.isEmpty() || settledPhys == lastCommittedPhysicalTransports) return@launch
                             val prevPhys = lastCommittedPhysicalTransports
                             lastCommittedPhysicalTransports = settledPhys
-                            pendingTransportRecycleOnNextUse = true
                             do_.linux.lindo.core.network.NetworkPolicyEngine.resetOnNetworkChange()
                             PlatformSessionRecovery.forumConnection.clearIfNotChecking()
                             LinDoDiagnosticLogger.info(
@@ -5168,13 +5093,9 @@ class MainActivity : ComponentActivity() {
                 "App resumed after ${pausedMs / 1000L}s (reapedStale=$reapedStale, pendingHttp=${pendingHttpCallbacks.size}, net=${activeTransportSignature.ifBlank { "none" }}, gen=$apiWebViewGeneration)"
             )
         }
-        if (pausedMs >= 300_000L) {
-            // 长休眠 >= 5m 后 NAT/H2/QUIC 连接常已半开黑洞化：标记下次请求前干净回收重建
-            pendingTransportRecycleOnNextUse = true
-        }
         if (pausedMs >= 60_000L) {
             activityScope.launch {
-                ensureHealthyApiWebView(forceCheck = true)
+                ensureHealthyApiWebView(forceCheck = false)
                 runOnCookieIo {
                     runCatching { ensureAuthCookiesInWebKit(MainActivity.currentWebViewCookieManager()) }
                 }
@@ -5569,7 +5490,6 @@ private fun AndroidWebLoginModal(
     ) {
         if (completed) return
         interactiveChallengeActive = false
-        runCatching { webViewRef?.stopLoading() }
         do_.linux.lindo.core.network.NetworkPolicyEngine.clearCsrfCooldown()
         freshCsrf?.takeIf { it.isNotBlank() }?.let { csrf ->
             csrfSyncedInModal = true
@@ -5578,6 +5498,7 @@ private fun AndroidWebLoginModal(
         completed = true
         val cm = MainActivity.currentWebViewCookieManager()
         val latestAfterVerify = runCatching { cm.getCookie("https://linux.do").orEmpty() }.getOrDefault("")
+        runCatching { webViewRef?.stopLoading() }
         val effectiveAfterVerify = sanitizeCookiesForSync(latestAfterVerify)
         val allObservedAfterVerify = getAllCookieValues(effectiveAfterVerify, "cf_clearance")
         val rotatedAfterVerify = CfClearanceAuthority.selectRotatedVerifyCandidate(
@@ -5699,49 +5620,8 @@ private fun AndroidWebLoginModal(
             }
         }
 
-        // 进入 `/challenge` 前已清除旧 `cf_clearance`，
-        // 1) 一旦观察到新签发的 `cf_clearance`（稳定 ~150ms 或页面已就绪），立即通过；
-        // 2) 或 `/challenge` 返回无挑战源站 404 / DOM 无活跃挑战（`ok == true`），立即通过；
-        // 不再发二次 `/session/csrf.json` XHR 探测，也不再跳主站重试。
-        fun completeIfClearanceRotated(targetWebView: WebView, immediate: Boolean) {
-            if (!isVerificationFlow || completed) return
-            val latestRaw = cookieManager.getCookie("https://linux.do").orEmpty()
-            val observedCfs = getAllCookieValues(latestRaw, "cf_clearance")
-            val candidate = CfClearanceAuthority.selectRotatedVerifyCandidate(
-                observedClearances = observedCfs,
-                initialClearances = currentEffectiveInitialClearances(),
-                purgedStaleClearances = purgedStaleClearances,
-                probedFailedClearances = probedFailedClearances
-            ) ?: observedCfs.firstOrNull { it !in purgedStaleClearances && it !in currentEffectiveInitialClearances() }
-                ?: return
-            val nowMs = System.currentTimeMillis()
-            if (rotatedCfFirstSeenAtMs == 0L) {
-                rotatedCfFirstSeenAtMs = nowMs
-            }
-            if (immediate || isPageFinished || challengeOrigin404Reached || (nowMs - rotatedCfFirstSeenAtMs) >= 150L) {
-                runCatching { targetWebView.stopLoading() }
-                completeSiteVerification()
-                return
-            }
-            if (!rotatedCfSettleScheduled) {
-                rotatedCfSettleScheduled = true
-                modalScope.launch(Dispatchers.Main) {
-                    delay(150L)
-                    rotatedCfSettleScheduled = false
-                    if (!completed && targetWebView === webViewRef) {
-                        withContext(Dispatchers.Main) {
-                            tryExtractSessionAndComplete(targetWebView)
-                        }
-                    }
-                }
-            }
-        }
-
-        if (isVerificationFlow && !completed) {
-            completeIfClearanceRotated(webView, immediate = isPageFinished || challengeOrigin404Reached)
-            if (completed) return
-        }
-
+        // 绝不将中间态 Cookie 出现或续期作为完成信号（避免提前 stopLoading 腰斩 `/challenge?__cf_chl_f_tk=...` 最后一步提交重定向）；
+        // 仅当 `/challenge` 主框架真正抵达无挑战源站响应（非挑战 404 或无挑战完成态 DOM `ok == true`）时才收尾。
         if (isVerificationFlow && challengeOrigin404Reached && !completed) {
             completeSiteVerification()
             return
@@ -6400,10 +6280,9 @@ private fun AndroidWebLoginModal(
                                             } != false
                                         ) {
                                             // 加载 `/challenge` 前已清除旧票据，
-                                            // 主框架收到非挑战 404 即证明当前入口已穿过 Cloudflare，立即收起完成！
+                                            // 主框架收到非挑战 404 即证明当前入口已穿过 Cloudflare，立即同步 Cookie 并收起完成！
                                             challengeOrigin404Reached = true
                                             interactiveChallengeActive = false
-                                            runCatching { view?.stopLoading() }
                                             completeSiteVerification()
                                         }
                                     }

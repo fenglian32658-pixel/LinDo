@@ -108,17 +108,11 @@ fun decideEchGatewayRoute(
     )
     EchRoutingMode.SMART_AUTO -> {
         val hasProxyOrVpn = vpnNow || hasSysProxy || upstreamFakeIpDetected
-        if (!hasProxyOrVpn) {
-            EchRouteDecision(shouldRun = true, bypassVpn = false, yielded = false)
-        } else if (proxyTunnelUnreachable) {
-            EchRouteDecision(
-                shouldRun = true,
-                bypassVpn = vpnNow && canBindPhys,
-                yielded = false
-            )
-        } else {
-            EchRouteDecision(shouldRun = false, bypassVpn = false, yielded = false)
-        }
+        EchRouteDecision(
+            shouldRun = !hasProxyOrVpn,
+            bypassVpn = false,
+            yielded = false
+        )
     }
     EchRoutingMode.ECH_PRIORITY -> when {
         !vpnNow -> EchRouteDecision(shouldRun = true, bypassVpn = false, yielded = false)
