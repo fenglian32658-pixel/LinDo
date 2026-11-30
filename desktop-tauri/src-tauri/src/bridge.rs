@@ -7,9 +7,9 @@ use crate::net_policy::{
     classify_clean_ip_xhr_response, compute_bridge_timeouts, decide_clean_ip_settle_action,
     effective_force_refresh, evaluate_force_refresh_decision,
     is_logout_exempt_from_session_recovery, is_transient_retryable_status, parse_retry_after_secs,
-    should_trigger_near_expiry_silent_refresh, strip_cf_cookies_preserving_session,
+    strip_cf_cookies_preserving_session,
     transient_backoff_ms, AdaptiveTokenBucket, AttemptBudget, BackgroundChallengeTracker,
-    BridgeTimeoutSpec, CallDeadline, Cf429AdaptiveClassifier, Cf429Decision, CfClearanceAuthority,
+    BridgeTimeoutSpec, CallDeadline, Cf429AdaptiveClassifier, CfClearanceAuthority,
     CleanIpProbeResult, CleanIpSettleAction, ForceRefreshOutcomeDecision,
     PriorityGate, RequestPriority, VerifyCoordinator,
     VerificationTimeline, VerifyFlightGuard, VerifyJoin, VerifyOutcome, VerifyPresentation, VerifyTicketOutcome,
@@ -776,6 +776,7 @@ pub struct SiteHttpResponse {
 }
 
 impl SiteHttpResponse {
+    #[allow(dead_code)]
     fn cooldown(remaining_ms: u64) -> Self {
         Self {
             status: 429,
@@ -1076,12 +1077,14 @@ struct BridgeRuntime {
 }
 
 impl BridgeRuntime {
+    #[allow(dead_code)]
     fn rate_limit_response(&self, now: Instant) -> Option<SiteHttpResponse> {
         let remaining = self.rate_limit_until?.checked_duration_since(now)?;
         if remaining.is_zero() { return None; }
         Some(SiteHttpResponse::cooldown(remaining.as_millis().max(1) as u64))
     }
 
+    #[allow(dead_code)]
     fn extend_rate_limit(&mut self, now: Instant, duration: Duration) {
         let until = now + duration;
         self.rate_limit_until = Some(self.rate_limit_until.map_or(until, |old| old.max(until)));
@@ -1171,49 +1174,10 @@ impl BridgeEngine {
         }
         let eng = Arc::clone(self);
         tauri::async_runtime::spawn(async move {
+            // Initialize same-origin bridge WebView without proactively hitting `/challenge`;
+            // verification runs strictly on-demand when an actual foreground request encounters a real challenge
+            // or when the user explicitly opens manual verification.
             let _ = eng.ensure_ready(false).await;
-            let has_user = eng
-                .state
-                .lock()
-                .map(|st| st.current_user.is_some())
-                .unwrap_or(false);
-            let cold_challenged = eng
-                .inner
-                .lock()
-                .map(|rt| rt.bootstrap_challenged && !rt.verifying)
-                .unwrap_or(false);
-            if cold_challenged && should_allow_proactive_prewarm(has_user) {
-                if let Some(app) = GLOBAL_APP_HANDLE.get().cloned() {
-                    let _ = eng.trigger_proactive_cf_check(&app, "cold_start").await;
-                }
-            }
-
-            // Idle near-expiry proactive refresh: wake every 15m; ONLY if authenticated, incumbent age >= 10.5h
-            // and app is idle (`active_fg_requests == 0 && !verifying`), precheck silently first (0 UI if auto-passed)
-            // and promote to panel ONLY when human interaction is genuinely required & guards allow.
-            loop {
-                tokio::time::sleep(Duration::from_secs(15 * 60)).await;
-                let has_user_now = eng
-                    .state
-                    .lock()
-                    .map(|st| st.current_user.is_some())
-                    .unwrap_or(false);
-                if !should_allow_proactive_prewarm(has_user_now) {
-                    continue;
-                }
-                let age_secs = eng
-                    .cf_authority
-                    .lock()
-                    .ok()
-                    .and_then(|a| a.age_secs(now_epoch_ms()));
-                let active_fg = eng.active_fg_requests.load(Ordering::Relaxed);
-                let is_verifying = eng.inner.lock().map(|rt| rt.verifying).unwrap_or(true);
-                if should_trigger_near_expiry_silent_refresh(age_secs, active_fg, is_verifying) {
-                    if let Some(app) = GLOBAL_APP_HANDLE.get().cloned() {
-                        let _ = eng.trigger_proactive_cf_check(&app, "near_expiry").await;
-                    }
-                }
-            }
         });
 
         // Adaptive network / proxy / VPN watcher (3s poll, zero-cost when idle) for macOS & Windows:
@@ -1307,9 +1271,6 @@ impl BridgeEngine {
             )
             .await;
             let _ = self.ensure_ready(true).await;
-            if self.inner.lock().map(|rt| rt.bootstrap_challenged && !rt.verifying).unwrap_or(false) {
-                let _ = self.trigger_proactive_cf_check(app, "network_changed").await;
-            }
         }
     }
 
@@ -1350,9 +1311,6 @@ impl BridgeEngine {
             )
             .await;
             let _ = self.ensure_ready(true).await;
-            if self.inner.lock().map(|rt| rt.bootstrap_challenged && !rt.verifying).unwrap_or(false) {
-                let _ = self.trigger_proactive_cf_check(app, "ech_mode_switched").await;
-            }
         }
     }
 
@@ -1431,29 +1389,11 @@ impl BridgeEngine {
             )
         };
 
+        let _ = boot_challenged;
         if composer_just_opened {
             if has_pending_interactive || already_notified_attention {
                 self.inner.lock().unwrap().cf_attention_notified = true;
                 let _ = app.emit("lindo://cf-attention-needed", true);
-            } else if !is_verifying {
-                let needs_precheck = boot_challenged
-                    || self
-                        .bg_challenge_tracker
-                        .lock()
-                        .unwrap()
-                        .has_unresolved_write_challenges()
-                    || !self.cf_authority.lock().unwrap().has_healthy_incumbent();
-                if needs_precheck {
-                    if let Some(eng) = app.try_state::<Arc<BridgeEngine>>() {
-                        let eng_clone = Arc::clone(&eng);
-                        let app_clone = app.clone();
-                        tauri::async_runtime::spawn(async move {
-                            let _ = eng_clone
-                                .trigger_proactive_cf_check(&app_clone, "composer_open")
-                                .await;
-                        });
-                    }
-                }
             }
         } else if (composer_just_closed || window_just_became_visible)
             && has_pending_interactive
@@ -1866,19 +1806,6 @@ impl BridgeEngine {
         {
             return (ReadResult::Unavailable, json!({ "accountChanged": true }));
         }
-        if let Some(limited) = self
-            .inner
-            .lock()
-            .unwrap()
-            .rate_limit_response(Instant::now())
-        {
-            return (
-                ReadResult::Unavailable,
-                json!({ "status": limited.status, "body": limited.body,
-                "retryAfter": limited.rate_limited_ms.map(|ms| ms.div_ceil(1000).to_string()),
-                "contentType": "application/json", "localCooldown": true }),
-            );
-        }
         let owner = self
             .state
             .lock()
@@ -2288,6 +2215,7 @@ impl BridgeEngine {
         }
     }
 
+    #[allow(dead_code)]
     async fn confirm_fresh_cf_clearance_via_xhr(
         &self,
         stale_cf: &mut std::collections::HashSet<String>,
@@ -2412,8 +2340,6 @@ impl BridgeEngine {
         // OR explicitly requested via single-shot manual `force_refresh`).
         let mut stale_cf: std::collections::HashSet<String> =
             self.browser_cf_clearances().await.into_iter().collect();
-        let mut probed_fresh_cfs: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
         let mut stale_purged_once = false;
         // Invariant 2: AT MOST ONE purge before the single `/challenge` navigation, setting `stale_purged_once = true`.
         if require_fresh_ticket {
@@ -2782,23 +2708,8 @@ impl BridgeEngine {
                 clean_ip_probe_attempts = 0;
                 challenge_ticks += 1;
 
-                if crate::platform_bridge::CAPS.verify_confirm_fresh_clearance_via_xhr
-                    && !native_loading
-                    && self
-                        .confirm_fresh_cf_clearance_via_xhr(
-                            &mut stale_cf,
-                            &mut probed_fresh_cfs,
-                            require_fresh_ticket,
-                        )
-                        .await
-                {
-                    timeline.page_passed(app, panel_shown).await;
-                    self.cf_authority.lock().unwrap().mark_rotation_open();
-                    let _ = self.sync_cookies_from_webkit_verified(false, true).await;
-                    disposition = UnifiedVerifyDisposition::Passed;
-                    break;
-                }
-
+                // Never close early on intermediate cookies while the challenge page is still active;
+                // wait for Turnstile to finish its form redirect and leave the challenge state (`is_origin_404 || ready`).
                 if cur_pres == VerifyPresentation::Proactive && !panel_shown {
                     if native_interactive || has_rendered_widget {
                         self.inner.lock().unwrap().pending_interactive_challenge = true;
@@ -3778,8 +3689,7 @@ impl BridgeEngine {
             RequestPriority::Normal
         };
 
-        let mut pending_cooldown_wait: Option<Duration> = None;
-        let mut cooldown_wait_ms: u64 = 0;
+        let cooldown_wait_ms: u64 = 0;
         let mut pace_wait_ms: u64 = 0;
         let mut retried = false;
         let mut silent_cf_revalidated = false;
@@ -3808,13 +3718,8 @@ impl BridgeEngine {
                     }
                     joined_active_verify = true;
                 }
-                if !joined_active_verify {
-                    let active_until = if is_background {
-                        rt.bg_challenge_until
-                    } else {
-                        rt.fg_challenge_until
-                    };
-                    if let Some(until) = active_until {
+                if !joined_active_verify && is_background {
+                    if let Some(until) = rt.bg_challenge_until {
                         if Instant::now() < until {
                             return Ok(SiteHttpResponse {
                                 status: 403,
@@ -3827,20 +3732,6 @@ impl BridgeEngine {
                                     ..Default::default()
                                 }),
                             });
-                        }
-                    }
-                }
-                if let Some(until) = rt.rate_limit_until {
-                    let now = Instant::now();
-                    if now < until {
-                        let remain_dur = until.saturating_duration_since(now);
-                        let remain_ms = remain_dur.as_millis() as u64;
-                        if !is_background && remain_ms <= 6500 {
-                            // Short rate-limit window: hold quietly in normal Loading state & auto-dispatch once cooldown ends!
-                            pending_cooldown_wait = Some(remain_dur);
-                            cooldown_wait_ms = remain_ms;
-                        } else {
-                            return Ok(SiteHttpResponse::cooldown(remain_ms));
                         }
                     }
                 }
@@ -3888,13 +3779,6 @@ impl BridgeEngine {
                 });
             }
             if self.session_generation.load(Ordering::Acquire) != session_gen {
-                return Err("账号会话已切换，请求已取消".to_string());
-            }
-        }
-
-        if let Some(wait_dur) = pending_cooldown_wait {
-            tokio::time::sleep(wait_dur).await;
-            if !in_verification && self.session_generation.load(Ordering::Acquire) != session_gen {
                 return Err("账号会话已切换，请求已取消".to_string());
             }
         }
@@ -3976,23 +3860,12 @@ impl BridgeEngine {
             };
 
             if !in_verification {
-                let pace_wait = {
-                    let min_floor = if is_background || is_timings_req {
-                        1.6
-                    } else {
-                        0.0
-                    };
-                    self.api_pacer
-                        .lock()
-                        .unwrap()
-                        .reserve(Instant::now(), min_floor)
-                };
-                if !pace_wait.is_zero() {
-                    pace_wait_ms += pace_wait.as_millis() as u64;
-                    tokio::time::sleep(pace_wait).await;
-                }
-                if let Some(response) = self.inner.lock().unwrap().rate_limit_response(Instant::now()) {
-                    return Ok(response);
+                if is_background || is_timings_req {
+                    let pace_wait = self.api_pacer.lock().unwrap().reserve(Instant::now(), 1.6);
+                    if !pace_wait.is_zero() {
+                        pace_wait_ms += pace_wait.as_millis() as u64;
+                        tokio::time::sleep(pace_wait).await;
+                    }
                 }
                 let pending = self.verify_coord.lock().unwrap().pending_forum_read();
                 if let Some(pending) = pending {
@@ -4082,17 +3955,7 @@ impl BridgeEngine {
                             }),
                         });
                     }
-                    if (is_background || is_timings_req) && boot_challenged && !verifying_now {
-                        if let Some(eng) = app.try_state::<Arc<BridgeEngine>>() {
-                            let eng_clone = Arc::clone(&eng);
-                            let app_clone = app.clone();
-                            tauri::async_runtime::spawn(async move {
-                                let _ = eng_clone
-                                    .trigger_proactive_cf_check(&app_clone, "bg_boot_challenged")
-                                    .await;
-                            });
-                        }
-                    }
+                    let _ = (is_timings_req, boot_challenged, verifying_now);
                     return Ok(SiteHttpResponse {
                         status: 403,
                         body: format!("{CF_CHALLENGE_PREFIX}verifying"),
@@ -4393,33 +4256,11 @@ impl BridgeEngine {
             .and_then(|v| v.as_str())
             .unwrap_or("");
 
-        // Authoritative Cloudflare challenge detection with Two-Stage Adaptive CF 429 protection:
-        // - `403` / `503` with `cf-mitigated: challenge` (or HTML challenge page) routes directly into CF verification.
-        // - `429` with `cf-mitigated: challenge` uses `Cf429AdaptiveClassifier`:
-        //   * 1st transient burst with healthy incumbent -> short cooldown (1.8s) protecting the healthy ticket;
-        //   * 2nd consecutive hit (or no healthy incumbent) -> escalate immediately into single-flight `VerifyCoordinator`.
-        // - Genuine Discourse JSON 429 (heart/reply rate limit, `application/json`, no `cf-mitigated`) stays strictly in rate-limit handling.
-        let raw_body_is_html = raw_body.trim_start().starts_with('<');
-        let raw_is_challenge =
+        // Authoritative Cloudflare challenge detection & transparent server response passthrough:
+        // - `403` / `429` / `503` with `cf-mitigated: challenge` (or HTML challenge page) is classified truthfully as a challenge.
+        // - Genuine Discourse 429 responses pass straight through with their authentic server body & `Retry-After` without local lockouts.
+        let is_challenge =
             Self::is_cf_challenge_response(status, cf_header, raw_content_type, &raw_body);
-        let mut adaptive_429_cooldown_ms: Option<u64> = None;
-        let is_challenge = if status == 429 && raw_is_challenge {
-            let has_healthy = self.cf_authority.lock().unwrap().has_healthy_incumbent();
-            match self
-                .cf_429_classifier
-                .lock()
-                .unwrap()
-                .classify(has_healthy, Instant::now())
-            {
-                Cf429Decision::ShortCooldown { cooldown_ms } => {
-                    adaptive_429_cooldown_ms = Some(cooldown_ms);
-                    false
-                }
-                Cf429Decision::EscalateVerify => true,
-            }
-        } else {
-            raw_is_challenge
-        };
         let is_challenge_429 = status == 429 && is_challenge;
         let body = if is_challenge {
             if raw_body.starts_with(CF_CHALLENGE_PREFIX) {
@@ -4427,8 +4268,6 @@ impl BridgeEngine {
             } else {
                 format!("{CF_CHALLENGE_PREFIX}{raw_body}")
             }
-        } else if status == 429 && raw_body_is_html {
-            "{\"errors\":[\"操作较为频繁，请稍候片刻再试\"]}".to_string()
         } else {
             raw_body
         };
@@ -4457,43 +4296,20 @@ impl BridgeEngine {
                 .lock()
                 .unwrap()
                 .note_challenged(carried_cf.as_deref());
-            let should_probe_bg = {
+            if is_background {
                 let now = Instant::now();
-                let (bg_escalated, bg_write_streak) = if is_background {
+                let (bg_escalated, bg_write_streak) = {
                     let mut tr = self.bg_challenge_tracker.lock().unwrap();
                     let esc = tr.note_background_challenge_with_health(is_write, had_healthy_cf, now);
                     (esc, tr.consecutive_write_hits())
-                } else {
-                    (false, 0)
                 };
                 let mut rt = self.inner.lock().unwrap();
-                let bg_cool_secs = if is_background && is_write && bg_write_streak == 1 && !bg_escalated {
+                let bg_cool_secs = if is_write && bg_write_streak == 1 && !bg_escalated {
                     10
                 } else {
                     30
                 };
                 rt.bg_challenge_until = Some(now + Duration::from_secs(bg_cool_secs));
-                if !is_background {
-                    rt.fg_challenge_until = Some(now + Duration::from_millis(1200));
-                    false
-                } else {
-                    bg_escalated && !rt.verifying
-                }
-            };
-            // Background challenge (`timings`/`notifications`/`drafts`): once escalated, run proactive precheck!
-            // - Browser auto-passes -> 0 UI seamless recovery;
-            // - Human interaction required -> promotes straight to panel when main window is visible, not in 180s dismiss snooze,
-            //   and not typing in `ComposerModal`; otherwise preserves PC's existing `连接需安全确认 · 去验证 ›` banner!
-            if should_probe_bg {
-                if let Some(eng) = app.try_state::<Arc<BridgeEngine>>() {
-                    let eng_clone = Arc::clone(&eng);
-                    let app_clone = app.clone();
-                    tauri::async_runtime::spawn(async move {
-                        let _ = eng_clone
-                            .trigger_proactive_cf_check(&app_clone, "background_challenge")
-                            .await;
-                    });
-                }
             }
         } else if (200..300).contains(&status) {
             let now = Instant::now();
@@ -4575,34 +4391,9 @@ impl BridgeEngine {
             let now_epoch_secs = (now_epoch_ms() / 1000) as i64;
             let retry_after_secs =
                 parse_retry_after_secs(retry_after_hdr, reset_hdr, &body, now_epoch_secs).map(|secs| secs.min(604_800));
-            let is_discourse_action_429 = method_upper != "GET" && !raw_body_is_html;
-            // `/topics/timings` is a discardable background stat: never lock out main app browsing on timings 429!
-            // Discourse JSON write-action 429s (e.g. reaction toggle / reply cooldown) are action-scoped:
-            // surface exact wait seconds to the caller without triggering a global app-wide lockout!
-            if let Some(short_ms) = adaptive_429_cooldown_ms {
-                let now = Instant::now();
-                self.api_pacer.lock().unwrap().on_rate_limit(now);
-                let dur = Duration::from_millis(short_ms.max(retry_after_secs.unwrap_or(0) * 1000));
-                {
-                    let mut rt = self.inner.lock().unwrap();
-                    rt.extend_rate_limit(now, dur);
-                }
-                rate_limited_ms = Some(dur.as_millis() as u64);
-            } else if is_discourse_action_429 {
-                let now = Instant::now();
-                self.api_pacer.lock().unwrap().on_rate_limit(now);
-                let secs = retry_after_secs.unwrap_or(5).max(1);
-                rate_limited_ms = Some(secs * 1000);
-            } else if !is_timings_req {
-                let now = Instant::now();
-                self.api_pacer.lock().unwrap().on_rate_limit(now);
-                let secs = retry_after_secs.unwrap_or(3).max(1);
-                let dur = Duration::from_secs(secs);
-                {
-                    let mut rt = self.inner.lock().unwrap();
-                    rt.extend_rate_limit(now, dur);
-                }
-                rate_limited_ms = Some(dur.as_millis() as u64);
+            if !is_timings_req {
+                self.api_pacer.lock().unwrap().on_rate_limit(Instant::now());
+                rate_limited_ms = retry_after_secs.map(|secs| secs.max(1) * 1000);
             }
         }
 
@@ -5056,9 +4847,6 @@ impl BridgeEngine {
             }
             let _permit = self.priority_gate.acquire(RequestPriority::High).await;
             let _fg = FgRequestGuard::enter(&self.active_fg_requests);
-            if let Some(response) = self.inner.lock().unwrap().rate_limit_response(Instant::now()) {
-                return Ok(response);
-            }
             self.ensure_ready(false).await?;
 
             let eval_val = {
@@ -5377,11 +5165,6 @@ impl BridgeEngine {
                 return Err("Site verification in progress".to_string());
             }
             let now = Instant::now();
-            if let Some(until) = rt.rate_limit_until {
-                if now < until {
-                    return Err("Rate limit cooldown active".to_string());
-                }
-            }
             if let Some(until) = rt.media_cooldown_until {
                 if now < until {
                     return Err("Media cooldown active".to_string());
@@ -5671,8 +5454,6 @@ impl BridgeEngine {
         } else {
             std::collections::HashSet::new()
         };
-        let mut probed_fresh_cfs: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
         let mut stale_purged_once = false;
         if had_challenged_before_verify {
             let purged = self.purge_cf_clearance_for_reverify().await;
@@ -5968,52 +5749,6 @@ impl BridgeEngine {
             if in_challenge {
                 quiet_rounds = 0;
                 challenge_ticks += 1;
-
-                if !login
-                    && !requested_login
-                    && crate::platform_bridge::CAPS.verify_confirm_fresh_clearance_via_xhr
-                    && !native_loading
-                    && self
-                        .confirm_fresh_cf_clearance_via_xhr(
-                            &mut stale_cf,
-                            &mut probed_fresh_cfs,
-                            had_challenged_before_verify,
-                        )
-                        .await
-                {
-                    let _ = native_call("hide", json!({}), 5).await;
-                    self.cf_authority.lock().unwrap().mark_rotation_open();
-                    let _ = self.sync_cookies_from_webkit_verified(false, true).await;
-                    self.bg_challenge_tracker.lock().unwrap().reset();
-                    {
-                        let mut rt = self.inner.lock().unwrap();
-                        rt.last_challenge_url = None;
-                        rt.fg_challenge_until = None;
-                        rt.bg_challenge_until = None;
-                        rt.bootstrap_challenged = false;
-                        rt.challenge_429_streak = 0;
-                        rt.cf_attention_notified = false;
-                    }
-                    {
-                        let _nav = self.nav_lock.write().await;
-                        if self.restore_about_origin_context().await != OriginRecovery::Ready { return Ok(false); }
-                    }
-                    let pass_detail = format!(
-                        "elapsedMs={}, outcome=XhrConfirmedFreshCf",
-                        loop_started.elapsed().as_millis()
-                    );
-                    emit_diag(
-                        app,
-                        "INFO",
-                        "AUTH",
-                        "VerifyPassed",
-                        "安全确认已完成并恢复请求通道",
-                        Some(&pass_detail),
-                    );
-                    let _ = app.emit("lindo://cf-attention-needed", false);
-                    let _ = app.emit("lindo://verified", ());
-                    return Ok(true);
-                }
 
                 // Show compact card immediately when `interactiveBegin` or widget rendered, or after 2 ticks (~440ms)
                 if (native_interactive || has_rendered_widget || challenge_ticks >= 2) && !panel_shown {

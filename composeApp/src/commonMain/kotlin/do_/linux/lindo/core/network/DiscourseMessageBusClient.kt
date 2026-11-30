@@ -43,7 +43,18 @@ class DiscourseMessageBusClient(
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 ) {
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
-    val clientId: String = "lindo_${System.currentTimeMillis().toString(36)}_${UUID.randomUUID().toString().take(8)}"
+    val clientId: String = generateMessageBusClientId()
+
+    companion object {
+        private const val CLIENT_ID_CHARS = "0123456789abcdefghijklmnopqrstuvwxyz"
+
+        internal fun generateMessageBusClientId(): String = buildString(32) {
+            val rnd = kotlin.random.Random.Default
+            repeat(32) {
+                append(CLIENT_ID_CHARS[rnd.nextInt(CLIENT_ID_CHARS.length)])
+            }
+        }
+    }
 
     private val handlers = ConcurrentHashMap<String, CopyOnWriteArraySet<(JsonElement?, Long) -> Unit>>()
     private val cursors = ConcurrentHashMap<String, Long>()

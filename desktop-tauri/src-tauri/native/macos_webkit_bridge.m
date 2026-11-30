@@ -1850,19 +1850,19 @@ __attribute__((visibility("default"))) void lindo_bridge_command(long long reque
                 dispatch_group_t group = dispatch_group_create();
                 for (NSHTTPCookie *cookie in cookies) {
                     NSString *domain = [cookie.domain hasPrefix:@"."] ? [cookie.domain substringFromIndex:1] : cookie.domain;
-                    if (isForumHost(domain) && isCloudflareDomainCookieName(cookie.name)) {
-                        if ([cookie.name isEqualToString:@"cf_clearance"] && cookie.value.length > 0 && ![deletedValues containsObject:cookie.value]) {
+                    if (isForumHost(domain) && [cookie.name isEqualToString:@"cf_clearance"]) {
+                        if (cookie.value.length > 0 && ![deletedValues containsObject:cookie.value]) {
                             [deletedValues addObject:cookie.value];
                         }
                         dispatch_group_enter(group);
                         [store deleteCookie:cookie completionHandler:^{ dispatch_group_leave(group); }];
                     }
                 }
-                // Also purge any stray Cloudflare challenge cookies in shared NSHTTPCookieStorage (100% preserving _t / _forum_session)
+                // Only clear stale `cf_clearance` in shared NSHTTPCookieStorage, preserving `_t`, `_forum_session`, and `__cf_bm`
                 NSHTTPCookieStorage *shared = [NSHTTPCookieStorage sharedHTTPCookieStorage];
                 for (NSHTTPCookie *cookie in [shared.cookies copy]) {
                     NSString *domain = [cookie.domain hasPrefix:@"."] ? [cookie.domain substringFromIndex:1] : cookie.domain;
-                    if (isForumHost(domain) && isCloudflareDomainCookieName(cookie.name)) {
+                    if (isForumHost(domain) && [cookie.name isEqualToString:@"cf_clearance"]) {
                         [shared deleteCookie:cookie];
                     }
                 }

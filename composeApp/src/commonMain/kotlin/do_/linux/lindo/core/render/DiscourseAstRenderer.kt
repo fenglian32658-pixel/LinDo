@@ -685,8 +685,14 @@ object DiscourseAstParser {
 
     private fun resolveImageDisplayAndFullUrl(node: Element): Pair<String, String>? {
         val lightboxHref = node.parents()
-            .firstOrNull {
-                it.normalName() == "a" && (it.hasClass("lightbox") || it.attr("href").contains("/uploads/"))
+            .firstOrNull { parent ->
+                if (parent.normalName() != "a") return@firstOrNull false
+                val rawHref = parent.attr("href").trim()
+                val cleanPath = rawHref.substringBefore('#').substringBefore('?').lowercase()
+                parent.hasClass("lightbox") ||
+                    rawHref.contains("/uploads/", ignoreCase = true) ||
+                    rawHref.contains("ldstatic.com/", ignoreCase = true) ||
+                    imageFileExtensions.any { cleanPath.endsWith(it) }
             }
             ?.attr("href")
             .orEmpty()

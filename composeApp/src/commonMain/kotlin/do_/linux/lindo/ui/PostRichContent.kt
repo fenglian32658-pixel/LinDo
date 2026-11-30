@@ -83,6 +83,8 @@ import do_.linux.lindo.core.copy.isSiteVerificationError
 import do_.linux.lindo.core.network.LinuxDoRepository
 import do_.linux.lindo.core.network.UserApiKeyAuthManager
 import coil3.compose.AsyncImage
+import coil3.compose.LocalPlatformContext
+import coil3.request.ImageRequest
 import do_.linux.lindo.core.render.*
 import do_.linux.lindo.core.site.LinuxDoEmojiCatalog
 import do_.linux.lindo.core.site.LinuxDoSiteRules
@@ -1625,8 +1627,10 @@ internal fun PostImageLightboxDialog(
     var viewportSize by remember { mutableStateOf(IntSize.Zero) }
     var copiedLink by remember(currentIndex) { mutableStateOf(false) }
     var loadOriginalFailed by remember(currentIndex) { mutableStateOf(false) }
+    var fullLoaded by remember(currentIndex) { mutableStateOf(false) }
     val clipboard = LocalClipboardManager.current
     val focusRequester = remember { FocusRequester() }
+    val platformContext = LocalPlatformContext.current
 
     LaunchedEffect(copiedLink) {
         if (copiedLink) {
@@ -1642,6 +1646,13 @@ internal fun PostImageLightboxDialog(
     val fullUrl = gallery.fullUrls.getOrElse(currentIndex) { previewUrl }.ifBlank { previewUrl }
     val displayUrl = if (loadOriginalFailed) previewUrl else fullUrl
     val rawCaption = gallery.captions.getOrNull(currentIndex).orEmpty().trim()
+    val fullImageRequest = remember(platformContext, displayUrl) {
+        ImageRequest.Builder(platformContext)
+            .data(displayUrl)
+            .size(coil3.size.Size.ORIGINAL)
+            .precision(coil3.size.Precision.EXACT)
+            .build()
+    }
 
     fun clampOffset(candidate: Offset, targetScale: Float): Offset {
         if (targetScale <= 1.01f) return Offset.Zero
@@ -1716,7 +1727,7 @@ internal fun PostImageLightboxDialog(
                     }
                     .pointerInput(currentIndex) {
                         detectTransformGestures { _, pan, zoom, _ ->
-                            val nextScale = (scale * zoom).coerceIn(1f, 4f)
+                            val nextScale = (scale * zoom).coerceIn(1f, 6f)
                             val nextOffset = if (nextScale > 1.01f) {
                                 clampOffset(offset + pan, nextScale)
                             } else {
@@ -1734,7 +1745,7 @@ internal fun PostImageLightboxDialog(
                                     val scrollY = event.changes.firstOrNull()?.scrollDelta?.y ?: 0f
                                     if (scrollY != 0f) {
                                         val factor = if (scrollY < 0f) 1.18f else (1f / 1.18f)
-                                        val nextScale = (scale * factor).coerceIn(1f, 4f)
+                                        val nextScale = (scale * factor).coerceIn(1f, 6f)
                                         scale = nextScale
                                         offset = clampOffset(offset, nextScale)
                                         event.changes.forEach { it.consume() }
@@ -1745,11 +1756,31 @@ internal fun PostImageLightboxDialog(
                     },
                 contentAlignment = Alignment.Center
             ) {
+                if (!fullLoaded && previewUrl.isNotBlank() && previewUrl != displayUrl) {
+                    AsyncImage(
+                        model = previewUrl,
+                        contentDescription = null,
+                        contentScale = ContentScale.Fit,
+                        filterQuality = androidx.compose.ui.graphics.FilterQuality.High,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(horizontal = 8.dp, vertical = 52.dp)
+                            .graphicsLayer {
+                                scaleX = scale
+                                scaleY = scale
+                                translationX = offset.x
+                                translationY = offset.y
+                            }
+                    )
+                }
                 AsyncImage(
-                    model = displayUrl,
+                    model = fullImageRequest,
                     contentDescription = rawCaption.ifBlank { LinDoReaderCopy.IMAGE_PREVIEW_DESC.text },
                     contentScale = ContentScale.Fit,
                     filterQuality = androidx.compose.ui.graphics.FilterQuality.High,
+                    onSuccess = {
+                        fullLoaded = true
+                    },
                     onError = {
                         if (!loadOriginalFailed && previewUrl != fullUrl && previewUrl.isNotBlank()) {
                             loadOriginalFailed = true
@@ -1757,7 +1788,7 @@ internal fun PostImageLightboxDialog(
                     },
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(horizontal = 24.dp, vertical = 64.dp)
+                        .padding(horizontal = 8.dp, vertical = 52.dp)
                         .graphicsLayer {
                             scaleX = scale
                             scaleY = scale

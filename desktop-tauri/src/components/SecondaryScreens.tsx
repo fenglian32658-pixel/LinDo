@@ -9890,6 +9890,9 @@ export const ImageLightboxModal: React.FC<{
   const currentSrc = gallery[idx] || src;
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
+  const [naturalSize, setNaturalSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
+  const [stageSize, setStageSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
+  const stageRef = useRef<HTMLDivElement | null>(null);
   const [copiedMode, setCopiedMode] = useState<"none" | "image" | "link" | "saved">("none");
   const dragRef = useRef<{ active: boolean; startX: number; startY: number; baseX: number; baseY: number }>({
     active: false,
@@ -9903,7 +9906,40 @@ export const ImageLightboxModal: React.FC<{
   useEffect(() => {
     setZoom(1);
     setPan({ x: 0, y: 0 });
+    setNaturalSize({ w: 0, h: 0 });
   }, [currentSrc]);
+
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+    const update = () => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        setStageSize({ w: rect.width, h: rect.height });
+      }
+    };
+    update();
+    if (typeof ResizeObserver !== "undefined") {
+      const ro = new ResizeObserver(update);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }
+    window.addEventListener("resize", update);
+    return () => window.removeEventListener("resize", update);
+  }, []);
+
+  const fittedBaseSize = useMemo(() => {
+    if (naturalSize.w <= 0 || naturalSize.h <= 0 || stageSize.w <= 0 || stageSize.h <= 0) {
+      return null;
+    }
+    const maxW = Math.max(120, stageSize.w - 16);
+    const maxH = Math.max(120, stageSize.h - 16);
+    const ratio = Math.min(maxW / naturalSize.w, maxH / naturalSize.h, 1);
+    return {
+      w: Math.max(1, naturalSize.w * ratio),
+      h: Math.max(1, naturalSize.h * ratio),
+    };
+  }, [naturalSize, stageSize]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -9915,7 +9951,7 @@ export const ImageLightboxModal: React.FC<{
         setIdx((i) => (i + 1) % gallery.length);
       } else if (e.key === "+" || e.key === "=") {
         e.preventDefault();
-        setZoom((z) => Math.min(4, Number((z + 0.25).toFixed(2))));
+        setZoom((z) => Math.min(6, Number((z + 0.25).toFixed(2))));
       } else if (e.key === "-") {
         e.preventDefault();
         setZoom((z) => {
@@ -9995,7 +10031,7 @@ export const ImageLightboxModal: React.FC<{
         e.stopPropagation();
         const step = e.deltaY < 0 ? 0.18 : -0.18;
         setZoom((z) => {
-          const next = Math.max(0.5, Math.min(4, Number((z + step).toFixed(2))));
+          const next = Math.max(0.5, Math.min(6, Number((z + step).toFixed(2))));
           if (next <= 1) setPan({ x: 0, y: 0 });
           return next;
         });
@@ -10042,6 +10078,7 @@ export const ImageLightboxModal: React.FC<{
       )}
 
       <div
+        ref={stageRef}
         className="flex flex-1 items-center justify-center overflow-hidden w-full"
         onClick={onClose}
       >
@@ -10049,6 +10086,12 @@ export const ImageLightboxModal: React.FC<{
           src={displaySrc}
           alt=""
           draggable={false}
+          onLoad={(e) => {
+            const target = e.currentTarget;
+            if (target.naturalWidth > 0 && target.naturalHeight > 0) {
+              setNaturalSize({ w: target.naturalWidth, h: target.naturalHeight });
+            }
+          }}
           onClick={(e) => e.stopPropagation()}
           onDoubleClick={(e) => {
             e.stopPropagation();
@@ -10056,7 +10099,7 @@ export const ImageLightboxModal: React.FC<{
               setZoom(1);
               setPan({ x: 0, y: 0 });
             } else {
-              setZoom(2);
+              setZoom(2.5);
             }
           }}
           onMouseDown={(e) => {
@@ -10071,11 +10114,28 @@ export const ImageLightboxModal: React.FC<{
               baseY: pan.y,
             };
           }}
-          style={{
-            transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,
-            transition: dragRef.current.active ? "none" : "transform 130ms ease",
-          }}
-          className="max-h-[82vh] max-w-[86vw] rounded-lg object-contain shadow-2xl"
+          style={
+            fittedBaseSize
+              ? {
+                  width: `${Math.round(fittedBaseSize.w * zoom)}px`,
+                  height: `${Math.round(fittedBaseSize.h * zoom)}px`,
+                  maxWidth: "none",
+                  maxHeight: "none",
+                  flexShrink: 0,
+                  transform: `translate3d(${Math.round(pan.x)}px, ${Math.round(pan.y)}px, 0)`,
+                  transition: dragRef.current.active
+                    ? "none"
+                    : "width 120ms ease, height 120ms ease, transform 120ms ease",
+                }
+              : {
+                  transform: `translate3d(${Math.round(pan.x)}px, ${Math.round(pan.y)}px, 0)`,
+                }
+          }
+          className={
+            fittedBaseSize
+              ? "rounded-lg object-contain shadow-2xl"
+              : "max-h-[84vh] max-w-[90vw] rounded-lg object-contain shadow-2xl"
+          }
         />
       </div>
 
@@ -10123,7 +10183,7 @@ export const ImageLightboxModal: React.FC<{
         </button>
         <button
           type="button"
-          onClick={() => setZoom((z) => Math.min(4, Number((z + 0.25).toFixed(2))))}
+          onClick={() => setZoom((z) => Math.min(6, Number((z + 0.25).toFixed(2))))}
           className="rounded-full p-1 hover:bg-white/10 cursor-pointer"
           title="放大 (+)"
         >

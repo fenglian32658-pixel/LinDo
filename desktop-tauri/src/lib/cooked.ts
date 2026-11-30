@@ -692,6 +692,23 @@ export function prepareCookedHtml(
     }
 
     if (el instanceof HTMLImageElement) {
+      const rawSrcset = (el.getAttribute("srcset") || "").trim();
+      const bestSrcsetCandidate = rawSrcset
+        ? rawSrcset
+            .split(",")
+            .map((part) => part.trim().split(/\s+/)[0] || "")
+            .filter(Boolean)
+            .pop() || ""
+        : "";
+      const rawFullCandidate =
+        el.getAttribute("data-full-src") ||
+        el.getAttribute("data-orig-src") ||
+        el.getAttribute("data-large-src") ||
+        bestSrcsetCandidate ||
+        "";
+      if (rawFullCandidate && !el.getAttribute("data-full-src")) {
+        el.setAttribute("data-full-src", resolveForumAssetUrl(rawFullCandidate));
+      }
       const rawSrc =
         el.getAttribute("src") ||
         el.getAttribute("data-orig-src") ||
@@ -699,11 +716,13 @@ export function prepareCookedHtml(
         "";
       let resolvedImmediateCache = false;
       let resolvedUrl = "";
+      let stripCrossOriginSrcset = false;
       if (rawSrc) {
         const resolved = resolveForumAssetUrl(rawSrc);
         resolvedUrl = resolved;
         el.setAttribute("data-canonical-src", resolved);
         if (needsSameOriginMediaBridge(resolved)) {
+          stripCrossOriginSrcset = true;
           const cachedBlob = getCachedForumMediaBlobUrl(resolved);
           if (cachedBlob) {
             el.setAttribute("src", cachedBlob);
@@ -749,6 +768,9 @@ export function prepareCookedHtml(
             el.classList.add("lindo-img-loading-fallback");
           }
         }
+      }
+      if (stripCrossOriginSrcset && rawSrcset) {
+        el.removeAttribute("srcset");
       }
     }
 

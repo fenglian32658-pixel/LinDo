@@ -2619,8 +2619,8 @@ class MainActivity : ComponentActivity() {
     private fun requestClearancePrewarmFromCore(reason: String) = Unit
 
     /**
-     * 静默验证专用宿主：1px 裁剪 + 非 0 透明度，内部 WebView 按真实手机视口尺寸布局并正常参与绘制，
-     * 对用户完全不可见，也不拦截任何触摸。与常驻 API WebView 的宿主隔离，互不 removeAllViews。
+     * 静默验证专用宿主：移出可视区域但保持 alpha=1、无裁剪与真实卡片尺寸，
+     * 让 Turnstile 在原生移动端 CSS 视口下自然渲染且不拦截任何触摸。与常驻 API WebView 的宿主隔离，互不 removeAllViews。
      */
     private fun ensureSilentVerifyHost(): ViewGroup? {
         val decorGroup = window?.decorView as? ViewGroup ?: return null
@@ -2628,12 +2628,17 @@ class MainActivity : ComponentActivity() {
         val host = object : android.widget.FrameLayout(this@MainActivity) {
             override fun dispatchTouchEvent(ev: android.view.MotionEvent?): Boolean = false
         }.apply {
-            alpha = 0.01f
-            clipChildren = true
+            alpha = 1f
+            translationX = -10_000f
+            clipChildren = false
+            clipToPadding = false
             isClickable = false
             isFocusable = false
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
-            layoutParams = ViewGroup.LayoutParams(1, 1)
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
         }
         decorGroup.addView(host)
         silentVerifyHost = host
@@ -2839,8 +2844,14 @@ class MainActivity : ComponentActivity() {
                     val host = ensureSilentVerifyHost() ?: return@withContext false
                     val cm = currentWebViewCookieManager()
                     val dm = resources.displayMetrics
-                    val viewportW = dm.widthPixels.coerceAtLeast(320)
-                    val viewportH = minOf(dm.heightPixels, (640f * dm.density).toInt()).coerceAtLeast(480)
+                    val viewportW = minOf(
+                        (dm.widthPixels - (32f * dm.density).toInt()).coerceAtLeast(300),
+                        (460f * dm.density).toInt()
+                    ).coerceAtLeast(300)
+                    val viewportH = minOf(
+                        (dm.heightPixels * 0.62f).toInt().coerceAtLeast(360),
+                        (420f * dm.density).toInt()
+                    ).coerceAtLeast(360)
                     val wv = WebView(this@MainActivity).apply {
                         bindWebViewToActiveProfile(this)
                         isFocusable = false
@@ -2848,8 +2859,8 @@ class MainActivity : ComponentActivity() {
                             javaScriptEnabled = true
                             domStorageEnabled = true
                             databaseEnabled = true
-                            useWideViewPort = true
-                            loadWithOverviewMode = true
+                            useWideViewPort = false
+                            loadWithOverviewMode = false
                             mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                         }
                         cm.setAcceptCookie(true)
@@ -3238,7 +3249,8 @@ class MainActivity : ComponentActivity() {
                 silentForegroundWriteJoined.set(false)
                 silentPanelRequested = false
                 val elapsedMs = System.currentTimeMillis() - startAt
-                val summary = "round=$activeRound trigger=${effectiveTrigger.name.lowercase()} reason=$reason outcome=$outcome effective=${silentVerifyEffective || foregroundDialogPassed} target=$verifyTargetFamily elapsed=${elapsedMs}ms hasCf=$succeeded profile=$activeWebViewProfileName net=${activeTransportSignature.ifBlank { "none" }}"
+                val hasLiveCfNow = !CookieSentinel.resolveWinningCookies(targetHost = "linux.do")["cf_clearance"]?.value.isNullOrBlank()
+                val summary = "round=$activeRound trigger=${effectiveTrigger.name.lowercase()} reason=$reason outcome=$outcome effective=${silentVerifyEffective || foregroundDialogPassed} target=$verifyTargetFamily elapsed=${elapsedMs}ms hasCf=$hasLiveCfNow profile=$activeWebViewProfileName net=${activeTransportSignature.ifBlank { "none" }}"
                 if (succeeded || outcome.startsWith("skipped:")) {
                     LinDoDiagnosticLogger.info(DiagnosticCategory.AUTH, "SilentVerify", "Cloudflare verification completed ($summary)")
                 } else {
@@ -4654,7 +4666,7 @@ class MainActivity : ComponentActivity() {
     internal suspend fun purgeCfCookiesInWebKit(cookieManager: CookieManager) =
         withContext(cookieIoDispatcher) {
             val cfCookieNames = do_.linux.lindo.core.network.ManualForceRefreshPolicy.CF_PURGEABLE_COOKIE_NAMES
-            val jobs = ArrayList<Pair<String, String>>(160)
+            val jobs = ArrayList<Pair<String, String>>(32)
             for (origin in listOf("https://linux.do", "https://www.linux.do")) {
                 for (name in cfCookieNames) {
                     jobs += origin to "$name=; Max-Age=0; Path=/; Secure; HttpOnly"
@@ -4668,29 +4680,19 @@ class MainActivity : ComponentActivity() {
                     jobs += origin to "$name=; Max-Age=0; Domain=.linux.do; Path=/; Secure; SameSite=None; Partitioned"
                 }
             }
-            for (name in cfCookieNames) {
-                jobs += "https://challenges.cloudflare.com" to "$name=; Max-Age=0; Path=/; Secure; HttpOnly"
-                jobs += "https://challenges.cloudflare.com" to "$name=; Max-Age=0; Path=/; Secure"
-                jobs += "https://challenges.cloudflare.com" to "$name=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=None; Partitioned"
-                jobs += "https://challenges.cloudflare.com" to "$name=; Max-Age=0; Path=/; Secure; SameSite=None; Partitioned"
-                jobs += "https://challenges.cloudflare.com" to "$name=; Max-Age=0; Domain=.cloudflare.com; Path=/; Secure; HttpOnly"
-                jobs += "https://challenges.cloudflare.com" to "$name=; Max-Age=0; Domain=.cloudflare.com; Path=/; Secure; SameSite=None; Partitioned"
-            }
             if (androidx.webkit.WebViewFeature.isFeatureSupported(androidx.webkit.WebViewFeature.GET_COOKIE_INFO)) {
-                for (origin in listOf("https://linux.do", "https://challenges.cloudflare.com")) {
-                    val infos = runCatching {
-                        androidx.webkit.CookieManagerCompat.getCookieInfo(cookieManager, origin)
-                    }.getOrDefault(emptyList())
-                    for (rawSetCookie in infos) {
-                        val firstPart = rawSetCookie.substringBefore(';').trim()
-                        val cName = firstPart.substringBefore('=').trim()
-                        if (cName in cfCookieNames) {
-                            val attrs = rawSetCookie.substringAfter(';', "").trim()
-                            jobs += origin to do_.linux.lindo.core.network.ManualForceRefreshPolicy.buildExpiredSetCookieSpec(
-                                cookieName = cName,
-                                rawAttrs = attrs
-                            )
-                        }
+                val infos = runCatching {
+                    androidx.webkit.CookieManagerCompat.getCookieInfo(cookieManager, "https://linux.do")
+                }.getOrDefault(emptyList())
+                for (rawSetCookie in infos) {
+                    val firstPart = rawSetCookie.substringBefore(';').trim()
+                    val cName = firstPart.substringBefore('=').trim()
+                    if (cName in cfCookieNames) {
+                        val attrs = rawSetCookie.substringAfter(';', "").trim()
+                        jobs += "https://linux.do" to do_.linux.lindo.core.network.ManualForceRefreshPolicy.buildExpiredSetCookieSpec(
+                            cookieName = cName,
+                            rawAttrs = attrs
+                        )
                     }
                 }
             }
@@ -6071,9 +6073,10 @@ private fun AndroidWebLoginModal(
                                 javaScriptEnabled = true
                                 domStorageEnabled = true
                                 databaseEnabled = true
-                                // 保持 WebView 原生 User-Agent 与 Sec-CH-UA Client Hints 完全一致，不暴露任何 window.LinDoJsBridge 全局变量
-                                useWideViewPort = true
-                                loadWithOverviewMode = true
+                                // 保持 WebView 原生 User-Agent 与 Sec-CH-UA Client Hints 完全一致，不暴露任何 window.LinDoJsBridge 全局变量；
+                                // 验证窗口禁用桌面级 980px 视口缩放，确保 Turnstile 以真实手机 CSS 视口渲染。
+                                useWideViewPort = !isVerificationFlow
+                                loadWithOverviewMode = !isVerificationFlow
                                 mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                             }
 

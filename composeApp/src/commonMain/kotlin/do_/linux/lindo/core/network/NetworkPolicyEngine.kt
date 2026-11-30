@@ -1025,13 +1025,10 @@ enum class RotatedXhrProbeOutcome {
  * 5. Safe user cancel (`×`) never auto-reopens and never drops login session cookies.
  */
 object ManualForceRefreshPolicy {
+    // Only clear stale `cf_clearance`; preserve Cloudflare bot-management & challenge state cookies
+    // (`__cf_bm`, `_cfuvid`, `cf_chl_rc_*`) so Turnstile never flags the browser as cookie-stripping.
     val CF_PURGEABLE_COOKIE_NAMES: Set<String> = setOf(
-        "cf_clearance",
-        "__cf_bm",
-        "_cfuvid",
-        "cf_chl_rc_i",
-        "cf_chl_rc_ni",
-        "cf_chl_rc_m"
+        "cf_clearance"
     )
 
     fun allowForceRefresh(

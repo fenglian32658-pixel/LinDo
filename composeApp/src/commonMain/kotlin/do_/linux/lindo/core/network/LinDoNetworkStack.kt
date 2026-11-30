@@ -3135,7 +3135,7 @@ object LinuxDoRepository {
             NetworkPolicyEngine.priorityGate.acquire(if (isSilentTiming) RequestPriority.LOW else reqPriority)
         } else null
         try {
-            if (!explicitAuthExchange) {
+            if (!explicitAuthExchange && (!UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit || !isForegroundRequest || isSilentTiming)) {
                 val pacerCost = if (isSilentTiming) 0.5 else 1.0
                 val pacerDelayMs = NetworkPolicyEngine.apiTokenBucket.reserveDelayMs(cost = pacerCost)
                 if (pacerDelayMs > 0L && !deadline.isExpired() && (!isSilentTiming || deadline.remainingMs() > 1_500L)) {
@@ -3190,8 +3190,10 @@ object LinuxDoRepository {
                         onPreSendFailure?.invoke(diagReason)
                     }
                     val isLocalSyntheticPause = (result != null && isLocalPausedVerificationResponse(result.second)) ||
-                        diagReason == "silent_blocked_during_verify"
-                    if (!isSilentTiming && !isLocalSyntheticPause && (result == null || !isExpectedResponse(result.first, result.second))) {
+                        diagReason == "silent_blocked_during_verify" ||
+                        diagReason == "app_paused"
+                    val isExpectedOtpRedirect = result?.first == 302 && url.contains("/session/otp/", ignoreCase = true)
+                    if (!isSilentTiming && !isLocalSyntheticPause && !isExpectedOtpRedirect && (result == null || !isExpectedResponse(result.first, result.second))) {
                         val cfFlag = if (result != null && looksLikeCloudflareChallenge(result.second)) "challenge" else null
                         val cleanSnippet = when {
                             result != null -> result.second.removePrefix(CF_MITIGATED_CHALLENGE_PREFIX)

@@ -6,6 +6,7 @@ import {
   prepareCookedHtml,
   prepareCookedHtmlCached,
 } from "../lib/cooked";
+import { generateMessageBusClientId } from "../lib/messageBus";
 
 describe("prepareCookedHtml — Discourse rich content & regressions", () => {
   it("transforms Obsidian collapsible [+]/[-] and static callouts matching Linux.do Web", () => {
@@ -263,5 +264,19 @@ describe("Internal forum link parser & external URL safety", () => {
     expect(classifyExternalUrl("javascript:alert(1)").tier).toBe("BLOCKED");
     expect(classifyExternalUrl("https://evil.example/steal", "https://github.com/org/repo").tier).toBe("RISKY");
     expect(classifyExternalUrl("https://linux.do/t/topic/123").tier).toBe("INTERNAL");
+  });
+
+  it("extracts highest-resolution data-full-src from srcset and strips cross-origin srcset", () => {
+    const html = `<p><img src="/uploads/default/optimized/4X/a_2_690x388.png" srcset="/uploads/default/optimized/4X/a_2_690x388.png, /uploads/default/optimized/4X/a_2_1035x582.png 1.5x, /uploads/default/original/4X/a.png 2x" width="690" height="388"></p>`;
+    const out = prepareCookedHtml(html);
+    expect(out).toContain('data-full-src="https://linux.do/uploads/default/original/4X/a.png"');
+    expect(out).not.toContain("srcset=");
+  });
+
+  it("generates 32-char lowercase alphanumeric MessageBus clientId without underscores", () => {
+    for (let i = 0; i < 8; i += 1) {
+      const id = generateMessageBusClientId();
+      expect(id).toMatch(/^[a-z0-9]{32}$/);
+    }
   });
 });

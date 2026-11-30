@@ -13328,7 +13328,6 @@ internal fun CommunityPostContent(
             var loadingUnloadedParent by remember(resolvedTopicId, targetReplyFloorNum, repliedHtml) {
                 mutableStateOf(false)
             }
-            var expandParentInline by remember(postId, targetReplyFloorNum) { mutableStateOf(false) }
             LaunchedEffect(resolvedTopicId, targetReplyFloorNum, repliedHtml) {
                 if (repliedHtml == null && resolvedTopicId > 0 && fetchedParentPost == null) {
                     loadingUnloadedParent = true
@@ -13415,7 +13414,7 @@ internal fun CommunityPostContent(
                                 fontSize = 12.8.sp,
                                 lineHeight = 18.sp,
                                 color = palette.inkSecondary,
-                                maxLines = if (expandParentInline) 6 else 1,
+                                maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
@@ -13431,44 +13430,7 @@ internal fun CommunityPostContent(
                                 .background(palette.subtleSurface)
                         )
                     }
-                    if (!effectiveParentHtml.isNullOrBlank()) {
-                        Text(
-                            text = if (expandParentInline) "收起" else "展开原楼",
-                            fontSize = 11.2.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = palette.activeChipText,
-                            modifier = Modifier
-                                .testTag("reply_parent_expand_toggle")
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(palette.subtleSurface)
-                                .pointerHoverIcon(PointerIcon.Hand)
-                                .clickable { expandParentInline = !expandParentInline }
-                                .padding(horizontal = 6.dp, vertical = 3.dp)
-                        )
-                    }
                     Icon(LinDoIcons.ChevronRight, null, Modifier.size(13.dp), tint = palette.inkTertiary)
-                }
-                AnimatedVisibility(visible = expandParentInline && !effectiveParentHtml.isNullOrBlank()) {
-                    val parentNodes = remember(effectiveParentHtml) {
-                        effectiveParentHtml?.let { DiscourseAstParser.parseCookedHtml(it) }.orEmpty()
-                    }
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(palette.subtleSurface.copy(alpha = 0.65f))
-                            .padding(10.dp)
-                    ) {
-                        PostRichContent(
-                            nodes = parentNodes,
-                            palette = palette,
-                            onOpenLink = onOpenWebUrl,
-                            originalUrl = originalUrl,
-                            postId = fetchedParentPost?.id,
-                            onRequestLogin = onRequestLogin,
-                            onJumpToFloorNumber = onJumpToFloorNumber
-                        )
-                    }
                 }
             }
         }

@@ -394,17 +394,16 @@ pub fn decide_should_use_ech(mode: EchRoutingMode, env: &NetEnv) -> (bool, bool)
 pub fn decide_should_use_ech_with_fallback(
     mode: EchRoutingMode,
     env: &NetEnv,
-    proxy_tunnel_unreachable: bool,
+    _proxy_tunnel_unreachable: bool,
 ) -> (bool, bool) {
     match mode {
         EchRoutingMode::SystemDefault => (false, false),
         EchRoutingMode::SmartAuto => {
             if !env.has_proxy_or_vpn() {
                 (true, false)
-            } else if proxy_tunnel_unreachable && !env.tun_active {
-                // Dead local HTTP proxy or fake proxy rule under SmartAuto: automatically fall back to local ECH
-                (true, false)
             } else {
+                // Strict binary routing: whenever a system proxy or VPN/TUN is active,
+                // unconditionally route through the system proxy/VPN without silently flipping to direct ECH.
                 (false, false)
             }
         }
@@ -418,15 +417,9 @@ pub fn decide_should_use_ech_with_fallback(
     }
 }
 
-/// Marks the detected system proxy as unreachable under `SmartAuto` so the next reconcile
-/// automatically falls back to direct ECH (reset automatically on mode or network signature change).
+/// Binary routing policy never overrides an active system proxy/VPN into direct ECH.
 pub fn note_proxy_tunnel_unreachable() -> bool {
-    let env = detect_net_env();
-    if env.sys_proxy && !env.tun_active {
-        !PROXY_TUNNEL_UNREACHABLE.swap(true, Ordering::AcqRel)
-    } else {
-        false
-    }
+    false
 }
 
 pub fn format_status_subtitle(
@@ -973,10 +966,10 @@ mod tests {
             EchRoutingMode::EchPriority
         );
 
-        // Unreachable local HTTP proxy under SmartAuto promotes to direct ECH, whereas global TUN still yields
+        // Binary SmartAuto strictly respects active system proxy and global TUN without flipping to direct ECH
         assert_eq!(
             decide_should_use_ech_with_fallback(EchRoutingMode::SmartAuto, &sys_proxy_env, true),
-            (true, false)
+            (false, false)
         );
         assert_eq!(
             decide_should_use_ech_with_fallback(EchRoutingMode::SmartAuto, &tun_env, true),

@@ -486,9 +486,6 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
   const [loadingRepliesPostId, setLoadingRepliesPostId] = useState<number | null>(null);
   const [resolvedParentMap, setResolvedParentMap] = useState<Record<number, PostItemModel>>({});
   const [loadingParentFloors, setLoadingParentFloors] = useState<Set<number>>(() => new Set());
-  const [expandedParentPreviewIds, setExpandedParentPreviewIds] = useState<Set<number>>(
-    () => new Set()
-  );
   const [returnFloor, setReturnFloor] = useState<number | null>(null);
   const attemptedParentFloorsRef = useRef<Set<number>>(new Set());
   const jumpToFloorRef = useRef<(floorNum: number, returnFromFloor?: number, clearReturn?: boolean) => void>(
@@ -1116,7 +1113,6 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
     setExpandedLinkPostIds(new Set());
     setResolvedParentMap({});
     setLoadingParentFloors(new Set());
-    setExpandedParentPreviewIds(new Set());
     setReturnFloor(null);
     setTocOpen(false);
     setFindOpen(false);
@@ -2648,8 +2644,6 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
               const isParentPreviewLoading = Boolean(
                 targetReplyFloor && !repliedPost && loadingParentFloors.has(targetReplyFloor)
               );
-              const isParentExpanded = expandedParentPreviewIds.has(post.id);
-              const canExpandParent = Boolean(repliedPost && parentPreviewMeta?.isLongOrRich);
               const targetReplyUsername =
                 repliedPost?.username || post.replyToUsername || "";
               const targetReplyDisplayName =
@@ -2982,21 +2976,17 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                   {targetReplyFloor && !alreadyQuotedSameFloor && (
                     <div
                       onClick={() => {
-                        if (!isParentExpanded) {
-                          void jumpToFloor(targetReplyFloor, post.postNumber);
-                        }
+                        void jumpToFloor(targetReplyFloor, post.postNumber);
                       }}
-                      role={isParentExpanded ? undefined : "button"}
-                      tabIndex={isParentExpanded ? undefined : 0}
+                      role="button"
+                      tabIndex={0}
                       onKeyDown={(e) => {
-                        if (!isParentExpanded && (e.key === "Enter" || e.key === " ")) {
+                        if (e.key === "Enter" || e.key === " ") {
                           e.preventDefault();
                           void jumpToFloor(targetReplyFloor, post.postNumber);
                         }
                       }}
-                      className={`mt-1.5 rounded-r-lg border-l-2 pl-2.5 pr-2 py-1.5 ${
-                        isParentExpanded ? "" : "lindo-interactive cursor-pointer"
-                      }`}
+                      className="lindo-interactive mt-1.5 cursor-pointer rounded-r-lg border-l-2 pl-2.5 pr-2 py-1.5"
                       style={{
                         borderLeftColor: "color-mix(in srgb, var(--brand-gold) 65%, var(--hairline))",
                         backgroundColor: "color-mix(in srgb, var(--subtle-surface) 64%, transparent)",
@@ -3042,30 +3032,6 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                         </div>
 
                         <div className="flex shrink-0 items-center gap-0.5">
-                          {canExpandParent && (
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setExpandedParentPreviewIds((prev) => {
-                                  const next = new Set(prev);
-                                  if (next.has(post.id)) next.delete(post.id);
-                                  else next.add(post.id);
-                                  return next;
-                                });
-                              }}
-                              title={isParentExpanded ? "收起原楼" : "展开原楼"}
-                              aria-label={isParentExpanded ? "收起原楼" : "展开原楼"}
-                              className="lindo-interactive flex h-6 w-6 items-center justify-center rounded-full"
-                              style={{ color: "var(--ink-tertiary)" }}
-                            >
-                              {isParentExpanded ? (
-                                <LinDoIcons.ChevronUp size={13.5} />
-                              ) : (
-                                <LinDoIcons.ChevronDown size={13.5} />
-                              )}
-                            </button>
-                          )}
                           <button
                             type="button"
                             onClick={(e) => {
@@ -3082,17 +3048,9 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                         </div>
                       </div>
 
-                      {isParentExpanded && repliedPost ? (
-                        <MemoizedCookedBody
-                          rawHtml={repliedPost.cookedHtml}
-                          stripPolls={false}
-                          currentTopicId={summary.id}
-                          onCookedClick={handleCookedClick}
-                          className="lindo-cooked lindo-cooked-reply lindo-hairline-t mt-1.5 pt-1.5 text-[13.5px]"
-                        />
-                      ) : parentPreviewMeta?.snippet ||
+                      {(parentPreviewMeta?.snippet ||
                         parentPreviewMeta?.firstImageUrl ||
-                        isParentPreviewLoading ? (
+                        isParentPreviewLoading) && (
                         <div className="mt-0.5 flex items-center justify-between gap-2 pl-[24px]">
                           <p
                             className="min-w-0 flex-1 line-clamp-2 text-[12.5px] leading-[1.48]"
@@ -3109,7 +3067,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                             />
                           )}
                         </div>
-                      ) : null}
+                      )}
                     </div>
                   )}
 

@@ -136,19 +136,13 @@ pub fn effective_force_refresh(requested: VerifyPresentation, force_refresh: boo
     requested == VerifyPresentation::Manual && force_refresh
 }
 
-/// Strip ONLY Cloudflare clearance/bot-management cookies while strictly preserving Discourse
-/// login session cookies (`_t`, `_forum_session`) and all unrelated cookies.
+/// Strip ONLY stale `cf_clearance` while strictly preserving Discourse login session cookies
+/// (`_t`, `_forum_session`) as well as Cloudflare bot-management cookies (`__cf_bm`, `_cfuvid`, `cf_chl_rc_*`).
 pub fn strip_cf_cookies_preserving_session(raw_cookies: &str) -> String {
     raw_cookies
         .split(';')
         .map(|s| s.trim())
-        .filter(|s| {
-            !s.is_empty()
-                && !s.starts_with("cf_clearance=")
-                && !s.starts_with("__cf_bm=")
-                && !s.starts_with("_cfuvid=")
-                && !s.starts_with("cf_chl_rc_")
-        })
+        .filter(|s| !s.is_empty() && !s.starts_with("cf_clearance="))
         .collect::<Vec<_>>()
         .join("; ")
 }
@@ -2539,12 +2533,17 @@ mod tests {
         assert!(!effective_force_refresh(VerifyPresentation::Manual, false));
         assert!(effective_force_refresh(VerifyPresentation::Manual, true));
 
-        // `_t` and `_forum_session` login cookies MUST NEVER be touched when purging `cf_clearance`
+        // `_t`, `_forum_session`, and Cloudflare bot-management cookies (`__cf_bm`, `_cfuvid`, `cf_chl_rc_*`)
+        // MUST NEVER be touched when purging stale `cf_clearance`
         let raw = "_t=secret_login_token; cf_clearance=old_cf_123; __cf_bm=bm_abc; _cfuvid=uv_1; cf_chl_rc_m=1; _forum_session=sess_xyz";
         let stripped = strip_cf_cookies_preserving_session(raw);
-        assert_eq!(stripped, "_t=secret_login_token; _forum_session=sess_xyz");
+        assert_eq!(
+            stripped,
+            "_t=secret_login_token; __cf_bm=bm_abc; _cfuvid=uv_1; cf_chl_rc_m=1; _forum_session=sess_xyz"
+        );
         assert!(stripped.contains("_t=secret_login_token"));
         assert!(stripped.contains("_forum_session=sess_xyz"));
+        assert!(stripped.contains("__cf_bm=bm_abc"));
         assert!(!stripped.contains("cf_clearance="));
     }
 

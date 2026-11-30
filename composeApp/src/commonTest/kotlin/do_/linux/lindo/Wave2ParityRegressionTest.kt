@@ -89,6 +89,10 @@ class Wave2ParityRegressionTest {
             steadyIntervalMs = 12_000L,
             backgroundSleepMs = 18_000L
         )
+        assertTrue(
+            client.clientId.matches(Regex("^[a-z0-9]{32}$")),
+            "MessageBus clientId must match Discourse Rack middleware [a-zA-Z0-9-]+ without underscores: ${client.clientId}"
+        )
         val notifEvents = CopyOnWriteArrayList<Pair<Long, JsonElement?>>()
         val topicEvents = CopyOnWriteArrayList<Pair<Long, JsonElement?>>()
         val unsubNotif = client.subscribe("/notification/42") { data, id -> notifEvents.add(id to data) }
@@ -496,7 +500,7 @@ class Wave2ParityRegressionTest {
         assertEquals("secret_login_token", remaining["_t"]?.value, "_t login cookie MUST NEVER be purged")
         assertEquals("sess_123", remaining["_forum_session"]?.value, "_forum_session MUST NEVER be purged")
         assertEquals(null, remaining["cf_clearance"], "cf_clearance must be purged")
-        assertEquals(null, remaining["__cf_bm"], "__cf_bm must be purged")
+        assertEquals("bm_1", remaining["__cf_bm"]?.value, "__cf_bm bot-management cookie MUST be preserved")
 
         // Invariant 3: outcome evaluation (new ticket pass, clean-IP 200 zero-loop pass, stale rejection, challenge wait)
         val staleSet = setOf("old_cf_abc")

@@ -1346,15 +1346,10 @@ pub async fn native_call(
             let mut deleted: Vec<String> = Vec::new();
             if let Ok(existing) = read_forum_cookies_async(&wv).await {
                 for c in existing {
-                    if matches!(
-                        c.name.as_str(),
-                        "cf_clearance" | "__cf_bm" | "cf_chl_rc_ni" | "cf_chl_rc_i" | "cf_chl_rc_m"
-                    ) {
-                        if c.name == "cf_clearance" {
-                            let val = c.value.clone();
-                            if !val.is_empty() && !deleted.contains(&val) {
-                                deleted.push(val);
-                            }
+                    if c.name == "cf_clearance" {
+                        let val = c.value.clone();
+                        if !val.is_empty() && !deleted.contains(&val) {
+                            deleted.push(val);
                         }
                         let _ = delete_forum_cookie_async(&wv, c).await;
                     }

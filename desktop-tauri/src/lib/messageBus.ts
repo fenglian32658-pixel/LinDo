@@ -17,6 +17,24 @@ export interface MessageBusEvent {
 
 type ChannelHandler = (data: any, messageId: number) => void;
 
+const MESSAGE_BUS_ID_CHARS = "0123456789abcdefghijklmnopqrstuvwxyz";
+
+export function generateMessageBusClientId(): string {
+  const bytes = new Uint8Array(32);
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < 32; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  let out = "";
+  for (let i = 0; i < 32; i += 1) {
+    out += MESSAGE_BUS_ID_CHARS[bytes[i] % MESSAGE_BUS_ID_CHARS.length];
+  }
+  return out;
+}
+
 class DiscourseMessageBusClient {
   private readonly clientId: string;
   private readonly handlers = new Map<string, Set<ChannelHandler>>();
@@ -28,8 +46,7 @@ class DiscourseMessageBusClient {
   private visibilityListenerBound = false;
 
   constructor() {
-    const rand = Math.random().toString(36).slice(2, 10);
-    this.clientId = `lindo_${Date.now().toString(36)}_${rand}`;
+    this.clientId = generateMessageBusClientId();
   }
 
   private bindVisibility(): void {

@@ -180,10 +180,6 @@ internal object MacBrowserTransport {
         lastSeededToken = appToken ?: ""
     }
     private suspend fun verify(login: Boolean): Boolean = withContext(Dispatchers.IO) {
-        if (LinuxDoRepository.isRateLimitedNow()) {
-            PlatformSessionRecovery.verificationMessage = "站点暂时限制了请求，请稍后再试。"
-            return@withContext false
-        }
         if (!recovery.tryLock()) return@withContext false
         DesktopNetworkPolicy.verifying = true
         val generation = UserApiKeyAuthManager.sessionGeneration
@@ -357,7 +353,6 @@ internal object MacBrowserTransport {
     }
     private suspend fun request(url: String, method: String, form: Map<String,String>?, headers: Map<String,String>, active: MacWebSession? = null): Pair<Int,String>? = withContext(Dispatchers.IO) {
         if (!allowed(url)) return@withContext null
-        if (LinuxDoRepository.isRateLimitedNow()) return@withContext 429 to """{"errors":["请求较频繁，请稍后再试"]}"""
         val web = active ?: readySession()
         val expectsHtml = headers.entries.any { it.key.equals("Accept", true) && it.value.startsWith("text/html", true) }
         val defaultHeaders = if (expectsHtml) mapOf("Accept" to "text/html") else mapOf("Accept" to "application/json", "X-Requested-With" to "XMLHttpRequest")
@@ -427,7 +422,7 @@ internal object MacBrowserTransport {
         } catch (cancelled: CancellationException) { throw cancelled } catch (_: Throwable) { null }
     }
     private suspend fun binary(url: String): UserApiKeyAuthManager.BinaryHttpPayload? = withContext(Dispatchers.IO) {
-        if (!allowed(url) || LinuxDoRepository.isRateLimitedNow()) return@withContext null
+        if (!allowed(url)) return@withContext null
         val web = readySession()
         runCatching {
             val quoted = JsonPrimitive(url).toString()
@@ -452,7 +447,6 @@ internal object MacBrowserTransport {
     }
     /** Keep uploads on the same browser session as reads and writes; never replay a timed-out POST. */
     private suspend fun upload(name: String, mime: String, bytes: ByteArray): Pair<Int, String>? = withContext(Dispatchers.IO) {
-        if (LinuxDoRepository.isRateLimitedNow()) return@withContext 429 to """{"errors":["请求较频繁，请稍后再试"]}"""
         val web = readySession()
         val config = buildJsonObject {
             put("name", name); put("mime", mime)

@@ -747,12 +747,10 @@ pub async fn native_call(
                 let mut deleted: Vec<String> = Vec::new();
                 if let Ok(existing) = wv.cookies_for_url(forum_url) {
                     for c in existing {
-                        if c.name() == "cf_clearance" || c.name() == "__cf_bm" {
-                            if c.name() == "cf_clearance" {
-                                let val = c.value().to_string();
-                                if !val.is_empty() && !deleted.contains(&val) {
-                                    deleted.push(val);
-                                }
+                        if c.name() == "cf_clearance" {
+                            let val = c.value().to_string();
+                            if !val.is_empty() && !deleted.contains(&val) {
+                                deleted.push(val);
                             }
                             let _ = wv.delete_cookie(c);
                         }

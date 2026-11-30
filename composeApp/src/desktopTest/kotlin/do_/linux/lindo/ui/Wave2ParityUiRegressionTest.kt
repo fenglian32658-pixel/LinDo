@@ -573,9 +573,9 @@ class Wave2ParityUiRegressionTest {
                 }
             }
 
-            // 1. Auto-fetched parent preview + inline 展开原楼
+            // 1. Auto-fetched parent preview card (concise click-to-jump without redundant inline expand button)
             waitForText("这是自动补拉的一楼完整原帖正文内容", substring = true)
-            edt { onNodeWithTag("reply_parent_expand_toggle").assertIsDisplayed() }
+            edt { onNodeWithTag("reply_parent_expand_toggle").assertDoesNotExist() }
 
             // 2. Remote child replies toggle fetches /posts/7002/replies.json AND already-liked child reply can unlike (3 -> 2)
             edt { onNodeWithTag("post_child_replies_toggle_2").performClick() }

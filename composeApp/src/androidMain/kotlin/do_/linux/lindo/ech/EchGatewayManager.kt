@@ -717,7 +717,7 @@ object EchGatewayManager {
                 val portNow = synchronized(stateLock) { activeGatewayPort }
                 if (portNow > 0 && !proxyOverrideActive) {
                     applyWebViewProxyOverride(portNow, notifyRouteChanged = initDone)
-                } else if (initDone && (needNetUpdate || modeChanged)) {
+                } else if (initDone && (bypassChanged || modeChanged)) {
                     dispatchRouteChangedWhenProxySettled()
                 }
                 if (needNetUpdate || modeChanged) {
