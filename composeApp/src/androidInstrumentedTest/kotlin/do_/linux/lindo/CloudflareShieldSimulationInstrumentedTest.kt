@@ -713,4 +713,77 @@ class CloudflareShieldSimulationInstrumentedTest {
         }?.summary.orEmpty()
         assertTrue("Expected outcome=passed:rotated in SilentVerify log, got: $silentLog", silentLog.contains("outcome=passed:rotated"))
     }
+
+    /**
+     * 场景 S8（v1.1.19 真机主动刷盾死循环复现回归）：
+     * 当用户在设置点击「站点安全验证」时，`/challenge` 命中的 Cloudflare 强制 WAF 规则即使在已成功签发新有效票据
+     * `sim_cf_s8_manual_fresh` 后，重定向回 `GET /challenge` 仍继续返回 403 挑战页（不返回 404），但普通站点接口
+     * `/session/csrf.json` 已认可该新票据并返回 200 OK。
+     *
+     * 断言：
+     * 1) `AndroidWebLoginModal` 剥离 `#lindo-verify` 请求干净 `/challenge`；
+     * 2) 挑战提交重定向后通过同源 `/session/csrf.json` XHR 确认新票据有效并立即自动收起完成，绝不无限重刷验证框！
+     */
+    @Test
+    fun s8_manualVerifyWhenChallengeEndpointReChallenges_completesSingleShotWithoutLoop() {
+        seedLoggedInPrefsAndCookies(initialCf = "sim_cf_s8_incumbent")
+        val modalMint = AtomicBoolean(false)
+
+        MainActivity.webViewTestInterceptor = MainActivity.WebViewTestInterceptor { role, req ->
+            val host = req.url?.host.orEmpty()
+            val path = req.url?.path.orEmpty()
+            val method = req.method.orEmpty().uppercase()
+            val liveCf = readLiveCfClearance()
+            hits.add(InterceptedHit(role, method, path, req.url.toString(), liveCf, req.isForMainFrame))
+            if (!host.equals("linux.do", ignoreCase = true)) return@WebViewTestInterceptor empty204()
+            when {
+                path == "/session/csrf.json" -> {
+                    if (liveCf == "sim_cf_s8_manual_fresh") {
+                        jsonResp(200, "OK", """{"csrf":"sim_csrf_s8_confirmed"}""")
+                    } else {
+                        challengeResp(403)
+                    }
+                }
+                path == "/site.json" -> jsonResp(200, "OK", """{"categories":[]}""")
+                path == "/session/current.json" -> jsonResp(200, "OK", """{"current_user":{"id":42,"username":"jedilus","name":"jedilus","trust_level":3}}""")
+                path == "/notifications.json" -> jsonResp(200, "OK", """{"notifications":[]}""")
+                path.startsWith("/message-bus/") -> jsonResp(404, "Not Found", "Not Found.")
+                path.startsWith("/challenge") && role == MainActivity.WebViewHostRole.INTERACTIVE_MODAL -> {
+                    if (modalMint.compareAndSet(false, true)) {
+                        mintCfClearanceDelayed("sim_cf_s8_manual_fresh", delayMs = 180L)
+                    }
+                    // 即使已签发 sim_cf_s8_manual_fresh，/challenge 始终继续返回 403 挑战页（模拟强制挑战规则死循环）
+                    challengeResp(403, interactive = true, autoSubmitAfterMs = 280L)
+                }
+                else -> jsonResp(200, "OK", """{"topic_list":{"topics":[]}}""")
+            }
+        }
+
+        launchAndWaitReady()
+        LinDoDiagnosticLogger.clearAllLogs()
+        hits.clear()
+
+        val modalBeforeManual = MainActivity.currentModalSessionNonceForTest()
+        composeRule.onNodeWithText("我的").performClick()
+        composeRule.waitForIdle()
+        composeRule.onAllNodes(hasScrollToNodeAction()).onLast().performScrollToNode(hasText("站点安全验证"))
+        composeRule.onNodeWithTag("settings_site_verify_row").performClick()
+        composeRule.waitUntil(timeoutMillis = 10_000L) {
+            MainActivity.currentModalSessionNonceForTest() > modalBeforeManual &&
+                !NetworkRecoveryPolicy.androidVerifying &&
+                readLiveCfClearance() == "sim_cf_s8_manual_fresh"
+        }
+        assertEquals("sim_cf_s8_manual_fresh", readLiveCfClearance())
+        assertTrue(
+            "WebView must strip #lindo-verify fragment on network load",
+            hits.filter { it.role == MainActivity.WebViewHostRole.INTERACTIVE_MODAL && it.path.startsWith("/challenge") }
+                .all { !it.url.contains("#lindo-verify") }
+        )
+        assertTrue(
+            "Expected rotated cf_clearance XHR confirmation log",
+            LinDoDiagnosticLogger.snapshotEntries().any {
+                it.tag == "SiteVerify" && it.summary.contains("confirmed via /session/csrf.json XHR")
+            }
+        )
+    }
 }

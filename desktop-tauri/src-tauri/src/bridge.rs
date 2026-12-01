@@ -2217,7 +2217,6 @@ impl BridgeEngine {
         }
     }
 
-    #[allow(dead_code)]
     async fn confirm_fresh_cf_clearance_via_xhr(
         &self,
         stale_cf: &mut std::collections::HashSet<String>,
@@ -2380,6 +2379,7 @@ impl BridgeEngine {
         let mut quiet_rounds = 0u32;
         let mut clean_ip_settle_ticks = 0u32;
         let mut clean_ip_probe_attempts = 0u32;
+        let mut probed_fresh_cfs: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut last_reload_epoch: Option<u64> = None;
         let mut terminated_reloaded = false;
         let mut pill_emitted = false;
@@ -2709,6 +2709,19 @@ impl BridgeEngine {
                 clean_ip_settle_ticks = 0;
                 clean_ip_probe_attempts = 0;
                 challenge_ticks += 1;
+
+                // When `/challenge` re-challenges after Turnstile already minted a rotated `cf_clearance`,
+                // confirm the rotated cookie against `/session/csrf.json` on a settled page (`challenge_ticks >= 10`, ~2.2s)
+                // so manual/reactive `/challenge` never enters an infinite Turnstile loop while still rejecting intermediate cookies.
+                if page_settled
+                    && challenge_ticks >= 10
+                    && self
+                        .confirm_fresh_cf_clearance_via_xhr(&mut stale_cf, &mut probed_fresh_cfs, true)
+                        .await
+                {
+                    disposition = UnifiedVerifyDisposition::Passed;
+                    break;
+                }
 
                 // Never close early on intermediate cookies while the challenge page is still active;
                 // wait for Turnstile to finish its form redirect and leave the challenge state (`is_origin_404 || ready`).

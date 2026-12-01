@@ -780,8 +780,10 @@ class Round4StabilityAndBadgesRegressionTest {
         var challengeActive = true
         var lastTimingsHeaders: Map<String, String> = emptyMap()
         withMockHttp(
-            handler = { _, method, _, headers ->
-                lastTimingsHeaders = headers
+            handler = { url, method, _, headers ->
+                if (url.contains("/topics/timings")) {
+                    lastTimingsHeaders = headers
+                }
                 if (method == "POST" && challengeActive) {
                     403 to "${CF_MITIGATED_CHALLENGE_PREFIX}<!DOCTYPE html><title>Just a moment...</title>"
                 } else {

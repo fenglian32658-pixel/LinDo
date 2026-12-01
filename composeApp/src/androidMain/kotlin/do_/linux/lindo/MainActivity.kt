@@ -2808,6 +2808,8 @@ class MainActivity : ComponentActivity() {
             val mainFrameFailed = java.util.concurrent.atomic.AtomicBoolean(false)
             val jsConsoleInteractiveBegin = java.util.concurrent.atomic.AtomicBoolean(false)
             val jsConsoleWidgetDom = java.util.concurrent.atomic.AtomicBoolean(false)
+            val silentChallengeSeen = java.util.concurrent.atomic.AtomicBoolean(false)
+            val silentPostChallengeNavCount = java.util.concurrent.atomic.AtomicInteger(0)
             val probeWakeSignal = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
             var interactiveWidgetReady = false
             var widgetFirstSeenAtMs = 0L
@@ -2879,11 +2881,13 @@ class MainActivity : ComponentActivity() {
                                 if (msg == "__lindo_cf_interactive_begin__") {
                                     jsConsoleInteractiveBegin.set(true)
                                     jsConsoleWidgetDom.set(true)
+                                    silentChallengeSeen.set(true)
                                     probeWakeSignal.trySend(Unit)
                                     return true
                                 }
                                 if (msg == "__lindo_cf_widget_dom__") {
                                     jsConsoleWidgetDom.set(true)
+                                    silentChallengeSeen.set(true)
                                     return true
                                 }
                                 return super.onConsoleMessage(consoleMessage)
@@ -2905,6 +2909,13 @@ class MainActivity : ComponentActivity() {
                                 if (tempWv === view) tempWv = null
                                 releaseNativeWebView(view, rendererGone = true)
                                 return true
+                            }
+                            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                                super.onPageStarted(view, url, favicon)
+                                if (silentChallengeSeen.get()) {
+                                    silentPostChallengeNavCount.incrementAndGet()
+                                    probeWakeSignal.trySend(Unit)
+                                }
                             }
                             override fun onPageCommitVisible(view: WebView?, url: String?) {
                                 super.onPageCommitVisible(view, url)
@@ -3014,12 +3025,21 @@ class MainActivity : ComponentActivity() {
                             probedFailedClearances = silentProbedFailedCfs
                         )
                         val cfRotatedNow = rotatedCandidate != null
-                        if (cfRotatedNow && freshCfDetectedAtMs == 0L) {
-                            freshCfDetectedAtMs = now
+                        if (cfRotatedNow) {
+                            if (freshCfDetectedAtMs == 0L) freshCfDetectedAtMs = now
+                        } else {
+                            freshCfDetectedAtMs = 0L
                         }
 
                         val parsed = decodeJsStringResult(evalJs(wv, do_.linux.lindo.core.network.webVerificationProbeScript()))
                             ?.let { runCatching { JSONObject(it) }.getOrNull() }
+
+                        if (parsed?.optBoolean("challenge") == true ||
+                            parsed?.optBoolean("widget") == true ||
+                            parsed?.optBoolean("stageDom") == true
+                        ) {
+                            silentChallengeSeen.set(true)
+                        }
 
                         if (parsed?.optBoolean("cfErrorPage") == true) {
                             if (cfErrorRecoveries < 2) {
@@ -3029,6 +3049,8 @@ class MainActivity : ComponentActivity() {
                                 freshCfDetectedAtMs = 0L
                                 jsConsoleInteractiveBegin.set(false)
                                 jsConsoleWidgetDom.set(false)
+                                silentChallengeSeen.set(false)
+                                silentPostChallengeNavCount.set(0)
                                 originLanded.set(false)
                                 originLandedAtMs.set(0L)
                                 do_.linux.lindo.ech.EchGatewayManager.rotateStickyIpAsync()
@@ -3064,6 +3086,33 @@ class MainActivity : ComponentActivity() {
                         if (parsed?.optBoolean("ok") == true) {
                             parsed.optString("csrf").takeIf { it.isNotBlank() }?.let { LinuxDoRepository.updateCsrfToken(it) }
                             return@withContext do_.linux.lindo.core.network.SilentProbeSignal.PASSED
+                        }
+
+                        // 若 Turnstile 已签发新 cf_clearance 且已完成挑战重定向（或持续停留挑战页 >= 2.2s），
+                        // 通过同源 /session/csrf.json XHR 验证票据有效性，防止 `/challenge` 强制 WAF 规则重刷二次盾牌死循环。
+                        if (rotatedCandidate != null &&
+                            (silentPostChallengeNavCount.get() >= 1 || (freshCfDetectedAtMs > 0L && (now - freshCfDetectedAtMs) >= 2_200L))
+                        ) {
+                            val xhrRaw = decodeJsStringResult(evalJs(wv, do_.linux.lindo.core.network.rotatedClearanceXhrProbeScript(rotatedCandidate)))
+                                ?.let { runCatching { JSONObject(it) }.getOrNull() }
+                            if (xhrRaw != null && !xhrRaw.optBoolean("pending", false)) {
+                                val xhrOutcome = do_.linux.lindo.core.network.ManualForceRefreshPolicy.evaluateRotatedXhrProbe(
+                                    status = xhrRaw.optInt("status", 0),
+                                    challenged = xhrRaw.optBoolean("challenged", false)
+                                )
+                                when (xhrOutcome) {
+                                    do_.linux.lindo.core.network.RotatedXhrProbeOutcome.CONFIRMED_PASS -> {
+                                        xhrRaw.optString("csrf").takeIf { it.isNotBlank() }?.let { LinuxDoRepository.updateCsrfToken(it) }
+                                        return@withContext do_.linux.lindo.core.network.SilentProbeSignal.PASSED
+                                    }
+                                    do_.linux.lindo.core.network.RotatedXhrProbeOutcome.REJECT_MARK_CHALLENGED,
+                                    do_.linux.lindo.core.network.RotatedXhrProbeOutcome.REJECT_DO_NOT_REPOLL -> {
+                                        silentProbedFailedCfs.add(rotatedCandidate)
+                                        freshCfDetectedAtMs = 0L
+                                    }
+                                    do_.linux.lindo.core.network.RotatedXhrProbeOutcome.TRANSIENT_ABORT_RETRYABLE -> Unit
+                                }
+                            }
                         }
 
                         val jsInteractive = jsConsoleInteractiveBegin.get() ||
@@ -5370,6 +5419,11 @@ private fun AndroidWebLoginModal(
     val isVerificationFlow = purpose == do_.linux.lindo.core.network.WebPagePurpose.VERIFICATION
     val isLoginFlow = purpose == do_.linux.lindo.core.network.WebPagePurpose.LOGIN
     val effectiveForceRefresh = isVerificationFlow && forceRefresh
+    // `#lindo-verify` 仅作客户端内部路由用途，发送给 WebView 网络栈时始终剥离 fragment，保持与静默验证的干净 `/challenge` 完全一致。
+    val networkInitialUrl = remember(initialUrl, isVerificationFlow) {
+        if (isVerificationFlow) initialUrl.substringBefore('#').ifBlank { "https://linux.do/challenge" }
+        else initialUrl
+    }
     val baseInitialClearances = remember(initialUrl, sessionNonce, openedClearance, openedAllClearances) {
         buildSet {
             openedClearance?.trim()?.takeIf { it.isNotEmpty() }?.let { add(it) }
@@ -5419,6 +5473,8 @@ private fun AndroidWebLoginModal(
     var interactiveChallengeActive by remember(initialUrl, sessionNonce) { mutableStateOf(false) }
     var challengeWidgetMounted by remember(initialUrl, sessionNonce) { mutableStateOf(false) }
     var challengeStageMounted by remember(initialUrl, sessionNonce) { mutableStateOf(false) }
+    var challengeSeenInModal by remember(initialUrl, sessionNonce) { mutableStateOf(false) }
+    var postChallengeNavCount by remember(initialUrl, sessionNonce) { mutableStateOf(0) }
     var modalWebViewGeneration by remember(initialUrl, sessionNonce) { mutableStateOf(0) }
     var showVerifyChannelRepairHint by remember(initialUrl, sessionNonce) { mutableStateOf(false) }
     var verificationNavigatingAway by remember(initialUrl, sessionNonce) { mutableStateOf(false) }
@@ -5458,13 +5514,15 @@ private fun AndroidWebLoginModal(
 
     fun reloadVerificationPage() {
         if (completed) return
-        pendingUrl = initialUrl
+        pendingUrl = networkInitialUrl
         pageLoadError = null
         rendererGone = false
         usedHandoffWebView = false
         interactiveChallengeActive = false
         challengeWidgetMounted = false
         challengeStageMounted = false
+        challengeSeenInModal = false
+        postChallengeNavCount = 0
         showVerifyChannelRepairHint = false
         verificationNavigatingAway = false
         challengeOrigin404Reached = false
@@ -5476,6 +5534,7 @@ private fun AndroidWebLoginModal(
         forceRefreshCsrfValue = null
         forceRefreshCsrfProbeStartedAtMs = 0L
         rotatedCfProbeStartedAtMs = 0L
+        rotatedCfFirstSeenAtMs = 0L
         verificationProbeStartedAtMs = 0L
         initialLoadDispatched = false
         pageProgress = 0
@@ -5485,7 +5544,7 @@ private fun AndroidWebLoginModal(
     fun tryFallbackToMainSiteOnce(targetWebView: WebView?, purgeStaleFirst: Boolean): Boolean {
         if (!isVerificationFlow || completed || fallbackMainSiteTried || targetWebView == null) return false
         fallbackMainSiteTried = true
-        val fallbackUrl = "https://linux.do/#lindo-verify"
+        val fallbackUrl = "https://linux.do/"
         pendingUrl = fallbackUrl
         pageLoadError = null
         interactiveChallengeActive = false
@@ -5669,14 +5728,73 @@ private fun AndroidWebLoginModal(
             }
         }
 
-        // 绝不将中间态 Cookie 出现或续期作为完成信号（避免提前 stopLoading 腰斩 `/challenge?__cf_chl_f_tk=...` 最后一步提交重定向）；
-        // 仅当 `/challenge` 主框架真正抵达无挑战源站响应（非挑战 404 或无挑战完成态 DOM `ok == true`）时才收尾。
+        // 绝不将中间态 Cookie 出现或续期作为直接完成信号（避免提前 stopLoading 腰斩 `/challenge?__cf_chl_f_tk=...` 最后一步提交重定向）；
+        // 优先等待 `/challenge` 主框架抵达无挑战源站 404 / `ok == true`；
+        // 当 Turnstile 已完成挑战提交重定向（`postChallengeNavCount >= 1`）或新票据已稳定停留 >= 2.2s 却因 `/challenge` 强制 WAF 规则再次回刷挑战页时，
+        // 通过同源 `/session/csrf.json` XHR 验证新 `cf_clearance` 已获源站放行后立即收尾，阻断无限刷盾循环。
         if (isVerificationFlow && challengeOrigin404Reached && !completed) {
             completeSiteVerification()
             return
         }
 
         val nowVerifyProbeMs = System.currentTimeMillis()
+        val observedVerifyCfs = if (isVerificationFlow) getAllCookieValues(rawCookies, "cf_clearance") else emptyList()
+        val rotatedCandidateNow = if (isVerificationFlow) {
+            CfClearanceAuthority.selectRotatedVerifyCandidate(
+                observedClearances = observedVerifyCfs,
+                initialClearances = currentEffectiveInitialClearances(),
+                purgedStaleClearances = purgedStaleClearances,
+                probedFailedClearances = probedFailedClearances
+            )
+        } else null
+        if (rotatedCandidateNow != null) {
+            if (rotatedCfFirstSeenAtMs == 0L) rotatedCfFirstSeenAtMs = nowVerifyProbeMs
+        } else {
+            rotatedCfFirstSeenAtMs = 0L
+        }
+        val readyToConfirmRotatedCf = isVerificationFlow &&
+            rotatedCandidateNow != null &&
+            pageLoadError == null &&
+            (postChallengeNavCount >= 1 || (rotatedCfFirstSeenAtMs > 0L && (nowVerifyProbeMs - rotatedCfFirstSeenAtMs) >= 2_200L))
+        if (readyToConfirmRotatedCf &&
+            (rotatedCfProbeStartedAtMs == 0L || (nowVerifyProbeMs - rotatedCfProbeStartedAtMs) >= 1_500L)
+        ) {
+            val candidateToProbe = rotatedCandidateNow!!
+            rotatedCfProbeStartedAtMs = nowVerifyProbeMs
+            val xhrEpoch = loginNavigationEpoch
+            webView.evaluateJavascript(do_.linux.lindo.core.network.rotatedClearanceXhrProbeScript(candidateToProbe)) { rawXhr ->
+                if (xhrEpoch != loginNavigationEpoch || webView !== webViewRef || completed) return@evaluateJavascript
+                val xhrObj = decodeJsStringResult(rawXhr)?.let { runCatching { JSONObject(it) }.getOrNull() }
+                if (xhrObj == null || xhrObj.optBoolean("pending", false)) {
+                    rotatedCfProbeStartedAtMs = 0L
+                    return@evaluateJavascript
+                }
+                rotatedCfProbeStartedAtMs = 0L
+                val xhrOutcome = do_.linux.lindo.core.network.ManualForceRefreshPolicy.evaluateRotatedXhrProbe(
+                    status = xhrObj.optInt("status", 0),
+                    challenged = xhrObj.optBoolean("challenged", false)
+                )
+                when (xhrOutcome) {
+                    do_.linux.lindo.core.network.RotatedXhrProbeOutcome.CONFIRMED_PASS -> {
+                        LinDoDiagnosticLogger.info(
+                            DiagnosticCategory.AUTH,
+                            "SiteVerify",
+                            "Rotated cf_clearance confirmed via /session/csrf.json XHR; completing without secondary /challenge loop (session=$sessionNonce, navs=$postChallengeNavCount)"
+                        )
+                        completeSiteVerification(freshCsrf = xhrObj.optString("csrf"))
+                    }
+                    do_.linux.lindo.core.network.RotatedXhrProbeOutcome.REJECT_MARK_CHALLENGED,
+                    do_.linux.lindo.core.network.RotatedXhrProbeOutcome.REJECT_DO_NOT_REPOLL -> {
+                        probedFailedClearances.add(candidateToProbe)
+                        onRecordProbedFailedClearance?.invoke(candidateToProbe)
+                        rotatedCfFirstSeenAtMs = 0L
+                        verificationNavigatingAway = false
+                    }
+                    do_.linux.lindo.core.network.RotatedXhrProbeOutcome.TRANSIENT_ABORT_RETRYABLE -> Unit
+                }
+            }
+        }
+
         val verifyProbeBusy = verificationProbeStartedAtMs > 0L && (nowVerifyProbeMs - verificationProbeStartedAtMs) < 1_500L
         if (isVerificationFlow && pageLoadError == null && !verifyProbeBusy) {
             verificationProbeStartedAtMs = nowVerifyProbeMs
@@ -5693,8 +5811,21 @@ private fun AndroidWebLoginModal(
                     val isChallengeNow = result?.optBoolean("challenge") == true
                     val hasWidgetNow = result?.optBoolean("widget") == true || result?.optBoolean("interactive") == true
                     val hasStageDomNow = result?.optBoolean("stageDom") == true
+                    if (isChallengeNow || hasWidgetNow || hasStageDomNow) {
+                        challengeSeenInModal = true
+                    }
                     if (isChallengeNow) {
-                        verificationNavigatingAway = false
+                        val latestRawNow = runCatching { cookieManager.getCookie("https://linux.do").orEmpty() }.getOrDefault("")
+                        val stillConfirmingRotatedAfterNav = postChallengeNavCount >= 1 &&
+                            CfClearanceAuthority.selectRotatedVerifyCandidate(
+                                observedClearances = getAllCookieValues(latestRawNow, "cf_clearance"),
+                                initialClearances = currentEffectiveInitialClearances(),
+                                purgedStaleClearances = purgedStaleClearances,
+                                probedFailedClearances = probedFailedClearances
+                            ) != null
+                        if (!stillConfirmingRotatedAfterNav) {
+                            verificationNavigatingAway = false
+                        }
                         webView.evaluateJavascript(buildVerificationCompactFrameJs(isDark), null)
                     }
                     if (hasWidgetNow) {
@@ -5778,7 +5909,7 @@ private fun AndroidWebLoginModal(
         val wv = webViewRef
         val loadJob = if (wv != null && !initialLoadDispatched && initialUrl.isNotBlank()) {
             initialLoadDispatched = true
-            pendingUrl = initialUrl
+            pendingUrl = networkInitialUrl
             pageLoadError = null
             modalScope.launch {
                 if ((isLoginFlow && (!UserApiKeyAuthManager.isAuthorized() || SavedAccounts.adding)) ||
@@ -5864,7 +5995,7 @@ private fun AndroidWebLoginModal(
                         }
                     }
                     if (!completed && webViewRef === wv) {
-                        wv.loadUrl(initialUrl)
+                        wv.loadUrl(networkInitialUrl)
                     }
                 }
             }
@@ -6097,6 +6228,7 @@ private fun AndroidWebLoginModal(
                                 onHandoffInitialClearancesResolved?.invoke(preHandoff)
                             }
                             usedHandoffWebView = true
+                            challengeSeenInModal = true
                             challengeWidgetMounted = true
                             interactiveChallengeActive = true
                             pageProgress = 100
@@ -6151,6 +6283,7 @@ private fun AndroidWebLoginModal(
                                     val msg = consoleMessage?.message().orEmpty()
                                     if (isVerificationFlow && viewOrSelfMatches()) {
                                         if ((msg == "__lindo_cf_widget_dom__" || msg == "__lindo_cf_interactive_begin__") && !verificationNavigatingAway) {
+                                            challengeSeenInModal = true
                                             challengeWidgetMounted = true
                                             showVerifyChannelRepairHint = false
                                             interactiveChallengeActive = true
@@ -6299,7 +6432,8 @@ private fun AndroidWebLoginModal(
                                         forceRefreshCsrfProbeStartedAtMs = 0L
                                         rotatedCfProbeStartedAtMs = 0L
                                         if (isVerificationFlow) {
-                                            if (interactiveChallengeActive) {
+                                            if (challengeSeenInModal || interactiveChallengeActive) {
+                                                postChallengeNavCount++
                                                 verificationNavigatingAway = true
                                             }
                                             interactiveChallengeActive = false

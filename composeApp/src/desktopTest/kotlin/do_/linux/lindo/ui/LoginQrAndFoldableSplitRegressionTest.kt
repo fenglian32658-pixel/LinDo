@@ -441,6 +441,41 @@ class LoginQrAndFoldableSplitRegressionTest {
         }
 
     @Test
+    fun androidTopBarsFloatAsTranslucentGlassOverScrollingHomeAndTopicReader() =
+        runDesktopComposeUiTest(width = 390, height = 840) {
+            isAndroidRuntimeOverrideForTest = true
+            UserApiKeyAuthManager.onSessionAuthenticated(
+                AuthenticatedUserProfile(userId = 42, username = "lucas", displayName = "Lucas", trustLevel = 3),
+                rawCookies = "_t=valid_session_cookie"
+            )
+            setContent { LinDoApp(systemAnimationsEnabled = false) }
+            waitForText("折叠屏沉浸阅读测试主帖")
+            edt {
+                val homeGlass = onNodeWithTag("home_top_glass_bar").fetchSemanticsNode().boundsInRoot
+                val feed = onAllNodes(hasScrollToIndexAction()).onFirst().fetchSemanticsNode().boundsInRoot
+                val firstTopic = onNodeWithText("折叠屏沉浸阅读测试主帖").fetchSemanticsNode().boundsInRoot
+                assertTrue(feed.top <= homeGlass.top, "Home feed scroll container must extend behind floating glass top bar")
+                assertTrue(firstTopic.top >= homeGlass.bottom - 2f, "Initial first topic must sit cleanly below floating glass top bar")
+                onNodeWithText("折叠屏沉浸阅读测试主帖").performTouchInput { click() }
+            }
+            waitForText("这是用于验证宽屏分栏与沉浸阅读收折控制的正文内容。", substring = true)
+            edt {
+                val readerGlass = onNodeWithTag("topic_reader_top_glass_bar").fetchSemanticsNode().boundsInRoot
+                val readerList = onAllNodes(hasScrollToIndexAction()).onLast().fetchSemanticsNode().boundsInRoot
+                assertTrue(readerList.top <= readerGlass.top, "Topic reader scroll container must extend behind floating glass top bar")
+                onNodeWithContentDescription(LinDoReaderCopy.MORE_ACTIONS_DESC.text).performClick()
+            }
+            waitForText(LinDoReaderCopy.OP_ONLY_MODE.text)
+            edt {
+                onNodeWithContentDescription("返回").performClick()
+            }
+            waitForText("折叠屏沉浸阅读测试主帖")
+            edt {
+                onNodeWithTag("home_top_glass_bar").assertIsDisplayed()
+            }
+        }
+
+    @Test
     fun phase3CopyCleanupHasNoPasskeyManualLoginOrAwkwardBoostWording() {
         val allAuthCopy = LinDoAuthCopy.entries.map { it.text }
         assertTrue(allAuthCopy.none { it.contains("Passkey", ignoreCase = true) }, "Passkey footnote must be removed from auth copy")

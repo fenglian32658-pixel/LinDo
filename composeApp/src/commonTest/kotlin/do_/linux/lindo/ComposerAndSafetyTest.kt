@@ -34,6 +34,13 @@ class ComposerAndSafetyTest {
         }
     }
 
+    @AfterTest
+    fun tearDown() {
+        LinuxDoRepository.clearUserSessionCaches()
+        LinuxDoRepository.clearChallengeCooldown()
+        LinuxDoRepository.clearTransientRateLimit()
+    }
+
     @Test fun searchDistinguishesOfflineFromAValidEmptyResult() = runTest {
         withTransport({ _, _, _ -> null }) {
             val error = assertFailsWith<ApiReadException> { LinuxDoRepository.searchCommunity("lindo") }

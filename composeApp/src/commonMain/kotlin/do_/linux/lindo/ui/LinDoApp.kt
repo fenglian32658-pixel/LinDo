@@ -1152,11 +1152,39 @@ object LinDoTokens {
 @Composable
 internal fun LinDoPageHeader(
     title: String,
+    modifier: Modifier = Modifier,
     trailingContent: @Composable androidx.compose.foundation.layout.RowScope.() -> Unit = {}
 ) {
     val palette = LocalPalette.current
+    if (isAndroidRuntime) {
+        val headerShape = RoundedCornerShape(22.dp)
+        Row(
+            modifier = modifier
+                .fillMaxWidth()
+                .heightIn(min = LinDoTokens.PageHeaderHeight)
+                .floatingGlass(palette, shape = headerShape)
+                .clip(headerShape)
+                .padding(horizontal = LinDoTokens.PageHorizontalPadding, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = title,
+                fontSize = LinDoTokens.Display,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = (-0.4).sp,
+                color = palette.inkPrimary,
+                modifier = Modifier.weight(1f)
+            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                content = trailingContent
+            )
+        }
+        return
+    }
     Row(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .height(LinDoTokens.PageHeaderHeight)
             .background(palette.cardSurface)
@@ -1557,6 +1585,70 @@ internal fun LinDoPageTopBar(
     trailingContent: @Composable androidx.compose.foundation.layout.RowScope.() -> Unit = {}
 ) {
     val palette = LocalPalette.current
+    if (isAndroidRuntime) {
+        val pillShape = RoundedCornerShape(21.dp)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            IconButton(
+                onClick = onBack,
+                modifier = Modifier
+                    .size(42.dp)
+                    .floatingGlass(palette, shape = CircleShape)
+            ) {
+                Icon(
+                    imageVector = navigationIcon,
+                    contentDescription = LinDoCommonCopy.BACK.text,
+                    modifier = Modifier.size(19.dp),
+                    tint = palette.inkPrimary
+                )
+            }
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 42.dp)
+                    .floatingGlass(palette, shape = pillShape)
+                    .clip(pillShape)
+                    .padding(start = 15.dp, end = 12.dp, top = 4.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = title,
+                        fontSize = 16.2.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.inkPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    if (!subtitle.isNullOrBlank()) {
+                        Text(
+                            text = subtitle,
+                            fontSize = 12.sp,
+                            color = palette.inkSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    content = trailingContent
+                )
+            }
+        }
+        return
+    }
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -2113,7 +2205,6 @@ internal fun LinDoApp(
         // 用户主动点验证时立即清除自动冷却，永远允许打开 `/challenge`
         do_.linux.lindo.core.network.NetworkPolicyEngine.verifyCoordinator.clearCooldownForManualVerify()
         LinuxDoRepository.clearChallengeCooldown()
-        scope.launch { LinuxDoRepository.prepareForManualRecovery() }
         do_.linux.lindo.core.network.NetworkPolicyEngine.clearUserDismissedVerify()
         do_.linux.lindo.core.network.NetworkPolicyEngine.updateVerifyAttentionNeeded(false)
         PlatformSessionRecovery.verifyPillVisible = false
@@ -6228,17 +6319,42 @@ private fun OrganicFeedCollapseEar(
     }
 }
 
-private fun Modifier.floatingGlass(palette: LinDoThemePalette): Modifier {
+private fun Modifier.floatingGlass(
+    palette: LinDoThemePalette,
+    shape: androidx.compose.ui.graphics.Shape = CircleShape,
+    elevation: Dp = 4.dp
+): Modifier {
     val surface = palette.cardSurface
-    return shadow(4.dp, CircleShape, clip = false)
+    return shadow(elevation, shape, clip = false)
         .background(
             Brush.verticalGradient(listOf(
                 surface.copy(alpha = if (palette.isDark) 0.84f else 0.90f),
                 surface.copy(alpha = if (palette.isDark) 0.70f else 0.76f)
             )),
-            CircleShape
+            shape
         )
-        .border(0.7.dp, palette.inkSecondary.copy(alpha = 0.28f), CircleShape)
+        .border(0.7.dp, palette.inkSecondary.copy(alpha = 0.28f), shape)
+}
+
+@Composable
+private fun androidx.compose.foundation.layout.BoxScope.AndroidTopStatusScrim(palette: LinDoThemePalette) {
+    val statusH = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+    if (statusH > 0.dp) {
+        Box(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .fillMaxWidth()
+                .height(statusH + 14.dp)
+                .background(
+                    Brush.verticalGradient(
+                        listOf(
+                            palette.cardSurface.copy(alpha = if (palette.isDark) 0.62f else 0.72f),
+                            Color.Transparent
+                        )
+                    )
+                )
+        )
+    }
 }
 
 /**
@@ -6687,156 +6803,191 @@ internal fun CommunityHomeFeedPane(
     }
 
     val paneSurfaceBg = if (useWideFeedSurface) palette.feedSurface else palette.cardSurface
+    val floatingGlassHeader = isAndroidRuntime
+    var isSearchExpanded by rememberSaveable(defaultSearchExpanded) { mutableStateOf(defaultSearchExpanded || searchQuery.isNotEmpty()) }
+    LaunchedEffect(searchQuery) {
+        if (searchQuery.isNotEmpty()) isSearchExpanded = true
+    }
+    var measuredHeaderHeightPx by remember { mutableIntStateOf(0) }
+    val homeDensity = LocalDensity.current
+    val headerOverlayClearance = if (!floatingGlassHeader) {
+        0.dp
+    } else if (measuredHeaderHeightPx > 0) {
+        with(homeDensity) { measuredHeaderHeightPx.toDp() }
+    } else if (isSearchExpanded) {
+        152.dp
+    } else {
+        104.dp
+    }
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(paneSurfaceBg)
-            .windowInsetsPadding(WindowInsets.statusBars)
-    ) {
-        Column(modifier = Modifier.fillMaxSize()) {
-            var isSearchExpanded by rememberSaveable(defaultSearchExpanded) { mutableStateOf(defaultSearchExpanded || searchQuery.isNotEmpty()) }
-            LaunchedEffect(searchQuery) {
-                if (searchQuery.isNotEmpty()) isSearchExpanded = true
-            }
-            // 1. 理想型社区品牌顶栏：Lindo + 真诚 · 友善 · 团结 · 专业 + 右侧搜索开关/通知/头像（整体高度与字号呼吸感升级）
-            Column(
-                modifier = Modifier
+    @Composable
+    fun renderHomeTopHeader(inGlassCard: Boolean) {
+        val headerShape = RoundedCornerShape(22.dp)
+        Column(
+            modifier = if (inGlassCard) {
+                Modifier
+                    .fillMaxWidth()
+                    .testTag("home_top_glass_bar")
+                    .floatingGlass(palette, shape = headerShape)
+                    .clip(headerShape)
+                    .padding(start = 14.dp, end = 14.dp, top = 10.dp, bottom = 8.dp)
+            } else {
+                Modifier
                     .fillMaxWidth()
                     .background(paneSurfaceBg)
                     .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 9.dp)
+            }
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
             ) {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .weight(1f)
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null
+                        ) { onRefresh() },
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .weight(1f)
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null
-                            ) { onRefresh() },
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        LinDoBrandWordmark(
-                            isDark = palette.isDark,
-                            fontSizeSp = 24.5f,
-                            iconSize = 35.dp,
-                            showMotto = true,
-                            modifier = Modifier.weight(1f)
+                    LinDoBrandWordmark(
+                        isDark = palette.isDark,
+                        fontSizeSp = 24.5f,
+                        iconSize = 35.dp,
+                        showMotto = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                Spacer(modifier = Modifier.width(8.dp))
+
+                // 顶部搜索开关图标：点击动态展开/收起首页搜索栏
+                Box(
+                    modifier = Modifier
+                        .size(32.dp)
+                        .clip(CircleShape)
+                        .background(
+                            if (isSearchExpanded) {
+                                palette.tonalPill.copy(alpha = if (palette.isDark) 0.72f else 0.85f)
+                            } else if (inGlassCard) {
+                                palette.subtleSurface.copy(alpha = if (palette.isDark) 0.42f else 0.52f)
+                            } else {
+                                Color.Transparent
+                            }
                         )
-                    }
+                        .clickable {
+                            if (isSearchExpanded) {
+                                isSearchExpanded = false
+                                if (searchQuery.isNotEmpty()) onSearchChange("")
+                            } else {
+                                isSearchExpanded = true
+                            }
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = LinDoIcons.Search,
+                        contentDescription = if (isSearchExpanded) "收起搜索" else "展开搜索",
+                        modifier = Modifier.size(18.dp),
+                        tint = if (isSearchExpanded) palette.inkPrimary else palette.inkSecondary
+                    )
+                }
 
-                    Spacer(modifier = Modifier.width(8.dp))
+                Spacer(modifier = Modifier.width(4.dp))
 
-                    // 顶部搜索开关图标：点击动态展开/收起首页搜索栏
+                if (isAuthorized) {
+                    // 顶部通知铃铛（带主题色未读小红点/琥珀点）
                     Box(
                         modifier = Modifier
                             .size(32.dp)
                             .clip(CircleShape)
                             .background(
-                                if (isSearchExpanded) {
-                                    palette.tonalPill.copy(alpha = if (palette.isDark) 0.72f else 0.85f)
+                                if (inGlassCard) {
+                                    palette.subtleSurface.copy(alpha = if (palette.isDark) 0.42f else 0.52f)
                                 } else {
                                     Color.Transparent
                                 }
                             )
-                            .clickable {
-                                if (isSearchExpanded) {
-                                    isSearchExpanded = false
-                                    if (searchQuery.isNotEmpty()) onSearchChange("")
-                                } else {
-                                    isSearchExpanded = true
-                                }
-                            },
+                            .clickable { onOpenNotifications() },
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
-                            imageVector = LinDoIcons.Search,
-                            contentDescription = if (isSearchExpanded) "收起搜索" else "展开搜索",
-                            modifier = Modifier.size(18.dp),
-                            tint = if (isSearchExpanded) palette.inkPrimary else palette.inkSecondary
+                            imageVector = LinDoIcons.Bell,
+                            contentDescription = LinDoFeedCopy.NOTIFICATIONS_DESC.text,
+                            modifier = Modifier.size(18.5.dp),
+                            tint = palette.inkPrimary
                         )
+                        if (unreadNotificationCount > 0) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(top = 4.5.dp, end = 4.5.dp)
+                                    .size(6.5.dp)
+                                    .clip(CircleShape)
+                                    .background(palette.tabIndicatorColor)
+                            )
+                        }
                     }
 
-                    Spacer(modifier = Modifier.width(4.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
 
-                    if (isAuthorized) {
-                        // 顶部通知铃铛（带主题色未读小红点/琥珀点）
-                        Box(
-                            modifier = Modifier
-                                .size(32.dp)
-                                .clip(CircleShape)
-                                .clickable { onOpenNotifications() },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = LinDoIcons.Bell,
-                                contentDescription = LinDoFeedCopy.NOTIFICATIONS_DESC.text,
-                                modifier = Modifier.size(18.5.dp),
-                                tint = palette.inkPrimary
-                            )
-                            if (unreadNotificationCount > 0) {
-                                Box(
-                                    modifier = Modifier
-                                        .align(Alignment.TopEnd)
-                                        .padding(top = 4.5.dp, end = 4.5.dp)
-                                        .size(6.5.dp)
-                                        .clip(CircleShape)
-                                        .background(palette.tabIndicatorColor)
-                                )
-                            }
-                        }
-
-                        Spacer(modifier = Modifier.width(6.dp))
-
-                        // 纯净圆形个人头像（与搜索/通知按钮光学对齐）
-                        GoogleAccountRingAvatar(
-                            letter = currentUser?.displayName?.takeIf { it.isNotBlank() }
-                                ?: currentUser?.username
-                                ?: "L",
-                            username = currentUser?.username.orEmpty(),
-                            avatarUrl = currentUser?.avatarTemplate,
-                            animatedAvatar = currentUser?.animatedAvatar,
-                            avatarSize = 32.dp,
-                            onClick = onAvatarClick
+                    // 纯净圆形个人头像（与搜索/通知按钮光学对齐）
+                    GoogleAccountRingAvatar(
+                        letter = currentUser?.displayName?.takeIf { it.isNotBlank() }
+                            ?: currentUser?.username
+                            ?: "L",
+                        username = currentUser?.username.orEmpty(),
+                        avatarUrl = currentUser?.avatarTemplate,
+                        animatedAvatar = currentUser?.animatedAvatar,
+                        avatarSize = 32.dp,
+                        onClick = onAvatarClick
+                    )
+                } else {
+                    TextButton(
+                        onClick = onRequestLogin,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                    ) {
+                        Text(
+                            text = LinDoCommonCopy.LOGIN.text,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.activeChipText
                         )
-                    } else {
-                        TextButton(
-                            onClick = onRequestLogin,
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
-                        ) {
-                            Text(
-                                text = LinDoCommonCopy.LOGIN.text,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = palette.activeChipText
-                            )
-                        }
                     }
                 }
+            }
 
-                // 2. 可动态展开/收起的统一大圆角胶囊搜索入口（点击唤起全站实时搜索）
-                AnimatedVisibility(
-                    visible = isSearchExpanded,
-                    enter = expandVertically(expandFrom = Alignment.Top) + fadeIn(),
-                    exit = shrinkVertically(shrinkTowards = Alignment.Top) + fadeOut()
-                ) {
-                    Column(modifier = Modifier.fillMaxWidth()) {
-                        Spacer(modifier = Modifier.height(11.dp))
+            // 2. 可动态展开/收起的统一大圆角胶囊搜索入口（点击唤起全站实时搜索）
+            AnimatedVisibility(
+                visible = isSearchExpanded,
+                enter = expandVertically(expandFrom = Alignment.Top) + fadeIn(),
+                exit = shrinkVertically(shrinkTowards = Alignment.Top) + fadeOut()
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Spacer(modifier = Modifier.height(10.dp))
 
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(38.dp)
-                                .clip(CircleShape)
-                                .background(palette.subtleSurface)
-                                .border(0.6.dp, palette.hairline, CircleShape)
-                                .clickable { onOpenGlobalSearch() }
-                                .padding(horizontal = 15.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(38.dp)
+                            .clip(CircleShape)
+                            .background(
+                                if (inGlassCard) {
+                                    palette.subtleSurface.copy(alpha = if (palette.isDark) 0.58f else 0.72f)
+                                } else {
+                                    palette.subtleSurface
+                                }
+                            )
+                            .border(
+                                0.6.dp,
+                                if (inGlassCard) palette.inkSecondary.copy(alpha = 0.22f) else palette.hairline,
+                                CircleShape
+                            )
+                            .clickable { onOpenGlobalSearch() }
+                            .padding(horizontal = 15.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                             Icon(
                                 imageVector = LinDoIcons.Search,
                                 contentDescription = LinDoFeedCopy.GLOBAL_SEARCH_DESC.text,
@@ -7334,13 +7485,24 @@ internal fun CommunityHomeFeedPane(
                     }
                 }
             }
+    }
 
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(0.5.dp)
-                    .background(palette.hairline)
-            )
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(paneSurfaceBg)
+            .then(if (floatingGlassHeader) Modifier else Modifier.windowInsetsPadding(WindowInsets.statusBars))
+    ) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            if (!floatingGlassHeader) {
+                renderHomeTopHeader(inGlassCard = false)
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(0.5.dp)
+                        .background(palette.hairline)
+                )
+            }
 
             // 5. 话题流（统一采用通栏「轻分割线」风格，宽松与紧凑模式仅区分展示内容丰富度与排版密度）
             val feedContainerBg = paneSurfaceBg
@@ -7352,13 +7514,16 @@ internal fun CommunityHomeFeedPane(
                     .nestedScroll(pullNestedScroll)
             ) {
                 if (isLoading && topics.isEmpty()) {
-                    LinearShimmerTopicSkeletonList(useIconArtwork = true)
+                    Box(Modifier.fillMaxSize().padding(top = headerOverlayClearance)) {
+                        LinearShimmerTopicSkeletonList(useIconArtwork = true)
+                    }
                 } else if (topics.isEmpty() && !isLoading) {
                     // 空态与异常态容器同样挂载 verticalScroll，确保全屏「网络异常」时手指下拉刷新 100% 灵敏可用
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .verticalScroll(rememberScrollState()),
+                            .verticalScroll(rememberScrollState())
+                            .padding(top = headerOverlayClearance),
                         contentAlignment = Alignment.Center
                     ) {
                         if (errorMessage != null) {
@@ -7400,7 +7565,7 @@ internal fun CommunityHomeFeedPane(
                             .fillMaxSize()
                             .background(feedContainerBg),
                         contentPadding = PaddingValues(
-                            top = 2.dp,
+                            top = headerOverlayClearance + 2.dp,
                             bottom = maxOf(32.dp, navigationDockHeight + 12.dp)
                         )
                     ) {
@@ -7648,24 +7813,31 @@ internal fun CommunityHomeFeedPane(
                     Box(
                         modifier = Modifier
                             .align(Alignment.TopCenter)
-                            .padding(top = 8.dp, start = 12.dp, end = 12.dp),
+                            .padding(top = headerOverlayClearance + 8.dp, start = 12.dp, end = 12.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Row(
                             modifier = Modifier
                                 .height(38.dp)
-                                .shadow(
-                                    elevation = if (palette.isDark) 6.dp else 3.dp,
-                                    shape = CircleShape,
-                                    clip = false,
-                                    ambientColor = Color.Black.copy(alpha = 0.28f),
-                                    spotColor = Color.Black.copy(alpha = 0.40f)
+                                .then(
+                                    if (floatingGlassHeader) {
+                                        Modifier.floatingGlass(palette, CircleShape)
+                                    } else {
+                                        Modifier
+                                            .shadow(
+                                                elevation = if (palette.isDark) 6.dp else 3.dp,
+                                                shape = CircleShape,
+                                                clip = false,
+                                                ambientColor = Color.Black.copy(alpha = 0.28f),
+                                                spotColor = Color.Black.copy(alpha = 0.40f)
+                                            )
+                                            .background(
+                                                (if (palette.isDark) palette.cardSurface else palette.elevatedCardSurface).copy(alpha = 0.96f),
+                                                CircleShape
+                                            )
+                                            .border(0.6.dp, palette.hairline, CircleShape)
+                                    }
                                 )
-                                .background(
-                                    (if (palette.isDark) palette.cardSurface else palette.elevatedCardSurface).copy(alpha = 0.96f),
-                                    CircleShape
-                                )
-                                .border(0.6.dp, palette.hairline, CircleShape)
                                 .padding(horizontal = 14.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -7710,34 +7882,48 @@ internal fun CommunityHomeFeedPane(
                         modifier = Modifier
                             .align(Alignment.TopCenter)
                             .fillMaxWidth()
-                            .background(
-                                Brush.verticalGradient(
-                                    0.0f to feedContainerBg,
-                                    0.58f to feedContainerBg.copy(alpha = 0.88f),
-                                    1.0f to Color.Transparent
-                                )
-                            )
-                            .padding(top = 8.dp, bottom = 10.dp),
+                            .then(
+                                if (floatingGlassHeader) {
+                                    Modifier.padding(top = headerOverlayClearance + 6.dp, bottom = 10.dp)
+                                } else {
+                                    Modifier
+                                        .background(
+                                            Brush.verticalGradient(
+                                                0.0f to feedContainerBg,
+                                                0.58f to feedContainerBg.copy(alpha = 0.88f),
+                                                1.0f to Color.Transparent
+                                            )
+                                        )
+                                        .padding(top = 8.dp, bottom = 10.dp)
+                                }
+                            ),
                         contentAlignment = Alignment.Center
                     ) {
                         Row(
                             modifier = Modifier
                                 .height(30.dp)
-                                .shadow(
-                                    elevation = if (palette.isDark) 8.dp else 4.dp,
-                                    shape = CircleShape,
-                                    clip = false,
-                                    ambientColor = Color.Black.copy(alpha = 0.32f),
-                                    spotColor = Color.Black.copy(alpha = 0.46f)
-                                )
-                                .background(pillBg, CircleShape)
-                                .border(
-                                    width = 0.75.dp,
-                                    brush = Brush.verticalGradient(
-                                        0f to palette.brandGold.copy(alpha = if (palette.isDark) 0.42f else 0.36f),
-                                        1f to palette.brandGold.copy(alpha = if (palette.isDark) 0.24f else 0.22f)
-                                    ),
-                                    shape = CircleShape
+                                .then(
+                                    if (floatingGlassHeader) {
+                                        Modifier.floatingGlass(palette, CircleShape)
+                                    } else {
+                                        Modifier
+                                            .shadow(
+                                                elevation = if (palette.isDark) 8.dp else 4.dp,
+                                                shape = CircleShape,
+                                                clip = false,
+                                                ambientColor = Color.Black.copy(alpha = 0.32f),
+                                                spotColor = Color.Black.copy(alpha = 0.46f)
+                                            )
+                                            .background(pillBg, CircleShape)
+                                            .border(
+                                                width = 0.75.dp,
+                                                brush = Brush.verticalGradient(
+                                                    0f to palette.brandGold.copy(alpha = if (palette.isDark) 0.42f else 0.36f),
+                                                    1f to palette.brandGold.copy(alpha = if (palette.isDark) 0.24f else 0.22f)
+                                                ),
+                                                shape = CircleShape
+                                            )
+                                    }
                                 )
                                 .pointerHoverIcon(PointerIcon.Hand)
                                 .clickable(
@@ -7767,6 +7953,20 @@ internal fun CommunityHomeFeedPane(
                         }
                     }
                 }
+            }
+        }
+        if (floatingGlassHeader) {
+            AndroidTopStatusScrim(palette)
+            val headerOuterHorizontalPad = if (useWideFeedSurface) 8.dp else 12.dp
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .onSizeChanged { measuredHeaderHeightPx = it.height }
+                    .windowInsetsPadding(WindowInsets.statusBars)
+                    .padding(horizontal = headerOuterHorizontalPad, vertical = 6.dp)
+            ) {
+                renderHomeTopHeader(inGlassCard = true)
             }
         }
     }
@@ -8750,7 +8950,12 @@ internal fun CommunityTopicReaderPane(
                 ) {
                     FeedPaneCollapseHeaderButton(
                         isFeedPaneCollapsed = isFeedPaneCollapsed,
-                        onClick = onToggleFeedPaneCollapse
+                        onClick = onToggleFeedPaneCollapse,
+                        modifier = if (isAndroidRuntime) {
+                            Modifier.size(42.dp).floatingGlass(palette, CircleShape)
+                        } else {
+                            Modifier.size(48.dp)
+                        }
                     )
                 }
             }
@@ -9779,141 +9984,61 @@ internal fun CommunityTopicReaderPane(
         )
     }
 
-    Box(modifier = Modifier.fillMaxSize()) {
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(palette.cardSurface)
-            .windowInsetsPadding(WindowInsets.statusBars)
-            .windowInsetsPadding(WindowInsets.ime)
-    ) {
-        // 1. 融合官方 Discourse Sticky Header 的自适应顶栏：
-        // - 首屏未滚出标题区时：展示版块徽标与操作图标，不与下方完整大标题重复堆砌；
-        // - 向下滚动滚出标题区后：返回按钮、右侧收藏/更多按钮与标题首行严格顶部对齐 (Alignment.Top)，长标题折行清晰整洁！
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 48.dp)
-                .background(palette.cardSurface)
-                .padding(horizontal = 12.dp, vertical = if (onToggleFeedPaneCollapse == null) 6.dp else 0.dp),
-            verticalAlignment = if (showCollapsedTitleInTopBar) Alignment.Top else Alignment.CenterVertically
-        ) {
-            if (showBackButton) {
-                TonalCircleIconButton(
-                    icon = LinDoIcons.ArrowLeft,
-                    contentDescription = LinDoCommonCopy.BACK.text,
-                    tint = palette.inkPrimary,
-                    onClick = onBack
-                )
-                Spacer(modifier = Modifier.width(6.dp))
-            } else if (onToggleFeedPaneCollapse != null) {
-                FeedPaneCollapseHeaderButton(
-                    isFeedPaneCollapsed = isFeedPaneCollapsed,
-                    onClick = onToggleFeedPaneCollapse
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-            }
+    var readerTopOverlayHeightPx by remember { mutableIntStateOf(0) }
+    val readerTopClearance = if (!floatingActions) {
+        0.dp
+    } else if (readerTopOverlayHeightPx > 0) {
+        with(readerDensity) { readerTopOverlayHeightPx.toDp() }
+    } else {
+        56.dp
+    }
 
-            if (showCollapsedTitleInTopBar) {
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .clip(RoundedCornerShape(6.dp))
-                        .clickable { expandTopBarTitle = !expandTopBarTitle }
-                        .padding(top = 6.dp, bottom = 4.dp)
-                ) {
-                    Text(
-                        text = resolvedTitle,
-                        fontSize = 14.8.sp,
-                        lineHeight = 20.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = palette.inkPrimary,
-                        maxLines = if (expandTopBarTitle) 6 else 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-            } else {
-                Text(
-                    when (filterMode) {
-                        TopicRepliesFilterMode.ONLY_OP -> LinDoReaderCopy.OP_ONLY_MODE.text
-                        TopicRepliesFilterMode.SUMMARY -> LinDoReaderCopy.HOT_REPLIES_MODE.text
-                        TopicRepliesFilterMode.ALL -> LinDoReaderCopy.TOPIC_HEADER_TITLE.text
-                    },
-                    fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = palette.inkPrimary,
-                    modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis
-                )
-            }
+    val refreshSpinAngle = if (isReaderRefreshing) {
+        val spinTransition = rememberInfiniteTransition(label = "reader_refresh_spin")
+        val angle by spinTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = 360f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 850, easing = LinearEasing)
+            ),
+            label = "reader_refresh_angle"
+        )
+        angle
+    } else 0f
 
-            Spacer(modifier = Modifier.width(6.dp))
-
-            // 顶栏常驻原地刷新按钮（看长帖时无需滑回 1 楼即可刷新新评论与助力）
-            val refreshSpinAngle = if (isReaderRefreshing) {
-                val spinTransition = rememberInfiniteTransition(label = "reader_refresh_spin")
-                val angle by spinTransition.animateFloat(
-                    initialValue = 0f,
-                    targetValue = 360f,
-                    animationSpec = infiniteRepeatable(
-                        animation = tween(durationMillis = 850, easing = LinearEasing)
-                    ),
-                    label = "reader_refresh_angle"
-                )
-                angle
-            } else 0f
-            Box(
-                modifier = Modifier
-                    .size(36.dp)
-                    .pointerHoverIcon(PointerIcon.Hand)
-                    .clickable(enabled = !isReaderRefreshing) { refreshTopicInPlace(fromPull = false) },
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = LinDoIcons.Refresh,
-                    contentDescription = LinDoCommonCopy.REFRESH.text,
-                    modifier = Modifier
-                        .size(18.5.dp)
-                        .graphicsLayer { rotationZ = refreshSpinAngle },
-                    tint = if (isReaderRefreshing) palette.brandGold else palette.inkSecondary
-                )
-            }
-
-            Spacer(modifier = Modifier.width(2.dp))
-
-            // 收藏书签图标（与左侧返回及标题首行严格顶部对齐）
-            TonalCircleIconButton(
-                icon = if (isBookmarked) LinDoIcons.BookmarkFilled else LinDoIcons.Bookmark,
-                contentDescription = LinDoReaderCopy.BOOKMARK_ACTION.text,
-                tint = if (isBookmarked) palette.brandGold else palette.inkSecondary,
-                onClick = {
-                    if (!UserApiKeyAuthManager.isAuthorized()) {
-                        requestGuestLogin?.invoke(
-                            GuestGateScenario.BOOKMARK_TOPIC.titleCopy.text,
-                            GuestGateScenario.BOOKMARK_TOPIC.subtitleCopy.text
-                        ) ?: onRequestLogin()
-                        return@TonalCircleIconButton
-                    }
-                    if (!bookmarkBusy) {
-                        if (isBookmarked) { bookmarkError = null; showRemoveBookmark = true } else setBookmark(true)
-                    }
-                }
-            )
-
-            Spacer(modifier = Modifier.width(2.dp))
-
-            // 更多操作图标 (`⋯`)：收纳只看楼主、订阅、复制链接、打开原帖、刷新
-            TonalCircleIconButton(
-                icon = LinDoIcons.MoreHoriz,
-                contentDescription = LinDoReaderCopy.MORE_ACTIONS_DESC.text,
-                tint = if (showTopMoreMenu) palette.brandGold else palette.inkSecondary,
-                onClick = { showTopMoreMenu = !showTopMoreMenu }
-            )
+    fun handleTopBookmarkClick() {
+        if (!UserApiKeyAuthManager.isAuthorized()) {
+            requestGuestLogin?.invoke(
+                GuestGateScenario.BOOKMARK_TOPIC.titleCopy.text,
+                GuestGateScenario.BOOKMARK_TOPIC.subtitleCopy.text
+            ) ?: onRequestLogin()
+            return
         }
+        if (!bookmarkBusy) {
+            if (isBookmarked) {
+                bookmarkError = null
+                showRemoveBookmark = true
+            } else {
+                setBookmark(true)
+            }
+        }
+    }
 
+    @Composable
+    fun renderReaderSecondaryStrips(inFloatingGlass: Boolean) {
+        val stripGlassShape = RoundedCornerShape(18.dp)
         // 点击右上角 `⋯` 展开的二级操作条（采用纯矢量图标 + 文字，告别生硬 Emoji）
         AnimatedVisibility(visible = showTopMoreMenu) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(palette.subtleSurface)
+                    .then(
+                        if (inFloatingGlass) {
+                            Modifier.floatingGlass(palette, shape = stripGlassShape).clip(stripGlassShape)
+                        } else {
+                            Modifier.background(palette.subtleSurface)
+                        }
+                    )
                     .horizontalScroll(rememberScrollState())
                     .padding(horizontal = 16.dp, vertical = 9.dp),
                 horizontalArrangement = Arrangement.spacedBy(18.dp),
@@ -10141,7 +10266,13 @@ internal fun CommunityTopicReaderPane(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(palette.subtleSurface)
+                    .then(
+                        if (inFloatingGlass) {
+                            Modifier.floatingGlass(palette, shape = stripGlassShape).clip(stripGlassShape)
+                        } else {
+                            Modifier.background(palette.subtleSurface)
+                        }
+                    )
                     .padding(horizontal = 12.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -10201,26 +10332,52 @@ internal fun CommunityTopicReaderPane(
             }
         }
 
-        HorizontalDivider(thickness = 0.5.dp, color = palette.hairline)
+        if (!inFloatingGlass) {
+            HorizontalDivider(thickness = 0.5.dp, color = palette.hairline)
+        }
 
         if (readerNeedsSiteVerify) {
             VerificationInlineStatus(
                 onVerify = { onOpenWebUrl("https://linux.do/t/topic/${summary.id}#lindo-verify") },
                 forSubmission = false,
-                modifier = Modifier
-                    .background(palette.cardSurface)
-                    .padding(horizontal = 16.dp)
+                modifier = if (inFloatingGlass) {
+                    Modifier
+                        .fillMaxWidth()
+                        .floatingGlass(palette, shape = stripGlassShape)
+                        .clip(stripGlassShape)
+                        .padding(horizontal = 14.dp)
+                } else {
+                    Modifier
+                        .background(palette.cardSurface)
+                        .padding(horizontal = 16.dp)
+                }
             )
-            HorizontalDivider(thickness = 0.5.dp, color = palette.hairline)
+            if (!inFloatingGlass) {
+                HorizontalDivider(thickness = 0.5.dp, color = palette.hairline)
+            }
         }
 
-        if (!showRemoveBookmark) bookmarkError?.let { LinDoFeedbackRow(it, LinDoMascotState.NetworkError) }
+        if (!showRemoveBookmark) bookmarkError?.let { msg ->
+            if (inFloatingGlass) {
+                Box(Modifier.fillMaxWidth().floatingGlass(palette, shape = stripGlassShape).clip(stripGlassShape)) {
+                    LinDoFeedbackRow(msg, LinDoMascotState.NetworkError)
+                }
+            } else {
+                LinDoFeedbackRow(msg, LinDoMascotState.NetworkError)
+            }
+        }
         AnimatedVisibility(visible = readerActionNotice != null) {
             val solvedGreen = if (palette.isDark) Color(0xFF34D399) else Color(0xFF059669)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(solvedGreen.copy(alpha = if (palette.isDark) 0.14f else 0.09f))
+                    .then(
+                        if (inFloatingGlass) {
+                            Modifier.floatingGlass(palette, shape = stripGlassShape).clip(stripGlassShape)
+                        } else {
+                            Modifier.background(solvedGreen.copy(alpha = if (palette.isDark) 0.14f else 0.09f))
+                        }
+                    )
                     .padding(horizontal = 16.dp, vertical = 7.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -10240,11 +10397,132 @@ internal fun CommunityTopicReaderPane(
             }
         }
         navigationError?.let { message ->
-            LinDoLoadFailure(message) {
-                pendingJumpFloor?.let { jumpToFloor(it, pendingReturnFloor, pendingJumpRequiresExact, isManualRetry = true) }
+            if (inFloatingGlass) {
+                Box(Modifier.fillMaxWidth().floatingGlass(palette, shape = stripGlassShape).clip(stripGlassShape)) {
+                    LinDoLoadFailure(message) {
+                        pendingJumpFloor?.let { jumpToFloor(it, pendingReturnFloor, pendingJumpRequiresExact, isManualRetry = true) }
+                    }
+                }
+            } else {
+                LinDoLoadFailure(message) {
+                    pendingJumpFloor?.let { jumpToFloor(it, pendingReturnFloor, pendingJumpRequiresExact, isManualRetry = true) }
+                }
             }
         }
-        filterError?.let { message -> LinDoLoadFailure(message, ::toggleOnlyOpMode) }
+        filterError?.let { message ->
+            if (inFloatingGlass) {
+                Box(Modifier.fillMaxWidth().floatingGlass(palette, shape = stripGlassShape).clip(stripGlassShape)) {
+                    LinDoLoadFailure(message, ::toggleOnlyOpMode)
+                }
+            } else {
+                LinDoLoadFailure(message, ::toggleOnlyOpMode)
+            }
+        }
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(palette.cardSurface)
+            .then(if (floatingActions) Modifier else Modifier.windowInsetsPadding(WindowInsets.statusBars))
+            .windowInsetsPadding(WindowInsets.ime)
+    ) {
+        if (!floatingActions) {
+            // 1. 桌面端自适应顶栏
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .background(palette.cardSurface)
+                    .padding(horizontal = 12.dp, vertical = if (onToggleFeedPaneCollapse == null) 6.dp else 0.dp),
+                verticalAlignment = if (showCollapsedTitleInTopBar) Alignment.Top else Alignment.CenterVertically
+            ) {
+                if (showBackButton) {
+                    TonalCircleIconButton(
+                        icon = LinDoIcons.ArrowLeft,
+                        contentDescription = LinDoCommonCopy.BACK.text,
+                        tint = palette.inkPrimary,
+                        onClick = onBack
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                } else if (onToggleFeedPaneCollapse != null) {
+                    FeedPaneCollapseHeaderButton(
+                        isFeedPaneCollapsed = isFeedPaneCollapsed,
+                        onClick = onToggleFeedPaneCollapse
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                }
+
+                if (showCollapsedTitleInTopBar) {
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable { expandTopBarTitle = !expandTopBarTitle }
+                            .padding(top = 6.dp, bottom = 4.dp)
+                    ) {
+                        Text(
+                            text = resolvedTitle,
+                            fontSize = 14.8.sp,
+                            lineHeight = 20.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = palette.inkPrimary,
+                            maxLines = if (expandTopBarTitle) 6 else 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                } else {
+                    Text(
+                        when (filterMode) {
+                            TopicRepliesFilterMode.ONLY_OP -> LinDoReaderCopy.OP_ONLY_MODE.text
+                            TopicRepliesFilterMode.SUMMARY -> LinDoReaderCopy.HOT_REPLIES_MODE.text
+                            TopicRepliesFilterMode.ALL -> LinDoReaderCopy.TOPIC_HEADER_TITLE.text
+                        },
+                        fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = palette.inkPrimary,
+                        modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                Spacer(modifier = Modifier.width(6.dp))
+
+                Box(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .pointerHoverIcon(PointerIcon.Hand)
+                        .clickable(enabled = !isReaderRefreshing) { refreshTopicInPlace(fromPull = false) },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = LinDoIcons.Refresh,
+                        contentDescription = LinDoCommonCopy.REFRESH.text,
+                        modifier = Modifier
+                            .size(18.5.dp)
+                            .graphicsLayer { rotationZ = refreshSpinAngle },
+                        tint = if (isReaderRefreshing) palette.brandGold else palette.inkSecondary
+                    )
+                }
+
+                Spacer(modifier = Modifier.width(2.dp))
+
+                TonalCircleIconButton(
+                    icon = if (isBookmarked) LinDoIcons.BookmarkFilled else LinDoIcons.Bookmark,
+                    contentDescription = LinDoReaderCopy.BOOKMARK_ACTION.text,
+                    tint = if (isBookmarked) palette.brandGold else palette.inkSecondary,
+                    onClick = ::handleTopBookmarkClick
+                )
+
+                Spacer(modifier = Modifier.width(2.dp))
+
+                TonalCircleIconButton(
+                    icon = LinDoIcons.MoreHoriz,
+                    contentDescription = LinDoReaderCopy.MORE_ACTIONS_DESC.text,
+                    tint = if (showTopMoreMenu) palette.brandGold else palette.inkSecondary,
+                    onClick = { showTopMoreMenu = !showTopMoreMenu }
+                )
+            }
+            renderReaderSecondaryStrips(inFloatingGlass = false)
+        }
         Box(
             modifier = Modifier
                 .weight(1f)
@@ -10262,7 +10540,9 @@ internal fun CommunityTopicReaderPane(
             modifier = Modifier
                 .fillMaxSize()
                 .background(palette.cardSurface),
-            contentPadding = PaddingValues(bottom = when {
+            contentPadding = PaddingValues(
+                top = readerTopClearance,
+                bottom = when {
                 !floatingActions || isTopicImeVisible -> 24.dp
                 showReaderActions -> maxOf(navigationDockHeight, controlsBottom + floatingActionsHeight) + ReaderActionMargin
                 else -> maxOf(navigationDockHeight, controlsBottom)
@@ -11009,21 +11289,28 @@ internal fun CommunityTopicReaderPane(
             Box(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
-                    .padding(top = 8.dp, start = 12.dp, end = 12.dp),
+                    .padding(top = readerTopClearance + 8.dp, start = 12.dp, end = 12.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Row(
                     modifier = Modifier
                         .height(36.dp)
-                        .shadow(
-                            elevation = if (palette.isDark) 6.dp else 3.dp,
-                            shape = CircleShape,
-                            clip = false,
-                            ambientColor = Color.Black.copy(alpha = 0.28f),
-                            spotColor = Color.Black.copy(alpha = 0.40f)
+                        .then(
+                            if (floatingActions) {
+                                Modifier.floatingGlass(palette, CircleShape)
+                            } else {
+                                Modifier
+                                    .shadow(
+                                        elevation = if (palette.isDark) 6.dp else 3.dp,
+                                        shape = CircleShape,
+                                        clip = false,
+                                        ambientColor = Color.Black.copy(alpha = 0.28f),
+                                        spotColor = Color.Black.copy(alpha = 0.40f)
+                                    )
+                                    .background(palette.cardSurface.copy(alpha = 0.96f), CircleShape)
+                                    .border(0.6.dp, palette.hairline, CircleShape)
+                            }
                         )
-                        .background(palette.cardSurface.copy(alpha = 0.96f), CircleShape)
-                        .border(0.6.dp, palette.hairline, CircleShape)
                         .padding(horizontal = 14.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -11157,6 +11444,141 @@ internal fun CommunityTopicReaderPane(
                 Spacer(modifier = Modifier.width(8.dp))
                 floorCounter(Modifier)
             }
+        }
+    }
+
+    if (floatingActions) {
+        AndroidTopStatusScrim(palette)
+        Column(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .fillMaxWidth()
+                .onSizeChanged { readerTopOverlayHeightPx = it.height }
+                .windowInsetsPadding(WindowInsets.statusBars)
+                .padding(horizontal = ReaderActionMargin, vertical = 6.dp)
+                .testTag("topic_reader_top_glass_bar"),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = if (showCollapsedTitleInTopBar && expandTopBarTitle) Alignment.Top else Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (showBackButton) {
+                    IconButton(
+                        onClick = onBack,
+                        modifier = Modifier
+                            .size(42.dp)
+                            .floatingGlass(palette, CircleShape)
+                    ) {
+                        Icon(
+                            imageVector = LinDoIcons.ArrowLeft,
+                            contentDescription = LinDoCommonCopy.BACK.text,
+                            modifier = Modifier.size(19.dp),
+                            tint = palette.inkPrimary
+                        )
+                    }
+                } else if (onToggleFeedPaneCollapse != null) {
+                    FeedPaneCollapseHeaderButton(
+                        isFeedPaneCollapsed = isFeedPaneCollapsed,
+                        onClick = onToggleFeedPaneCollapse,
+                        modifier = Modifier
+                            .size(42.dp)
+                            .floatingGlass(palette, CircleShape)
+                    )
+                }
+
+                val centerGlassShape = if (showCollapsedTitleInTopBar && expandTopBarTitle) {
+                    RoundedCornerShape(20.dp)
+                } else {
+                    CircleShape
+                }
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 42.dp)
+                        .floatingGlass(palette, shape = centerGlassShape)
+                        .clip(centerGlassShape)
+                        .clickable {
+                            if (showCollapsedTitleInTopBar) {
+                                expandTopBarTitle = !expandTopBarTitle
+                            } else {
+                                scope.launch { runCatching { readerListState.animateScrollToItem(0) } }
+                            }
+                        }
+                        .padding(
+                            horizontal = 14.dp,
+                            vertical = if (showCollapsedTitleInTopBar && expandTopBarTitle) 9.dp else 0.dp
+                        ),
+                    contentAlignment = Alignment.CenterStart
+                ) {
+                    if (showCollapsedTitleInTopBar) {
+                        Text(
+                            text = resolvedTitle,
+                            fontSize = 14.2.sp,
+                            lineHeight = 19.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = palette.inkPrimary,
+                            maxLines = if (expandTopBarTitle) 6 else 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    } else {
+                        Text(
+                            text = when (filterMode) {
+                                TopicRepliesFilterMode.ONLY_OP -> LinDoReaderCopy.OP_ONLY_MODE.text
+                                TopicRepliesFilterMode.SUMMARY -> LinDoReaderCopy.HOT_REPLIES_MODE.text
+                                TopicRepliesFilterMode.ALL -> LinDoReaderCopy.TOPIC_HEADER_TITLE.text
+                            },
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.inkPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier
+                        .height(42.dp)
+                        .floatingGlass(palette, CircleShape)
+                        .clip(CircleShape)
+                        .padding(horizontal = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(1.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(CircleShape)
+                            .pointerHoverIcon(PointerIcon.Hand)
+                            .clickable(enabled = !isReaderRefreshing) { refreshTopicInPlace(fromPull = false) },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = LinDoIcons.Refresh,
+                            contentDescription = LinDoCommonCopy.REFRESH.text,
+                            modifier = Modifier
+                                .size(18.5.dp)
+                                .graphicsLayer { rotationZ = refreshSpinAngle },
+                            tint = if (isReaderRefreshing) palette.brandGold else palette.inkSecondary
+                        )
+                    }
+                    TonalCircleIconButton(
+                        icon = if (isBookmarked) LinDoIcons.BookmarkFilled else LinDoIcons.Bookmark,
+                        contentDescription = LinDoReaderCopy.BOOKMARK_ACTION.text,
+                        tint = if (isBookmarked) palette.brandGold else palette.inkSecondary,
+                        onClick = ::handleTopBookmarkClick
+                    )
+                    TonalCircleIconButton(
+                        icon = LinDoIcons.MoreHoriz,
+                        contentDescription = LinDoReaderCopy.MORE_ACTIONS_DESC.text,
+                        tint = if (showTopMoreMenu) palette.brandGold else palette.inkSecondary,
+                        onClick = { showTopMoreMenu = !showTopMoreMenu }
+                    )
+                }
+            }
+            renderReaderSecondaryStrips(inFloatingGlass = true)
         }
     }
 
@@ -11670,10 +12092,11 @@ private fun TopicFloorCounterButton(
 @Composable
 private fun FeedPaneCollapseHeaderButton(
     isFeedPaneCollapsed: Boolean,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier.size(48.dp)
 ) {
     val palette = LocalPalette.current
-    IconButton(onClick = onClick, modifier = Modifier.size(48.dp)) {
+    IconButton(onClick = onClick, modifier = modifier) {
         Icon(
             imageVector = if (isFeedPaneCollapsed) LinDoIcons.PanelLeftOpen else LinDoIcons.PanelLeftClose,
             contentDescription = if (isFeedPaneCollapsed) "展开话题列表" else "收起话题列表",
@@ -13597,13 +14020,22 @@ internal fun CommunityDiscoverScreen(
         ).chunked(2)
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(palette.canvas)
-            .windowInsetsPadding(WindowInsets.statusBars)
-    ) {
-        LinDoPageHeader(title = LinDoFeedCopy.TAB_DISCOVER.text) {
+    val discoverFloatingGlass = isAndroidRuntime
+    var discoverHeaderHeightPx by remember { mutableIntStateOf(0) }
+    val discoverDensity = LocalDensity.current
+    val discoverTopClearance = if (!discoverFloatingGlass) {
+        0.dp
+    } else if (discoverHeaderHeightPx > 0) {
+        with(discoverDensity) { discoverHeaderHeightPx.toDp() }
+    } else {
+        60.dp
+    }
+    @Composable
+    fun renderDiscoverHeader(modifier: Modifier = Modifier) {
+        LinDoPageHeader(
+            title = LinDoFeedCopy.TAB_DISCOVER.text,
+            modifier = modifier
+        ) {
             Box(
                 modifier = Modifier
                     .size(34.dp)
@@ -13620,13 +14052,28 @@ internal fun CommunityDiscoverScreen(
                 )
             }
         }
+    }
 
-        LazyColumn(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(palette.cardSurface),
-            contentPadding = PaddingValues(bottom = 128.dp)
-        ) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(if (discoverFloatingGlass) palette.cardSurface else palette.canvas)
+            .then(if (discoverFloatingGlass) Modifier else Modifier.windowInsetsPadding(WindowInsets.statusBars))
+    ) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            if (!discoverFloatingGlass) {
+                renderDiscoverHeader()
+            }
+
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(palette.cardSurface),
+                contentPadding = PaddingValues(
+                    top = discoverTopClearance,
+                    bottom = 128.dp
+                )
+            ) {
             // 0. 热门话题排行榜（今日 / 本周切换，Rank 1..10，支持手动刷新，点击直达话题）
             item(key = "discover_hot_leaderboard") {
                 Column(
@@ -14007,6 +14454,20 @@ internal fun CommunityDiscoverScreen(
                         }
                     }
                 }
+            }
+        }
+        }
+        if (discoverFloatingGlass) {
+            AndroidTopStatusScrim(palette)
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .onSizeChanged { discoverHeaderHeightPx = it.height }
+                    .windowInsetsPadding(WindowInsets.statusBars)
+                    .padding(horizontal = 12.dp, vertical = 6.dp)
+            ) {
+                renderDiscoverHeader()
             }
         }
     }
@@ -14469,98 +14930,139 @@ internal fun CommunityMessagesScreen(
         }
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(palette.canvas)
-            .windowInsetsPadding(WindowInsets.statusBars)
-    ) {
+    val messagesFloatingGlass = isAndroidRuntime
+    var messagesHeaderHeightPx by remember { mutableIntStateOf(0) }
+    val messagesDensity = LocalDensity.current
+    val messagesTopClearance = if (!messagesFloatingGlass) {
+        0.dp
+    } else if (messagesHeaderHeightPx > 0) {
+        with(messagesDensity) { messagesHeaderHeightPx.toDp() }
+    } else if (isAuthorized && subTab == MessagesSubTab.NOTIFICATIONS) {
+        136.dp
+    } else if (isAuthorized) {
+        98.dp
+    } else {
+        60.dp
+    }
+    @Composable
+    fun renderMessagesHeader(inGlassCard: Boolean) {
+        val headerShape = RoundedCornerShape(22.dp)
         Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(palette.cardSurface)
-                .padding(
-                    start = LinDoTokens.PageHorizontalPadding,
-                    end = LinDoTokens.PageHorizontalPadding,
-                    top = 0.dp,
-                    bottom = 0.dp
-                )
-        ) {
-            Row(
-                modifier = Modifier
+            modifier = if (inGlassCard) {
+                Modifier
                     .fillMaxWidth()
-                    .height(LinDoTokens.PageHeaderHeight),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = LinDoMessagesCopy.MESSAGES_TITLE.text,
-                    fontSize = LinDoTokens.Display,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = (-0.4).sp,
-                    color = palette.inkPrimary,
-                    modifier = Modifier.weight(1f)
-                )
-
-                when {
-                    !isAuthorized -> TextButton(onClick = onRequestLogin) {
-                        Text(LinDoCommonCopy.LOGIN.text, color = palette.activeChipText)
-                    }
-                    subTab == MessagesSubTab.NOTIFICATIONS -> LinDoNotificationActions(
-                        canMarkAll = (notifications.any { !it.read } || globalUnreadCount > 0) && !markingAll,
-                        enabled = !isLoading && !markingAll,
-                        onMarkAll = { showMarkAllConfirm = true },
-                        onRefresh = {
-                            manualRecoveryRequested = true
-                            reloadToken++
-                        }
-                    )
-                    else -> TextButton(onClick = onManagePrivateMessages) {
-                        Text(LinDoMessagesCopy.MANAGE_PRIVATE_MESSAGES.text, color = palette.activeChipText)
-                    }
-                }
-            }
-            if (isAuthorized) {
-                val subTabs = MessagesSubTab.entries
-                LinDoSectionTabs(subTabs.map { it.labelCopy.text }, subTabs.indexOf(subTab)) { idx ->
-                    val target = subTabs.getOrElse(idx) { MessagesSubTab.NOTIFICATIONS }
-                    if (target == MessagesSubTab.CHAT) {
-                        onOpenWebUrl("https://linux.do/chat")
-                    } else {
-                        subTab = target
-                    }
-                }
-            }
-        }
-
-        if (subTab == MessagesSubTab.NOTIFICATIONS && isAuthorized) {
-            Row(
-                modifier = Modifier
+                    .floatingGlass(palette, shape = headerShape)
+                    .clip(headerShape)
+                    .padding(bottom = if (subTab == MessagesSubTab.NOTIFICATIONS && isAuthorized) 4.dp else 0.dp)
+            } else {
+                Modifier
                     .fillMaxWidth()
                     .background(palette.cardSurface)
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 12.dp)
-                    .selectableGroup(),
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            }
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(
+                        start = LinDoTokens.PageHorizontalPadding,
+                        end = LinDoTokens.PageHorizontalPadding,
+                        top = 0.dp,
+                        bottom = 0.dp
+                    )
             ) {
-                NotificationCategoryFilter.entries.forEach { filter ->
-                    GoogleM3FilterPill(
-                        label = filter.labelCopy.text,
-                        dotColor = null,
-                        selected = categoryFilter == filter,
-                        modifier = Modifier.widthIn(min = 48.dp).testTag("messages_filter_pill_${filter.name.lowercase()}")
-                    ) {
-                        categoryFilter = filter
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(LinDoTokens.PageHeaderHeight),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = LinDoMessagesCopy.MESSAGES_TITLE.text,
+                        fontSize = LinDoTokens.Display,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = (-0.4).sp,
+                        color = palette.inkPrimary,
+                        modifier = Modifier.weight(1f)
+                    )
+
+                    when {
+                        !isAuthorized -> TextButton(onClick = onRequestLogin) {
+                            Text(LinDoCommonCopy.LOGIN.text, color = palette.activeChipText)
+                        }
+                        subTab == MessagesSubTab.NOTIFICATIONS -> LinDoNotificationActions(
+                            canMarkAll = (notifications.any { !it.read } || globalUnreadCount > 0) && !markingAll,
+                            enabled = !isLoading && !markingAll,
+                            onMarkAll = { showMarkAllConfirm = true },
+                            onRefresh = {
+                                manualRecoveryRequested = true
+                                reloadToken++
+                            }
+                        )
+                        else -> TextButton(onClick = onManagePrivateMessages) {
+                            Text(LinDoMessagesCopy.MANAGE_PRIVATE_MESSAGES.text, color = palette.activeChipText)
+                        }
+                    }
+                }
+                if (isAuthorized) {
+                    val subTabs = MessagesSubTab.entries
+                    LinDoSectionTabs(subTabs.map { it.labelCopy.text }, subTabs.indexOf(subTab)) { idx ->
+                        val target = subTabs.getOrElse(idx) { MessagesSubTab.NOTIFICATIONS }
+                        if (target == MessagesSubTab.CHAT) {
+                            onOpenWebUrl("https://linux.do/chat")
+                        } else {
+                            subTab = target
+                        }
                     }
                 }
             }
+
+            if (subTab == MessagesSubTab.NOTIFICATIONS && isAuthorized) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .then(if (inGlassCard) Modifier else Modifier.background(palette.cardSurface))
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 12.dp)
+                        .selectableGroup(),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    NotificationCategoryFilter.entries.forEach { filter ->
+                        GoogleM3FilterPill(
+                            label = filter.labelCopy.text,
+                            dotColor = null,
+                            selected = categoryFilter == filter,
+                            modifier = Modifier.widthIn(min = 48.dp).testTag("messages_filter_pill_${filter.name.lowercase()}")
+                        ) {
+                            categoryFilter = filter
+                        }
+                    }
+                }
+            }
+            if (!inGlassCard) {
+                HorizontalDivider(thickness = 0.5.dp, color = palette.hairline)
+            }
         }
-        HorizontalDivider(thickness = 0.5.dp, color = palette.hairline)
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(if (messagesFloatingGlass) palette.cardSurface else palette.canvas)
+            .then(if (messagesFloatingGlass) Modifier else Modifier.windowInsetsPadding(WindowInsets.statusBars))
+    ) {
+    Column(
+        modifier = Modifier.fillMaxSize()
+    ) {
+        if (!messagesFloatingGlass) {
+            renderMessagesHeader(inGlassCard = false)
+        }
 
         if (!isAuthorized) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(palette.cardSurface),
+                    .background(palette.cardSurface)
+                    .padding(top = messagesTopClearance),
                 contentAlignment = Alignment.Center
             ) {
                 LinDoStatusNotice(
@@ -14575,14 +15077,16 @@ internal fun CommunityMessagesScreen(
         } else if (subTab == MessagesSubTab.PRIVATE_MESSAGES) {
             // 私信列表与写私信入口
             if (isLoading && privateMessages.isEmpty()) {
-                LinearShimmerTopicSkeletonList()
+                Box(Modifier.fillMaxSize().padding(top = messagesTopClearance)) {
+                    LinearShimmerTopicSkeletonList()
+                }
             } else {
                 LazyColumn(
                     state = pmListState,
                     modifier = Modifier
                         .fillMaxSize()
                         .background(palette.cardSurface),
-                    contentPadding = PaddingValues(top = 2.dp, bottom = 128.dp)
+                    contentPadding = PaddingValues(top = messagesTopClearance + 2.dp, bottom = 128.dp)
                 ) {
                     if (loadError != null && privateMessages.isEmpty()) {
                         item(key = "pm_error") {
@@ -14644,14 +15148,16 @@ internal fun CommunityMessagesScreen(
             }
         } else {
             if (isLoading && notifications.isEmpty()) {
-                LinearShimmerTopicSkeletonList()
+                Box(Modifier.fillMaxSize().padding(top = messagesTopClearance)) {
+                    LinearShimmerTopicSkeletonList()
+                }
             } else {
                 LazyColumn(
                     state = notifListState,
                     modifier = Modifier
                         .fillMaxSize()
                         .background(palette.cardSurface),
-                    contentPadding = PaddingValues(top = 2.dp, bottom = 128.dp)
+                    contentPadding = PaddingValues(top = messagesTopClearance + 2.dp, bottom = 128.dp)
                 ) {
                     val error = loadError
                     if (error != null && notifications.isNotEmpty()) {
@@ -14804,6 +15310,20 @@ internal fun CommunityMessagesScreen(
             }
         }
     }
+    if (messagesFloatingGlass) {
+        AndroidTopStatusScrim(palette)
+        Box(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .fillMaxWidth()
+                .onSizeChanged { messagesHeaderHeightPx = it.height }
+                .windowInsetsPadding(WindowInsets.statusBars)
+                .padding(horizontal = 12.dp, vertical = 6.dp)
+        ) {
+            renderMessagesHeader(inGlassCard = true)
+        }
+    }
+    }
     if (showMarkAllConfirm) LinDoConfirmDialog(
         title = LinDoMessagesCopy.CONFIRM_MARK_ALL_READ_TITLE.text,
         confirmLabel = LinDoMessagesCopy.MARK_AS_READ_ACTION.text,
@@ -14923,14 +15443,22 @@ internal fun CommunityProfileScreen(
     fun promptGuest(scenario: GuestGateScenario) =
         onRequestGuestLogin(scenario.titleCopy.text, scenario.subtitleCopy.text)
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(palette.canvas)
-            .windowInsetsPadding(WindowInsets.statusBars)
-    ) {
-        // 顶栏：我的 + 昼夜主题切换（小太阳/月亮），圆形悬停热区对齐 34dp
-        LinDoPageHeader(title = LinDoFeedCopy.TAB_PROFILE.text) {
+    val profileFloatingGlass = isAndroidRuntime
+    var profileHeaderHeightPx by remember { mutableIntStateOf(0) }
+    val profileDensity = LocalDensity.current
+    val profileTopClearance = if (!profileFloatingGlass) {
+        0.dp
+    } else if (profileHeaderHeightPx > 0) {
+        with(profileDensity) { profileHeaderHeightPx.toDp() }
+    } else {
+        60.dp
+    }
+    @Composable
+    fun renderProfileHeader(modifier: Modifier = Modifier) {
+        LinDoPageHeader(
+            title = LinDoFeedCopy.TAB_PROFILE.text,
+            modifier = modifier
+        ) {
             Box(
                 modifier = Modifier
                     .size(34.dp)
@@ -14951,14 +15479,30 @@ internal fun CommunityProfileScreen(
                 )
             }
         }
+    }
 
-        LazyColumn(
-            state = listState,
-            modifier = Modifier
-                .fillMaxSize()
-                .background(palette.cardSurface),
-            contentPadding = PaddingValues(bottom = 128.dp)
-        ) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(if (profileFloatingGlass) palette.cardSurface else palette.canvas)
+            .then(if (profileFloatingGlass) Modifier else Modifier.windowInsetsPadding(WindowInsets.statusBars))
+    ) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            if (!profileFloatingGlass) {
+                // 顶栏：我的 + 昼夜主题切换（小太阳/月亮），圆形悬停热区对齐 34dp
+                renderProfileHeader()
+            }
+
+            LazyColumn(
+                state = listState,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(palette.cardSurface),
+                contentPadding = PaddingValues(
+                    top = profileTopClearance,
+                    bottom = 128.dp
+                )
+            ) {
             // 1. 个人信息与顶部 4 项线性图标快捷栏（统一 16dp 左右基准线）
             item {
                 Column(
@@ -15357,7 +15901,6 @@ internal fun CommunityProfileScreen(
                         lastVerifiedAtMs = lastSiteVerifiedAtMs,
                         nowMs = siteVerifyNowMs
                     ) }
-                    val manualVerifyScope = rememberCoroutineScope()
                     LinDoSettingRow(
                         icon = LinDoIcons.ShieldCheck,
                         title = "站点安全验证",
@@ -15367,7 +15910,6 @@ internal fun CommunityProfileScreen(
                             if (onTriggerManualSiteVerify != null) {
                                 onTriggerManualSiteVerify()
                             } else {
-                                manualVerifyScope.launch { LinuxDoRepository.prepareForManualRecovery() }
                                 onOpenWebUrl("https://linux.do/challenge#lindo-verify")
                             }
                         },
@@ -15576,6 +16118,20 @@ internal fun CommunityProfileScreen(
             }
 
 
+        }
+        }
+        if (profileFloatingGlass) {
+            AndroidTopStatusScrim(palette)
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .onSizeChanged { profileHeaderHeightPx = it.height }
+                    .windowInsetsPadding(WindowInsets.statusBars)
+                    .padding(horizontal = 12.dp, vertical = 6.dp)
+            ) {
+                renderProfileHeader()
+            }
         }
     }
 }
