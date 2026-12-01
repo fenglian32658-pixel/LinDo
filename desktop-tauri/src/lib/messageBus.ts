@@ -43,6 +43,7 @@ class DiscourseMessageBusClient {
   private timer: ReturnType<typeof setTimeout> | null = null;
   private inFlight = false;
   private consecutiveFailures = 0;
+  private endpointUnsupported = false;
   private visibilityListenerBound = false;
 
   constructor() {
@@ -53,7 +54,13 @@ class DiscourseMessageBusClient {
     if (this.visibilityListenerBound || typeof document === "undefined") return;
     this.visibilityListenerBound = true;
     document.addEventListener("visibilitychange", () => {
-      if (!document.hidden && this.running && !this.inFlight) {
+      if (
+        !document.hidden &&
+        !this.endpointUnsupported &&
+        this.running &&
+        !this.inFlight &&
+        this.consecutiveFailures === 0
+      ) {
         this.scheduleNext(1500);
       }
     });
@@ -67,7 +74,9 @@ class DiscourseMessageBusClient {
       this.cursors.set(channel, initialCursor);
     }
     set.add(handler);
-    this.ensureRunning();
+    if (!this.endpointUnsupported) {
+      this.ensureRunning();
+    }
     return () => {
       const cur = this.handlers.get(channel);
       if (!cur) return;
@@ -84,7 +93,7 @@ class DiscourseMessageBusClient {
 
   private ensureRunning(): void {
     this.bindVisibility();
-    if (this.running) return;
+    if (this.endpointUnsupported || this.running) return;
     this.running = true;
     this.consecutiveFailures = 0;
     this.scheduleNext(4500);
@@ -171,6 +180,16 @@ class DiscourseMessageBusClient {
           this.scheduleNext(12_000);
           return;
         }
+      }
+
+      if (
+        resp.status === 404 &&
+        !resp.isChallenge &&
+        !/cf-turnstile|cf_chl_opt|challenge-platform/i.test(resp.body || "")
+      ) {
+        this.endpointUnsupported = true;
+        this.stop();
+        return;
       }
 
       this.consecutiveFailures += 1;

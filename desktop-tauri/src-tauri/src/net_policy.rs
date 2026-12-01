@@ -1534,6 +1534,48 @@ impl AdaptiveTokenBucket {
     }
 }
 
+/// Exact sliding-window pacer (`maxPerWindow = 6`, `window = 3s`):
+/// - First 6 requests in any 3s sliding window pass with 0ms wait;
+/// - 7th+ requests reserve staggered departure slots so concurrent callers glide smoothly without triggering
+///   `linux.do` Cloudflare `HTTP 429 [cf-mitigated: challenge]`.
+pub struct SlidingWindowPacer {
+    max_per_window: usize,
+    window: Duration,
+    scheduled: std::collections::VecDeque<Instant>,
+}
+
+impl SlidingWindowPacer {
+    pub fn new(max_per_window: usize, window: Duration) -> Self {
+        Self {
+            max_per_window: max_per_window.max(1),
+            window,
+            scheduled: std::collections::VecDeque::with_capacity(max_per_window.max(1) + 2),
+        }
+    }
+
+    pub fn reserve(&mut self, now: Instant) -> Duration {
+        while let Some(&front) = self.scheduled.front() {
+            if now.saturating_duration_since(front) >= self.window {
+                self.scheduled.pop_front();
+            } else {
+                break;
+            }
+        }
+        if self.scheduled.len() < self.max_per_window {
+            self.scheduled.push_back(now);
+            return Duration::ZERO;
+        }
+        let oldest = self.scheduled.pop_front().unwrap_or(now);
+        let departure = (oldest + self.window).max(now);
+        self.scheduled.push_back(departure);
+        departure.saturating_duration_since(now)
+    }
+
+    pub fn reset(&mut self) {
+        self.scheduled.clear();
+    }
+}
+
 // ============================================================================
 // 5. Complete RFC 7231 + X-RateLimit-Reset + Discourse Retry-After Parser
 // ============================================================================
@@ -2729,6 +2771,33 @@ mod tests {
             CleanIpSettleAction::Proceed {
                 clean_ip_csrf_200_ok: false
             }
+        );
+    }
+
+    #[test]
+    fn sliding_window_pacer_enforces_6_per_3s_ceiling_with_zero_initial_lag() {
+        let t0 = Instant::now();
+        let mut pacer = SlidingWindowPacer::new(6, Duration::from_secs(3));
+        for i in 0..6 {
+            assert_eq!(
+                pacer.reserve(t0 + Duration::from_millis(i * 100)),
+                Duration::ZERO,
+                "First 6 requests within 3s must pass with zero lag"
+            );
+        }
+        assert_eq!(
+            pacer.reserve(t0 + Duration::from_millis(600)),
+            Duration::from_millis(2_400),
+            "7th request at +600ms must wait until +3000ms"
+        );
+        assert_eq!(
+            pacer.reserve(t0 + Duration::from_millis(600)),
+            Duration::from_millis(2_500),
+            "8th concurrent request at +600ms must stagger to +3100ms"
+        );
+        assert_eq!(
+            pacer.reserve(t0 + Duration::from_millis(7_000)),
+            Duration::ZERO
         );
     }
 }

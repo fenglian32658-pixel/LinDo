@@ -318,10 +318,12 @@ class NetworkPolicyEngineTddTest {
             assertEquals(SilentVerifyStep.Continue, SilentVerifyPolicy.decide(fg, SilentProbeSignal.PENDING, t, appForeground = true))
         }
         assertEquals(SilentVerifyStep.Pass, SilentVerifyPolicy.decide(fg, SilentProbeSignal.PASSED, 300L, appForeground = true))
-        // 组件挂载满 3.5s 未自动通过或收到 interactiveBegin 即确认为人工交互
+        // 所有非交互 Cloudflare Managed Challenge 均渲染 #challenge-stage / .cf-turnstile DOM，
+        // 挂载时长本身绝不能误判为人工交互（仅收到 Turnstile interactiveBegin/interactiveTimeout 才立即判人工）
         assertFalse(SilentVerifyPolicy.isInteractiveConfirmed(interactiveBegin = false, widgetMountedDurationMs = 3_499L))
-        assertTrue(SilentVerifyPolicy.isInteractiveConfirmed(interactiveBegin = false, widgetMountedDurationMs = 3_500L))
+        assertFalse(SilentVerifyPolicy.isInteractiveConfirmed(interactiveBegin = false, widgetMountedDurationMs = 6_000L))
         assertTrue(SilentVerifyPolicy.isInteractiveConfirmed(interactiveBegin = true, widgetMountedDurationMs = 0L))
+        assertEquals(8_000L, SilentVerifyPolicy.FOREGROUND_BUDGET_MS)
 
         // 前台阻塞请求可展开面板，后台预检仅提示。
         assertEquals(SilentVerifyStep.Escalate("interactive_required"), SilentVerifyPolicy.decide(fg, SilentProbeSignal.INTERACTIVE_REQUIRED, 400L, appForeground = true))
@@ -558,6 +560,61 @@ class NetworkPolicyEngineTddTest {
             UserApiKeyAuthManager.requireBrowserTransportOnly = false
             NetworkPolicyEngine.resetForTesting()
             CookieSentinel.clearAll()
+        }
+    }
+
+    @Test
+    fun t14_slidingWindowPacer_foregroundPacing_and_messageBus404Stop(): Unit = runBlocking {
+        // 1. SlidingWindowPacer: first 6 requests in 3s wait 0ms; 7th & 8th stagger cleanly to enforce <= 6 req / 3s
+        val pacer = do_.linux.lindo.core.network.SlidingWindowPacer(maxPerWindow = 6, windowMs = 3_000L)
+        repeat(6) { idx ->
+            assertEquals(0L, pacer.reserveDelayMs(nowMs = 1_000L + idx * 100L), "Request #${idx + 1} within 6/3s budget must pass with 0ms delay")
+        }
+        assertEquals(2_400L, pacer.reserveDelayMs(nowMs = 1_600L), "7th request at t=1600ms must wait until 1000+3000=4000ms")
+        assertEquals(2_500L, pacer.reserveDelayMs(nowMs = 1_600L), "8th concurrent request at t=1600ms must stagger to 1100+3000=4100ms")
+        assertEquals(0L, pacer.reserveDelayMs(nowMs = 7_500L), "After window drains, next request passes immediately")
+
+        // 2. Foreground requests MUST also pass through SlidingWindowPacer even when platformHandlesChallengeAndRateLimit == true (v1.1.18 regression fix)
+        val prevPlatformHandles = UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit
+        val prevExec = UserApiKeyAuthManager.webViewHttpExecutor
+        try {
+            NetworkPolicyEngine.resetForTesting()
+            UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit = true
+            UserApiKeyAuthManager.requireBrowserTransportOnly = true
+            UserApiKeyAuthManager.webViewHttpExecutor = { _, _, _, _ -> 200 to """{"topic_list":{"topics":[]}}""" }
+
+            // Execute 6 real foreground repository reads (distinct query strings to bypass GET coalescing)
+            repeat(6) { idx ->
+                LinuxDoRepository.fetchTopics("/latest.json?page=$idx", background = false)
+            }
+            val probeWait = NetworkPolicyEngine.slidingWindowPacer.reserveDelayMs()
+            assertTrue(probeWait > 0L, "7th foreground request must observe active 6/3s pacer window instead of bypassing rate limiter (got ${probeWait}ms)")
+
+            // 3. DiscourseMessageBusClient: unmounted 404 on linux.do/message-bus/ stops polling permanently for session
+            var pollCount404 = 0
+            val bus404 = do_.linux.lindo.core.network.DiscourseMessageBusClient(
+                pollTransport = { _, _ ->
+                    pollCount404++
+                    404 to "Not Found."
+                },
+                isForegroundProvider = { true },
+                rateLimitRemainingMsProvider = { 0L },
+                shouldPauseProvider = { false }
+            )
+            val unsub = bus404.subscribe("/latest", -1L) { _, _ -> }
+            bus404.stop()
+            bus404.pollOnceInternal()
+            assertEquals(1, pollCount404)
+            assertTrue(bus404.endpointUnsupported, "Plain 404 must mark MessageBus endpointUnsupported")
+            assertFalse(bus404.isRunning)
+            bus404.onForegroundResumed()
+            assertFalse(bus404.isRunning, "App resume must NOT restart dead 404 MessageBus polling")
+            unsub()
+        } finally {
+            UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit = prevPlatformHandles
+            UserApiKeyAuthManager.webViewHttpExecutor = prevExec
+            UserApiKeyAuthManager.requireBrowserTransportOnly = false
+            NetworkPolicyEngine.resetForTesting()
         }
     }
 }

@@ -638,4 +638,79 @@ class CloudflareShieldSimulationInstrumentedTest {
         }?.summary.orEmpty()
         assertTrue("Expected origin404=true in SiteVerify log, got: $modalCompleteLog", modalCompleteLog.contains("origin404=true"))
     }
+
+    /**
+     * 场景 S7（v1.1.18 核心真机复现回归：真实 Cloudflare Managed Challenge 非交互自动过盾）：
+     * 真实 Cloudflare Managed Challenge 即使在非交互自动放行阶段，也会立即渲染 `#challenge-stage`、`.cf-turnstile` 与
+     * `iframe[src*="challenges.cloudflare.com"]`，但**不会**发送 `interactiveBegin` postMessage，并在 ~650ms 算力校验后自动跳转回 `/challenge` 源站 404。
+     *
+     * 断言：
+     * 1) 静默验证绝不因 `#challenge-stage` / `iframe` DOM 存在而在 0ms 误判 `interactive_required` 弹窗；
+     * 2) 全程 0 模态弹窗（`INTERACTIVE_MODAL` 命中数为 0），在 `SILENT_VERIFY` 中静默完成旋转并自动重放原请求 200 OK！
+     */
+    @Test
+    fun s7_nonInteractiveTurnstileDomWithIframe_autoPassesSilentlyWithoutOpeningModal() {
+        seedLoggedInPrefsAndCookies(initialCf = "sim_cf_s7_stale")
+        val challengeStarted = AtomicBoolean(false)
+
+        MainActivity.webViewTestInterceptor = MainActivity.WebViewTestInterceptor { role, req ->
+            val host = req.url?.host.orEmpty()
+            val path = req.url?.path.orEmpty()
+            val method = req.method.orEmpty().uppercase()
+            val liveCf = readLiveCfClearance()
+            hits.add(InterceptedHit(role, method, path, req.url.toString(), liveCf, req.isForMainFrame))
+            if (!host.equals("linux.do", ignoreCase = true)) return@WebViewTestInterceptor empty204()
+            when {
+                path == "/session/csrf.json" -> jsonResp(200, "OK", """{"csrf":"sim_csrf_s7"}""")
+                path == "/site.json" -> jsonResp(200, "OK", """{"categories":[]}""")
+                path == "/session/current.json" -> jsonResp(200, "OK", """{"current_user":{"id":42,"username":"jedilus","name":"jedilus","trust_level":3}}""")
+                path == "/notifications.json" -> jsonResp(200, "OK", """{"notifications":[]}""")
+                path.startsWith("/message-bus/") -> jsonResp(404, "Not Found", "Not Found.")
+                path.startsWith("/challenge") && (role == MainActivity.WebViewHostRole.SILENT_VERIFY || role == MainActivity.WebViewHostRole.INTERACTIVE_MODAL) -> {
+                    if (liveCf == "sim_cf_s7_fresh") {
+                        origin404Resp()
+                    } else {
+                        if (challengeStarted.compareAndSet(false, true)) {
+                            mintCfClearanceDelayed("sim_cf_s7_fresh", delayMs = 450L)
+                        }
+                        val nonInteractiveManagedHtml = """
+                            <!doctype html><html dir="ltr"><head><title>Just a moment...</title></head>
+                            <body>
+                              <div id="challenge-stage">
+                                <div class="cf-turnstile"></div>
+                                <iframe src="https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/g/turnstile/v1" style="width:300px;height:65px;"></iframe>
+                              </div>
+                              <script>
+                                window._cf_chl_opt={cType:'managed'};
+                                setTimeout(function(){ window.location.replace('https://linux.do/challenge'); }, 650);
+                              </script>
+                            </body></html>
+                        """.trimIndent()
+                        htmlResp(403, "Forbidden", nonInteractiveManagedHtml, mapOf("cf-mitigated" to "challenge"))
+                    }
+                }
+                path == "/t/999888.json" && liveCf == "sim_cf_s7_fresh" ->
+                    jsonResp(200, "OK", """{"id":999888,"title":"Silent Pass Topic","post_stream":{"posts":[]}}""")
+                path == "/t/999888.json" ->
+                    challengeResp(403, interactive = false)
+                else -> jsonResp(200, "OK", """{"topic_list":{"topics":[]}}""")
+            }
+        }
+
+        launchAndWaitReady()
+        LinDoDiagnosticLogger.clearAllLogs()
+        hits.clear()
+
+        val res = executeViaBridgeSync(url = "https://linux.do/t/999888.json", method = "GET")
+        assertEquals("Expected silent auto-pass + 200 OK replay, got ${res?.first}", 200, res?.first)
+        assertEquals("sim_cf_s7_fresh", readLiveCfClearance())
+        assertTrue(
+            "Non-interactive Managed Challenge with Turnstile DOM must NEVER escalate to INTERACTIVE_MODAL",
+            hits.none { it.role == MainActivity.WebViewHostRole.INTERACTIVE_MODAL }
+        )
+        val silentLog = LinDoDiagnosticLogger.snapshotEntries().lastOrNull {
+            it.tag == "SilentVerify" && it.summary.contains("Cloudflare verification completed")
+        }?.summary.orEmpty()
+        assertTrue("Expected outcome=passed:rotated in SilentVerify log, got: $silentLog", silentLog.contains("outcome=passed:rotated"))
+    }
 }

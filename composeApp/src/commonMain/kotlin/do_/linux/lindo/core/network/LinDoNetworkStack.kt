@@ -1606,8 +1606,18 @@ object LinuxDoRepository {
         }
     }
 
-    fun launchDetachedDraftOp(block: suspend () -> Unit) {
-        detachedDraftScope.launch {
+    private class DetachedSessionGenerationContext(
+        val generation: Long
+    ) : kotlin.coroutines.AbstractCoroutineContextElement(DetachedSessionGenerationContext) {
+        companion object Key : kotlin.coroutines.CoroutineContext.Key<DetachedSessionGenerationContext>
+    }
+
+    fun launchDetachedDraftOp(
+        expectedSessionGen: Long = UserApiKeyAuthManager.sessionGeneration,
+        block: suspend () -> Unit
+    ) {
+        detachedDraftScope.launch(DetachedSessionGenerationContext(expectedSessionGen)) {
+            if (UserApiKeyAuthManager.sessionGeneration != expectedSessionGen) return@launch
             runCatching { block() }
         }
     }
@@ -1736,6 +1746,12 @@ object LinuxDoRepository {
         activeAuthVerifyJob?.cancel()
         activeAuthVerifyJob = null
         detachedDraftJob.cancelChildren()
+        excerptPrefetchJob.cancelChildren()
+        binaryFetchJob.cancelChildren()
+        inFlightExcerptJobs.clear()
+        inFlightAvatarJobs.clear()
+        inFlightNotificationActorJobs.clear()
+        inFlightBinaryFetches.clear()
         lastAuthVerifyEpochMs.set(0L)
         ScreenTrackEngine.resetSessionState()
         clearPollVoteState()
@@ -2455,7 +2471,8 @@ object LinuxDoRepository {
     private val imageByteCache = LinkedHashMap<String, UserApiKeyAuthManager.BinaryHttpPayload>(128, 0.75f, true)
     private var imageByteCacheTotalBytes: Long = 0L
     private val inFlightBinaryFetches = java.util.concurrent.ConcurrentHashMap<String, Deferred<UserApiKeyAuthManager.BinaryHttpPayload?>>()
-    private val binaryFetchScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val binaryFetchJob = SupervisorJob()
+    private val binaryFetchScope = CoroutineScope(binaryFetchJob + Dispatchers.IO)
     private val authVerifyScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     @Volatile
     private var activeAuthVerifyJob: kotlinx.coroutines.Job? = null
@@ -2482,7 +2499,7 @@ object LinuxDoRepository {
         if (now - prev in 0 until 8_000L) return
         if (!lastAuthVerifyEpochMs.compareAndSet(prev, now)) return
         activeAuthVerifyJob?.cancel()
-        activeAuthVerifyJob = authVerifyScope.launch {
+        activeAuthVerifyJob = authVerifyScope.launch(DetachedSessionGenerationContext(expectedGen)) {
             if (UserApiKeyAuthManager.sessionGeneration != expectedGen) return@launch
             runCatching { fetchCurrentUserProfile(background = true) }
         }
@@ -2987,6 +3004,7 @@ object LinuxDoRepository {
         rateLimitedUntilMs.set(0L)
         challenge429Streak.set(0)
         readRateLimitRecovery.reset()
+        NetworkPolicyEngine.slidingWindowPacer.reset()
         NetworkPolicyEngine.apiTokenBucket.reset()
         NetworkPolicyEngine.mediaTokenBucket.reset()
         NetworkPolicyEngine.cf429Classifier.reset()
@@ -3131,15 +3149,29 @@ object LinuxDoRepository {
             isForegroundRequest -> RequestPriority.NORMAL
             else -> RequestPriority.LOW
         }
+        val entrySessionGen = kotlin.coroutines.coroutineContext[DetachedSessionGenerationContext]?.generation
+            ?: UserApiKeyAuthManager.sessionGeneration
+        val isLogoutExempt = NetworkPolicyEngine.isLogoutExemptFromSessionRecovery(method, url)
+        if (!explicitAuthExchange && !isLogoutExempt && UserApiKeyAuthManager.sessionGeneration != entrySessionGen) {
+            return@withContext null
+        }
         val gatePermit = if (!explicitAuthExchange) {
             NetworkPolicyEngine.priorityGate.acquire(if (isSilentTiming) RequestPriority.LOW else reqPriority)
         } else null
         try {
-            if (!explicitAuthExchange && (!UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit || !isForegroundRequest || isSilentTiming)) {
+            if (!explicitAuthExchange && !isLogoutExempt && UserApiKeyAuthManager.sessionGeneration != entrySessionGen) {
+                return@withContext null
+            }
+            if (!explicitAuthExchange) {
                 val pacerCost = if (isSilentTiming) 0.5 else 1.0
-                val pacerDelayMs = NetworkPolicyEngine.apiTokenBucket.reserveDelayMs(cost = pacerCost)
+                val windowDelayMs = NetworkPolicyEngine.slidingWindowPacer.reserveDelayMs()
+                val bucketDelayMs = NetworkPolicyEngine.apiTokenBucket.reserveDelayMs(cost = pacerCost)
+                val pacerDelayMs = maxOf(windowDelayMs, bucketDelayMs)
                 if (pacerDelayMs > 0L && !deadline.isExpired() && (!isSilentTiming || deadline.remainingMs() > 1_500L)) {
                     kotlinx.coroutines.delay(pacerDelayMs.coerceAtMost(deadline.remainingMs()))
+                }
+                if (!isLogoutExempt && UserApiKeyAuthManager.sessionGeneration != entrySessionGen) {
+                    return@withContext null
                 }
             }
             if (UserApiKeyAuthManager.requireBrowserTransportOnly && UserApiKeyAuthManager.webViewHttpExecutor == null) {
@@ -3193,7 +3225,10 @@ object LinuxDoRepository {
                         diagReason == "silent_blocked_during_verify" ||
                         diagReason == "app_paused"
                     val isExpectedOtpRedirect = result?.first == 302 && url.contains("/session/otp/", ignoreCase = true)
-                    if (!isSilentTiming && !isLocalSyntheticPause && !isExpectedOtpRedirect && (result == null || !isExpectedResponse(result.first, result.second))) {
+                    val isExpectedUnsupportedMessageBus = result?.first == 404 &&
+                        url.contains("/message-bus/", ignoreCase = true) &&
+                        !looksLikeCloudflareChallenge(result.second)
+                    if (!isSilentTiming && !isLocalSyntheticPause && !isExpectedOtpRedirect && !isExpectedUnsupportedMessageBus && (result == null || !isExpectedResponse(result.first, result.second))) {
                         val cfFlag = if (result != null && looksLikeCloudflareChallenge(result.second)) "challenge" else null
                         val cleanSnippet = when {
                             result != null -> result.second.removePrefix(CF_MITIGATED_CHALLENGE_PREFIX)
@@ -5847,9 +5882,9 @@ object LinuxDoRepository {
         if (!pendingNotificationReadDrainActive.compareAndSet(false, true)) {
             return
         }
-        detachedDraftScope.launch {
+        val startGen = UserApiKeyAuthManager.sessionGeneration
+        detachedDraftScope.launch(DetachedSessionGenerationContext(startGen)) {
             try {
-                val startGen = UserApiKeyAuthManager.sessionGeneration
                 val pendingIds = NotificationReadCoordinator.snapshotPendingIds()
                 for (id in pendingIds) {
                     if (!UserApiKeyAuthManager.isAuthorized() || UserApiKeyAuthManager.sessionGeneration != startGen) {
@@ -7676,7 +7711,8 @@ object LinuxDoRepository {
         inFlightAvatarJobs[key]?.let { existing ->
             if (existing.isActive || existing.isCompleted) return@withContext existing.await()
         }
-        val deferred = excerptPrefetchScope.async {
+        val callerGen = UserApiKeyAuthManager.sessionGeneration
+        val deferred = excerptPrefetchScope.async(DetachedSessionGenerationContext(callerGen)) {
             try {
                 avatarResolveSemaphore.withPermit {
                     getCachedUserAvatar(clean)?.let { return@withPermit it }
@@ -7765,7 +7801,8 @@ object LinuxDoRepository {
         inFlightNotificationActorJobs[jobKey]?.let { existing ->
             if (existing.isActive || existing.isCompleted) return@withContext existing.await()
         }
-        val deferred = excerptPrefetchScope.async {
+        val callerGen = UserApiKeyAuthManager.sessionGeneration
+        val deferred = excerptPrefetchScope.async(DetachedSessionGenerationContext(callerGen)) {
             try {
                 avatarResolveSemaphore.withPermit {
                     if (item.originalPostId > 0) {
@@ -7863,7 +7900,8 @@ object LinuxDoRepository {
 
     private val topicExcerptCache = java.util.concurrent.ConcurrentHashMap<Int, String>()
     private val inFlightExcerptJobs = java.util.concurrent.ConcurrentHashMap<Int, Deferred<String?>>()
-    private val excerptPrefetchScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val excerptPrefetchJob = SupervisorJob()
+    private val excerptPrefetchScope = CoroutineScope(excerptPrefetchJob + Dispatchers.IO)
     // 限制后台摘要补全最大并发为 2（原为 8），彻底杜绝首屏瞬间突发 18+ 请求打满 WebView 连接池并触发 Linux.do 429 限流
     private val excerptFetchSemaphore = Semaphore(2)
 
@@ -7909,7 +7947,8 @@ object LinuxDoRepository {
         inFlightExcerptJobs[topicId]?.let { existing ->
             if (existing.isActive || existing.isCompleted) return existing
         }
-        val created = excerptPrefetchScope.async {
+        val callerGen = UserApiKeyAuthManager.sessionGeneration
+        val created = excerptPrefetchScope.async(DetachedSessionGenerationContext(callerGen)) {
             try {
                 performTopicExcerptFetch(topicId)
             } finally {

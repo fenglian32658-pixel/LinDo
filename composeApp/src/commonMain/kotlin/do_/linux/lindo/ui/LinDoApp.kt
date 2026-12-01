@@ -2915,7 +2915,7 @@ internal fun LinDoApp(
         if (isAuthorized && fullUserProfile == null) {
             kotlinx.coroutines.delay(600L)
             if (!LinuxDoRepository.isRateLimitedNow() && !LinuxDoRepository.isChallengeCooldownActive()) {
-                syncUserProfile(force = true)
+                syncUserProfile(background = true, force = true)
             }
         }
     }
@@ -3208,12 +3208,12 @@ internal fun LinDoApp(
                 currentSort = FeedSortFilter.LATEST
             }
             if (nowAuth && lastUnreadSyncedAtMs == 0L) {
-                syncUnreadNotificationsNow(background = false, force = true)
+                syncUnreadNotificationsNow(background = true, force = true)
             }
             if (nowAuth && nowUsername != null && lastAuthenticatedUsername == null) {
                 lastAuthenticatedUsername = nowUsername
                 if (fullUserProfile == null) {
-                    syncUserProfile(force = true)
+                    syncUserProfile(background = true, force = true)
                 }
             }
             wasAuthorized = nowAuth

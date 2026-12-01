@@ -2619,8 +2619,10 @@ class MainActivity : ComponentActivity() {
     private fun requestClearancePrewarmFromCore(reason: String) = Unit
 
     /**
-     * 静默验证专用宿主：移出可视区域但保持 alpha=1、无裁剪与真实卡片尺寸，
-     * 让 Turnstile 在原生移动端 CSS 视口下自然渲染且不拦截任何触摸。与常驻 API WebView 的宿主隔离，互不 removeAllViews。
+     * 静默验证专用宿主：保留在屏幕可视坐标 `(0, 0)` 内的 `1x1` 裁剪容器（`alpha = 0.01f`、零触摸拦截），
+     * 内部子 `WebView` 仍按真实移动端卡片尺寸 `(viewportW, viewportH)` 测量与排版。
+     * 注意：严禁使用 `translationX = -10_000f` / `View.INVISIBLE` / `alpha = 0f` 移出屏幕可视边界，
+     * 否则 Android HWUI `RenderNode` 会将其快速剔除（跳过 `AwContents.onDraw` 与帧合成），导致 Turnstile 非交互算力校验停摆！
      */
     private fun ensureSilentVerifyHost(): ViewGroup? {
         val decorGroup = window?.decorView as? ViewGroup ?: return null
@@ -2628,17 +2630,13 @@ class MainActivity : ComponentActivity() {
         val host = object : android.widget.FrameLayout(this@MainActivity) {
             override fun dispatchTouchEvent(ev: android.view.MotionEvent?): Boolean = false
         }.apply {
-            alpha = 1f
-            translationX = -10_000f
-            clipChildren = false
-            clipToPadding = false
+            alpha = 0.01f
+            clipChildren = true
+            clipToPadding = true
             isClickable = false
             isFocusable = false
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
-            layoutParams = ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            )
+            layoutParams = ViewGroup.LayoutParams(1, 1)
         }
         decorGroup.addView(host)
         silentVerifyHost = host
@@ -2808,7 +2806,8 @@ class MainActivity : ComponentActivity() {
             val originLanded = java.util.concurrent.atomic.AtomicBoolean(false)
             val originLandedAtMs = java.util.concurrent.atomic.AtomicLong(0L)
             val mainFrameFailed = java.util.concurrent.atomic.AtomicBoolean(false)
-            val jsConsoleWidgetReady = java.util.concurrent.atomic.AtomicBoolean(false)
+            val jsConsoleInteractiveBegin = java.util.concurrent.atomic.AtomicBoolean(false)
+            val jsConsoleWidgetDom = java.util.concurrent.atomic.AtomicBoolean(false)
             val probeWakeSignal = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
             var interactiveWidgetReady = false
             var widgetFirstSeenAtMs = 0L
@@ -2877,9 +2876,14 @@ class MainActivity : ComponentActivity() {
                         webChromeClient = object : WebChromeClient() {
                             override fun onConsoleMessage(consoleMessage: android.webkit.ConsoleMessage?): Boolean {
                                 val msg = consoleMessage?.message().orEmpty()
-                                if (msg == "__lindo_cf_widget_ready__") {
-                                    jsConsoleWidgetReady.set(true)
+                                if (msg == "__lindo_cf_interactive_begin__") {
+                                    jsConsoleInteractiveBegin.set(true)
+                                    jsConsoleWidgetDom.set(true)
                                     probeWakeSignal.trySend(Unit)
+                                    return true
+                                }
+                                if (msg == "__lindo_cf_widget_dom__") {
+                                    jsConsoleWidgetDom.set(true)
                                     return true
                                 }
                                 return super.onConsoleMessage(consoleMessage)
@@ -3023,6 +3027,8 @@ class MainActivity : ComponentActivity() {
                                 widgetFirstSeenAtMs = 0L
                                 interactiveWidgetReady = false
                                 freshCfDetectedAtMs = 0L
+                                jsConsoleInteractiveBegin.set(false)
+                                jsConsoleWidgetDom.set(false)
                                 originLanded.set(false)
                                 originLandedAtMs.set(0L)
                                 do_.linux.lindo.ech.EchGatewayManager.rotateStickyIpAsync()
@@ -3060,10 +3066,12 @@ class MainActivity : ComponentActivity() {
                             return@withContext do_.linux.lindo.core.network.SilentProbeSignal.PASSED
                         }
 
-                        val jsInteractive = jsConsoleWidgetReady.get() ||
+                        val jsInteractive = jsConsoleInteractiveBegin.get() ||
                             parsed?.optBoolean("interactive") == true ||
                             decodeJsStringResult(evalJs(wv, "window.__lindoTurnstileInteractiveBegin === true ? '1' : '0'")) == "1"
-                        val hasWidget = parsed?.optBoolean("widget") == true
+                        val hasWidget = jsConsoleWidgetDom.get() ||
+                            parsed?.optBoolean("widget") == true ||
+                            parsed?.optBoolean("stageDom") == true
                         if (hasWidget) {
                             interactiveWidgetReady = true
                             if (widgetFirstSeenAtMs == 0L) widgetFirstSeenAtMs = now
@@ -4828,6 +4836,8 @@ class MainActivity : ComponentActivity() {
                             if (settledPhys.isEmpty() || settledPhys == lastCommittedPhysicalTransports) return@launch
                             val prevPhys = lastCommittedPhysicalTransports
                             lastCommittedPhysicalTransports = settledPhys
+                            discardHandoffVerifyWebView()
+                            pendingTransportRecycleOnNextUse = true
                             do_.linux.lindo.core.network.NetworkPolicyEngine.resetOnNetworkChange()
                             PlatformSessionRecovery.forumConnection.clearIfNotChecking()
                             LinDoDiagnosticLogger.info(
@@ -5095,6 +5105,10 @@ class MainActivity : ComponentActivity() {
                 "App resumed after ${pausedMs / 1000L}s (reapedStale=$reapedStale, pendingHttp=${pendingHttpCallbacks.size}, net=${activeTransportSignature.ifBlank { "none" }}, gen=$apiWebViewGeneration)"
             )
         }
+        if (pausedMs >= 300_000L) {
+            // 深度休眠满 5 分钟：标记在下次发请求前内存级无损刷新常驻 apiWebView（保留 CookieManager 全部票据），防止复用僵尸连接超时
+            pendingTransportRecycleOnNextUse = true
+        }
         if (pausedMs >= 60_000L) {
             activityScope.launch {
                 ensureHealthyApiWebView(forceCheck = false)
@@ -5233,24 +5247,52 @@ private val AUTO_SUBMIT_OTP_FORM_JS = """
     })();
 """.trimIndent()
 
-private fun buildVerificationCompactFrameJs(isDark: Boolean): String {
+internal fun buildVerificationCompactFrameJs(isDark: Boolean): String {
     val bg = if (isDark) "#1A1E28" else "#FFFFFF"
     return """
         (function() {
           try {
-            var emitReady = (typeof console !== 'undefined' && console.debug) ? console.debug.bind(console) : function() {};
-            var notifiedWidget = false;
-            var signalWidgetReady = function() {
-              window.__lindoTurnstileInteractiveBegin = true;
-              if (!notifiedWidget) {
-                notifiedWidget = true;
-                try { emitReady('__lindo_cf_widget_ready__'); } catch (_) {}
+            var emitConsole = (typeof console !== 'undefined' && console.debug) ? console.debug.bind(console) : function() {};
+            var signalWidgetDom = function() {
+              window.__lindoTurnstileWidgetDom = true;
+              if (!window.__lindoCfWidgetDomNotified) {
+                window.__lindoCfWidgetDomNotified = true;
+                try { emitConsole('__lindo_cf_widget_dom__'); } catch (_) {}
               }
+            };
+            var signalInteractiveBegin = function() {
+              window.__lindoTurnstileInteractiveBegin = true;
+              window.__lindoTurnstileWidgetDom = true;
+              if (!window.__lindoCfInteractiveNotified) {
+                window.__lindoCfInteractiveNotified = true;
+                try { emitConsole('__lindo_cf_interactive_begin__'); } catch (_) {}
+              }
+            };
+            var isTurnstileInteractiveMessage = function(d) {
+              if (!d) return false;
+              if (typeof d === 'object') {
+                return d.source === 'cloudflare-challenge' &&
+                  (d.event === 'interactiveBegin' || d.event === 'interactiveTimeout');
+              }
+              if (typeof d === 'string') {
+                var t = d.trim();
+                if (t === 'interactiveBegin' || t === 'interactive-begin' || t === 'interactiveTimeout') {
+                  return true;
+                }
+                if (t.charAt(0) === '{') {
+                  try {
+                    var obj = JSON.parse(t);
+                    return !!(obj && obj.source === 'cloudflare-challenge' &&
+                      (obj.event === 'interactiveBegin' || obj.event === 'interactiveTimeout'));
+                  } catch (_) {}
+                }
+              }
+              return false;
             };
             var checkChallengeDom = function() {
               try {
                 if (document.querySelector('#challenge-stage, .cf-turnstile, #turnstile-wrapper, iframe[src*="challenges.cloudflare.com"]')) {
-                  signalWidgetReady();
+                  signalWidgetDom();
                   return true;
                 }
               } catch (_) {}
@@ -5259,42 +5301,47 @@ private fun buildVerificationCompactFrameJs(isDark: Boolean): String {
             if (!window.__lindoTurnstileInteractiveHook) {
               window.__lindoTurnstileInteractiveHook = true;
               window.__lindoTurnstileInteractiveBegin = false;
+              window.__lindoTurnstileWidgetDom = false;
               window.addEventListener('message', function(ev) {
                 try {
-                  var d = ev && ev.data;
-                  var s = typeof d === 'string' ? d : (d && typeof d === 'object' ? JSON.stringify(d) : '');
-                  if (s && (s.indexOf('interactiveBegin') !== -1 || s.indexOf('interactive-begin') !== -1)) {
-                    signalWidgetReady();
+                  if (isTurnstileInteractiveMessage(ev && ev.data)) {
+                    signalInteractiveBegin();
                   }
                 } catch (_) {}
               }, true);
-              if (!checkChallengeDom() && typeof MutationObserver !== 'undefined' && document.documentElement) {
-                var mo = new MutationObserver(function() {
-                  if (checkChallengeDom()) {
-                    try { mo.disconnect(); } catch (_) {}
-                  }
-                });
-                mo.observe(document.documentElement, { childList: true, subtree: true });
+              if (!checkChallengeDom() && typeof MutationObserver !== 'undefined') {
+                var attachMo = function() {
+                  if (checkChallengeDom() || !document.documentElement) return;
+                  var mo = new MutationObserver(function() {
+                    if (checkChallengeDom()) {
+                      try { mo.disconnect(); } catch (_) {}
+                    }
+                  });
+                  mo.observe(document.documentElement, { childList: true, subtree: true });
+                };
+                if (document.documentElement) {
+                  attachMo();
+                } else {
+                  document.addEventListener('DOMContentLoaded', attachMo, { once: true });
+                }
               }
             } else {
               checkChallengeDom();
             }
             if (!window.__lindoCompactVerifyMaskInstalled) {
               window.__lindoCompactVerifyMaskInstalled = true;
-              var hideDoc = function() {
+              var notifyUnloading = function() {
                 try {
-                  document.documentElement.style.opacity = '0';
-                  document.documentElement.style.background = '$bg';
-                } catch (e) {}
+                  if (location.origin === 'https://linux.do' && location.pathname.indexOf('/challenge') === 0) {
+                    emitConsole('__lindo_cf_unloading__');
+                  }
+                } catch (_) {}
               };
-              window.addEventListener('beforeunload', hideDoc, true);
-              window.addEventListener('pagehide', hideDoc, true);
-              document.addEventListener('submit', hideDoc, true);
+              window.addEventListener('beforeunload', notifyUnloading, true);
+              window.addEventListener('pagehide', notifyUnloading, true);
             }
-            // 不再使用 display:none !important 隐藏 Cloudflare 原生节点，防止触发 Turnstile 环境异常检测，
-            // 仅保持主题底色一致与无横向滚动条。
             var styleId = '__lindo_cf_theme_bg';
-            if (!document.getElementById(styleId)) {
+            if ((document.head || document.body) && !document.getElementById(styleId)) {
               var st = document.createElement('style');
               st.id = styleId;
               st.textContent = 'html, body { background: $bg !important; overflow-x: hidden !important; } #d-splash { opacity: 0 !important; pointer-events: none !important; }';
@@ -6074,9 +6121,9 @@ private fun AndroidWebLoginModal(
                                 domStorageEnabled = true
                                 databaseEnabled = true
                                 // 保持 WebView 原生 User-Agent 与 Sec-CH-UA Client Hints 完全一致，不暴露任何 window.LinDoJsBridge 全局变量；
-                                // 验证窗口禁用桌面级 980px 视口缩放，确保 Turnstile 以真实手机 CSS 视口渲染。
-                                useWideViewPort = !isVerificationFlow
-                                loadWithOverviewMode = !isVerificationFlow
+                                // 统一使用原生移动端 CSS 视口渲染，避免登录流与验证流切换桌面级 980px 视口引发视口特征突变。
+                                useWideViewPort = false
+                                loadWithOverviewMode = false
                                 mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                             }
 
@@ -6102,11 +6149,19 @@ private fun AndroidWebLoginModal(
                                 }
                                 override fun onConsoleMessage(consoleMessage: android.webkit.ConsoleMessage?): Boolean {
                                     val msg = consoleMessage?.message().orEmpty()
-                                    if (isVerificationFlow && msg == "__lindo_cf_widget_ready__" && viewOrSelfMatches() && !verificationNavigatingAway) {
-                                        challengeWidgetMounted = true
-                                        showVerifyChannelRepairHint = false
-                                        interactiveChallengeActive = true
-                                        return true
+                                    if (isVerificationFlow && viewOrSelfMatches()) {
+                                        if ((msg == "__lindo_cf_widget_dom__" || msg == "__lindo_cf_interactive_begin__") && !verificationNavigatingAway) {
+                                            challengeWidgetMounted = true
+                                            showVerifyChannelRepairHint = false
+                                            interactiveChallengeActive = true
+                                            return true
+                                        }
+                                        if (msg == "__lindo_cf_unloading__") {
+                                            if (interactiveChallengeActive || challengeWidgetMounted) {
+                                                verificationNavigatingAway = true
+                                            }
+                                            return true
+                                        }
                                     }
                                     return super.onConsoleMessage(consoleMessage)
                                 }

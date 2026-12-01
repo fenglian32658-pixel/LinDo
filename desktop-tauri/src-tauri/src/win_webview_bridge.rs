@@ -401,8 +401,15 @@ pub async fn native_call(
       window.addEventListener('message', function(ev) {
         try {
           var d = ev && ev.data;
-          var s = typeof d === 'string' ? d : (d && typeof d === 'object' ? JSON.stringify(d) : '');
-          if (s && (s.indexOf('interactiveBegin') !== -1 || s.indexOf('interactive-begin') !== -1)) {
+          if (typeof d === 'string') {
+            var t = d.trim();
+            if (t === 'interactiveBegin' || t === 'interactive-begin' || t === 'interactiveTimeout') {
+              window.__lindoWinInteractiveBegin = true;
+              return;
+            }
+            if (t.charAt(0) === '{') d = JSON.parse(t);
+          }
+          if (d && typeof d === 'object' && d.source === 'cloudflare-challenge' && (d.event === 'interactiveBegin' || d.event === 'interactiveTimeout')) {
             window.__lindoWinInteractiveBegin = true;
           }
         } catch (_) {}
@@ -417,13 +424,7 @@ pub async fn native_call(
       || lower.indexOf('exist or is private') !== -1
       || lower.indexOf('page you requested') !== -1
     );
-    var iframe = document.querySelector('iframe[src*="challenges.cloudflare.com"], #turnstile-wrapper iframe, .cf-turnstile iframe');
-    var rect = iframe ? iframe.getBoundingClientRect() : null;
-    var host = document.querySelector('#turnstile-wrapper, .cf-turnstile, #challenge-stage > div');
-    var hostRect = host ? host.getBoundingClientRect() : null;
-    var hasInteractiveWidget = !!(rect && rect.width >= 80 && rect.height >= 30)
-      || !!(hostRect && hostRect.width >= 220 && hostRect.height >= 55);
-    var interactive = !!window.__lindoWinInteractiveBegin || hasInteractiveWidget;
+    var interactive = !!window.__lindoWinInteractiveBegin;
     return JSON.stringify({ ua: navigator.userAgent || '', loading: loading, origin404: origin404, interactive: interactive });
   } catch (_) {
     return JSON.stringify({ ua: '', loading: false, origin404: false, interactive: false });

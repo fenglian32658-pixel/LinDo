@@ -465,6 +465,40 @@ class AdaptiveTokenBucket(
     }
 }
 
+/**
+ * 精确滑动时间窗速率限制器（3s 滑窗最多 6 个请求）：
+ * - 任意 3s 窗口内的前 6 个请求 0ms 零延迟直通，兼顾首屏/点帖秒开体感；
+ * - 第 7 个及以上请求按最早槽位虚拟时间平滑排期（并发协程自动阶梯错峰，无惊群），
+ *   从根源杜绝密集请求触发 `linux.do` Cloudflare `HTTP 429 [cf-mitigated: challenge]` 速率限制盾。
+ */
+class SlidingWindowPacer(
+    private val maxPerWindow: Int = 6,
+    private val windowMs: Long = 3_000L
+) {
+    private val scheduledDeparturesMs = ArrayDeque<Long>()
+
+    @Synchronized
+    fun reserveDelayMs(nowMs: Long = System.currentTimeMillis()): Long {
+        val cutoff = nowMs - windowMs
+        while (scheduledDeparturesMs.isNotEmpty() && scheduledDeparturesMs.first() <= cutoff) {
+            scheduledDeparturesMs.removeFirst()
+        }
+        if (scheduledDeparturesMs.size < maxPerWindow) {
+            scheduledDeparturesMs.addLast(nowMs)
+            return 0L
+        }
+        val oldest = scheduledDeparturesMs.removeFirst()
+        val departureAt = max(nowMs, oldest + windowMs)
+        scheduledDeparturesMs.addLast(departureAt)
+        return (departureAt - nowMs).coerceAtLeast(0L)
+    }
+
+    @Synchronized
+    fun reset() {
+        scheduledDeparturesMs.clear()
+    }
+}
+
 enum class RequestPriority(val weight: Int) {
     LOW(0),
     NORMAL(1),
@@ -896,17 +930,17 @@ sealed interface SilentVerifyStep {
 
 /**
  * 静默过盾与前台主动优雅升舱策略：
- * - 非交互挑战自动放行：全程 0 胶囊、0 弹窗；
- * - 一旦确认需要人工交互（`interactiveBegin` 或 `widget == true` 满 3.5s 未自动通过）：
+ * - 非交互托管挑战自动放行：所有 Cloudflare Managed Challenge 均自带 `#challenge-stage` / `.cf-turnstile` DOM，
+ *   绝不把 DOM 节点出现或挂载时长误判为人工交互，给足 8s 后台静默自动过盾预算（全程 0 弹窗）；
+ * - 仅当收到 Turnstile 官方 `postMessage`（`interactiveBegin` / `interactiveTimeout`）或满 8s 预算仍未自动通过时才升舱：
  *   1. 若用户在 180s 点 `×` 免打扰期内且非主动写操作：不自动硬弹大窗，保留右下角「需安全确认」小提示框；
  *   2. 若用户正在输入栏连续打字（`< 2.5s`）且尚未点击发送：暂不抢键盘，先展示右下角小提示框，停笔 `>= 2.5s` 或点击小提示框 / 发送立即弹出；
  *   3. 用户正在等待的前台操作可展开面板，后台预检只提示。
  */
 object SilentVerifyPolicy {
-    const val FOREGROUND_BUDGET_MS = 9_000L
+    const val FOREGROUND_BUDGET_MS = 8_000L
     const val PREWARM_BUDGET_MS = 20_000L
     const val PILL_AFTER_MS = 2_000L
-    const val WIDGET_INTERACTIVE_CONFIRM_MS = 3_500L
     const val USER_DISMISS_SNOOZE_MS = 180_000L
     const val ACTIVE_TYPING_GUARD_MS = 2_500L
 
@@ -915,8 +949,9 @@ object SilentVerifyPolicy {
         SilentVerifyTrigger.PREWARM -> PREWARM_BUDGET_MS
     }
 
-    fun isInteractiveConfirmed(interactiveBegin: Boolean, widgetMountedDurationMs: Long): Boolean =
-        interactiveBegin || widgetMountedDurationMs >= WIDGET_INTERACTIVE_CONFIRM_MS
+    @Suppress("UNUSED_PARAMETER")
+    fun isInteractiveConfirmed(interactiveBegin: Boolean, widgetMountedDurationMs: Long = 0L): Boolean =
+        interactiveBegin
 
     fun shouldShowPill(trigger: SilentVerifyTrigger, elapsedMs: Long): Boolean =
         trigger == SilentVerifyTrigger.FOREGROUND && elapsedMs >= PILL_AFTER_MS
@@ -1166,9 +1201,10 @@ object NetworkPolicyEngine {
 
     val verifyCoordinator = VerifyCoordinator()
     val cf429Classifier = Cf429AdaptiveClassifier()
-    val apiTokenBucket = AdaptiveTokenBucket(initialRate = 3.4, minRate = 1.0, maxRate = 4.2, maxBurst = 4.5)
+    val slidingWindowPacer = SlidingWindowPacer(maxPerWindow = 6, windowMs = 3_000L)
+    val apiTokenBucket = AdaptiveTokenBucket(initialRate = 2.0, minRate = 0.8, maxRate = 2.0, maxBurst = 6.0)
     val mediaTokenBucket = AdaptiveTokenBucket(initialRate = 5.0, minRate = 1.2, maxRate = 6.5, maxBurst = 6.0)
-    val priorityGate = PriorityGate(maxInflight = 4, maxLowInflight = 1)
+    val priorityGate = PriorityGate(maxInflight = 3, maxLowInflight = 1)
     val timeoutBlackholeDetector = TimeoutBlackholeDetector()
     val backgroundChallengeTracker = BackgroundChallengeTracker()
 
@@ -1503,6 +1539,7 @@ object NetworkPolicyEngine {
     fun resetForTesting() {
         verifyCoordinator.resetForTesting()
         cf429Classifier.reset()
+        slidingWindowPacer.reset()
         apiTokenBucket.reset()
         mediaTokenBucket.reset()
         priorityGate.resetForTesting()

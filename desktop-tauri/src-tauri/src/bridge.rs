@@ -11,7 +11,7 @@ use crate::net_policy::{
     transient_backoff_ms, AdaptiveTokenBucket, AttemptBudget, BackgroundChallengeTracker,
     BridgeTimeoutSpec, CallDeadline, Cf429AdaptiveClassifier, CfClearanceAuthority,
     CleanIpProbeResult, CleanIpSettleAction, ForceRefreshOutcomeDecision,
-    PriorityGate, RequestPriority, VerifyCoordinator,
+    PriorityGate, RequestPriority, SlidingWindowPacer, VerifyCoordinator,
     VerificationTimeline, VerifyFlightGuard, VerifyJoin, VerifyOutcome, VerifyPresentation, VerifyTicketOutcome,
     VERIFY_PILL_DELAY_MS, VERIFY_TYPING_QUIET_GUARD_MS,
 };
@@ -807,6 +807,7 @@ pub struct BridgeEngine {
     avatar_sem: Semaphore,
     emoji_sem: Semaphore,
     media_sem: Semaphore,
+    sliding_pacer: StdMutex<SlidingWindowPacer>,
     api_pacer: StdMutex<AdaptiveTokenBucket>,
     media_pacer: StdMutex<AdaptiveTokenBucket>,
     active_fg_requests: AtomicUsize,
@@ -1123,7 +1124,8 @@ impl BridgeEngine {
             avatar_sem: Semaphore::new(2),
             emoji_sem: Semaphore::new(4),
             media_sem: Semaphore::new(2),
-            api_pacer: StdMutex::new(AdaptiveTokenBucket::new(5.0, 3.4, 1.1, 3.8)),
+            sliding_pacer: StdMutex::new(SlidingWindowPacer::new(6, Duration::from_secs(3))),
+            api_pacer: StdMutex::new(AdaptiveTokenBucket::new(6.0, 2.0, 0.8, 2.0)),
             media_pacer: StdMutex::new(AdaptiveTokenBucket::new(3.0, 5.2, 2.0, 5.6)),
             active_fg_requests: AtomicUsize::new(0),
             session_generation: AtomicU64::new(1),
@@ -2710,8 +2712,14 @@ impl BridgeEngine {
 
                 // Never close early on intermediate cookies while the challenge page is still active;
                 // wait for Turnstile to finish its form redirect and leave the challenge state (`is_origin_404 || ready`).
+                // Also NEVER treat `#challenge-stage` / `.cf-turnstile` DOM presence (`has_rendered_widget`) as
+                // interactive — every non-interactive Managed Challenge mounts Turnstile DOM immediately!
                 if cur_pres == VerifyPresentation::Proactive && !panel_shown {
-                    if native_interactive || has_rendered_widget {
+                    if native_interactive
+                        || (crate::platform_bridge::CAPS.hidden_webview_pauses_turnstile
+                            && explicit_challenge
+                            && challenge_ticks >= 3)
+                    {
                         self.inner.lock().unwrap().pending_interactive_challenge = true;
                         disposition = UnifiedVerifyDisposition::Abandoned;
                         break;
@@ -2722,10 +2730,9 @@ impl BridgeEngine {
                 if !cur_pres.allows_panel_ui() && !panel_shown {
                     // Silent or Pill-only check: never pop modal on its own; when hidden WebView pauses Turnstile, bail fast in Silent mode.
                     if cur_pres == VerifyPresentation::Silent
-                        && ((crate::platform_bridge::CAPS.hidden_webview_pauses_turnstile
-                            && explicit_challenge
-                            && challenge_ticks >= 3)
-                            || (has_rendered_widget && challenge_ticks >= 5))
+                        && crate::platform_bridge::CAPS.hidden_webview_pauses_turnstile
+                        && explicit_challenge
+                        && challenge_ticks >= 3
                     {
                         self.inner.lock().unwrap().pending_interactive_challenge = true;
                         break;
@@ -2733,10 +2740,12 @@ impl BridgeEngine {
                     continue;
                 }
 
+                // Wait ~8s (36 * 220ms) for non-interactive Turnstile to auto-pass offscreen,
+                // escalating immediately ONLY when Turnstile emits `interactiveBegin` (`native_interactive`) or on Linux hidden-webview quirk.
                 let show_panel_tick = if crate::platform_bridge::CAPS.hidden_webview_pauses_turnstile {
                     2
                 } else {
-                    12
+                    36
                 };
                 let reveal_mask_tick = if crate::platform_bridge::CAPS.hidden_webview_pauses_turnstile {
                     3
@@ -2745,13 +2754,10 @@ impl BridgeEngine {
                 };
                 let ready_to_reveal = native_interactive
                     || has_rendered_widget
-                    || (has_challenge_stage_dom && challenge_ticks >= 5)
+                    || (has_challenge_stage_dom && challenge_ticks >= 3)
                     || (explicit_challenge && challenge_ticks >= reveal_mask_tick)
                     || challenge_ticks >= 24;
-                if (native_interactive
-                    || has_rendered_widget
-                    || (has_challenge_stage_dom && challenge_ticks >= 3)
-                    || (explicit_challenge && challenge_ticks >= show_panel_tick))
+                if (native_interactive || (explicit_challenge && challenge_ticks >= show_panel_tick))
                     && !panel_shown
                 {
                     if pill_emitted {
@@ -3860,12 +3866,14 @@ impl BridgeEngine {
             };
 
             if !in_verification {
-                if is_background || is_timings_req {
-                    let pace_wait = self.api_pacer.lock().unwrap().reserve(Instant::now(), 1.6);
-                    if !pace_wait.is_zero() {
-                        pace_wait_ms += pace_wait.as_millis() as u64;
-                        tokio::time::sleep(pace_wait).await;
-                    }
+                let now_pace = Instant::now();
+                let min_floor = if is_background || is_timings_req { 1.6 } else { 0.0 };
+                let window_wait = self.sliding_pacer.lock().unwrap().reserve(now_pace);
+                let bucket_wait = self.api_pacer.lock().unwrap().reserve(now_pace, min_floor);
+                let pace_wait = window_wait.max(bucket_wait);
+                if !pace_wait.is_zero() {
+                    pace_wait_ms += pace_wait.as_millis() as u64;
+                    tokio::time::sleep(pace_wait).await;
                 }
                 let pending = self.verify_coord.lock().unwrap().pending_forum_read();
                 if let Some(pending) = pending {
@@ -7921,7 +7929,7 @@ mod tests {
         assert_eq!(snap.verify_round, 0);
         assert_eq!(snap.verify_consecutive_failures, 0);
         assert!(!snap.verify_ineffective_breaker);
-        assert!(snap.pacer_rate_per_sec >= 3.0);
+        assert!((snap.pacer_rate_per_sec - 2.0).abs() < 0.01);
 
         // Simulate Ruby Discourse CGI.escape(Base64.encode64(...)) with 60-col `%0A` line wraps and `+`/`/`/`=`
         use base64::engine::general_purpose::STANDARD as B64;

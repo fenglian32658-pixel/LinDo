@@ -329,8 +329,10 @@ class ComposerDraftSession(
     fun syncInBackground() {
         if (completed || !keepLocalDraft || !current.hasContent) return
         LocalComposerDrafts.save(current)
-        LinuxDoRepository.launchDetachedDraftOp {
-            runCatching { sync() }
+        LinuxDoRepository.launchDetachedDraftOp(expectedSessionGen = accountGeneration) {
+            if (accountGeneration == UserApiKeyAuthManager.sessionGeneration) {
+                runCatching { sync() }
+            }
         }
     }
 
@@ -401,13 +403,15 @@ class ComposerDraftSession(
         if (shouldDeleteCloud) {
             val cleanupDone = CompletableDeferred<Unit>()
             val afterPublish = pending.getAndSet(cleanupDone)
-            LinuxDoRepository.launchDetachedDraftOp {
+            LinuxDoRepository.launchDetachedDraftOp(expectedSessionGen = accountGeneration) {
                 try {
                     withContext(NonCancellable) {
                         afterPublish.await()
-                        val seq = cleanupSequence ?: runCatching { LinuxDoRepository.fetchDraftSequence(targetKey) }.getOrNull()
-                        if (seq != null) {
-                            runCatching { LinuxDoRepository.deleteCloudDraft(targetKey, seq, background = true) }
+                        if (accountGeneration == UserApiKeyAuthManager.sessionGeneration) {
+                            val seq = cleanupSequence ?: runCatching { LinuxDoRepository.fetchDraftSequence(targetKey) }.getOrNull()
+                            if (seq != null && accountGeneration == UserApiKeyAuthManager.sessionGeneration) {
+                                runCatching { LinuxDoRepository.deleteCloudDraft(targetKey, seq, background = true) }
+                            }
                         }
                     }
                 } finally {
@@ -438,10 +442,12 @@ class ComposerDraftSession(
                 ApiFailureKind.Connection,
                 ApiFailureKind.RateLimited,
                 ApiFailureKind.Server -> {
-                    LinuxDoRepository.launchDetachedDraftOp {
-                        val seq = knownSequence ?: runCatching { LinuxDoRepository.fetchDraftSequence(targetKey) }.getOrNull()
-                        if (seq != null) {
-                            runCatching { LinuxDoRepository.deleteCloudDraft(targetKey, seq, background = true) }
+                    LinuxDoRepository.launchDetachedDraftOp(expectedSessionGen = accountGeneration) {
+                        if (accountGeneration == UserApiKeyAuthManager.sessionGeneration) {
+                            val seq = knownSequence ?: runCatching { LinuxDoRepository.fetchDraftSequence(targetKey) }.getOrNull()
+                            if (seq != null && accountGeneration == UserApiKeyAuthManager.sessionGeneration) {
+                                runCatching { LinuxDoRepository.deleteCloudDraft(targetKey, seq, background = true) }
+                            }
                         }
                     }
                     true

@@ -71,6 +71,14 @@ class DiscourseMessageBusClient(
     var consecutiveFailures: Int = 0
         private set
 
+    /**
+     * `linux.do` 将实时长轮询独立部署在 `ping.linux.do`（需 `X-Shared-Session-Key`），主域名 `/message-bus/` 路径直接返回源站 404。
+     * 一旦确认主站路由返回非挑战 404，本会话立即停用同源轮询，杜绝每次切回前台白耗 POST 速率配额与污染诊断日志。
+     */
+    @Volatile
+    var endpointUnsupported: Boolean = false
+        private set
+
     private var loopJob: Job? = null
 
     fun subscribe(
@@ -81,7 +89,9 @@ class DiscourseMessageBusClient(
         val set = handlers.computeIfAbsent(channel) { CopyOnWriteArraySet() }
         cursors.putIfAbsent(channel, initialCursor)
         set.add(handler)
-        ensureRunning()
+        if (!endpointUnsupported) {
+            ensureRunning()
+        }
         return {
             val current = handlers[channel]
             current?.remove(handler)
@@ -101,7 +111,8 @@ class DiscourseMessageBusClient(
 
     fun onForegroundResumed() {
         synchronized(lock) {
-            if (!isRunning || handlers.isEmpty() || inFlight) return
+            if (endpointUnsupported || !isRunning || handlers.isEmpty() || inFlight) return
+            if (consecutiveFailures > 0) return
             loopJob?.cancel()
             loopJob = launchLoop(1_500L)
         }
@@ -120,12 +131,13 @@ class DiscourseMessageBusClient(
         handlers.clear()
         cursors.clear()
         consecutiveFailures = 0
+        endpointUnsupported = false
         inFlight = false
     }
 
     private fun ensureRunning() {
         synchronized(lock) {
-            if (isRunning) return
+            if (endpointUnsupported || isRunning) return
             isRunning = true
             consecutiveFailures = 0
             loopJob?.cancel()
@@ -196,6 +208,11 @@ class DiscourseMessageBusClient(
                     }
                     return steadyIntervalMs
                 }
+            }
+            if (status == 404 && !looksLikeCloudflareChallenge(body)) {
+                endpointUnsupported = true
+                stop()
+                return backgroundSleepMs
             }
             consecutiveFailures += 1
             val expFactor = 1L shl (consecutiveFailures - 1).coerceAtMost(4)
