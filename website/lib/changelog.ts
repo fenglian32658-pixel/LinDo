@@ -7,6 +7,14 @@ export type Release = {
 
 export const CHANGELOG: Release[] = [
   {
+    date: "2026-12-02",
+    version: "v1.1.20",
+    items: [
+      "修复设置页「站点安全验证」主动刷盾无限循环问题：剥离内部 #lindo-verify 锚点直接请求干净 /challenge，并在挑战提交跳转后通过同源 /session/csrf.json XHR 自动确认已轮换的有效 cf_clearance 票据并即时收起窗口，避免 /challenge 强制 WAF 规则反复重刷验证框。",
+      "全面对齐 Android 端顶部透明毛玻璃设计：首页顶坞、帖子详情顶栏（圆形返回键 + 标题胶囊 + 操作胶囊）、发现/消息/我的及全部二级页面顶栏统一采用与底部导航栏、楼层/回复按钮一致的悬浮渐变毛玻璃材质，支持列表内容全屏穿透滑动与状态栏自适应柔和衬底。",
+    ],
+  },
+  {
     date: "2026-12-01",
     version: "v1.1.19",
     items: [
