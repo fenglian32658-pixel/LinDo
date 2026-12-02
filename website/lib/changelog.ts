@@ -8,6 +8,14 @@ export type Release = {
 export const CHANGELOG: Release[] = [
   {
     date: "2026-12-02",
+    version: "v1.1.21",
+    items: [
+      "优化 Android 端主顶栏透明玻璃视觉：首页、发现、消息、我的及二级页面恢复原版无边距通栏样式，状态栏与顶栏合并为单层均匀透明玻璃，保留列表内容上滑穿透效果。",
+      "修复浅色模式下透明玻璃局部发白与灰影分层问题：将悬浮胶囊投影裁剪至轮廓外侧（消除硬件阴影向半透明内部渗透产生的亮白镂空带），并收窄帖子详情状态栏衬底范围。",
+    ],
+  },
+  {
+    date: "2026-12-02",
     version: "v1.1.20",
     items: [
       "修复设置页「站点安全验证」主动刷盾无限循环问题：剥离内部 #lindo-verify 锚点直接请求干净 /challenge，并在挑战提交跳转后通过同源 /session/csrf.json XHR 自动确认已轮换的有效 cf_clearance 票据并即时收起窗口，避免 /challenge 强制 WAF 规则反复重刷验证框。",
