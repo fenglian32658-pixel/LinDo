@@ -13,6 +13,9 @@ internal fun sessionCookiesForRestore(browserCookies: String, savedCookies: Stri
         if (token != null) {
             live["_t"] = token
             saved["_forum_session"]?.takeIf { it.isNotBlank() }?.let { live["_forum_session"] = it }
+            if (live["_rt"].isNullOrBlank()) {
+                saved["_rt"]?.takeIf { it.isNotBlank() }?.let { live["_rt"] = it }
+            }
         }
     }
     return live.entries.joinToString("; ") { "${it.key}=${it.value}" }

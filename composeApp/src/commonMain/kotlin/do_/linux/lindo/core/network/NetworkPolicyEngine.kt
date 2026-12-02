@@ -1336,7 +1336,7 @@ object NetworkPolicyEngine {
         return had
     }
 
-    private val profileMigratedSessionCookies = setOf("_t", "_forum_session", "authentication_data")
+    private val profileMigratedSessionCookies = setOf("_t", "_forum_session", "authentication_data", "_rt")
 
     /**
      * 跨 Profile 迁移 Cookie 白名单：仅允许迁移 Discourse 账号会话 Cookie，
@@ -1551,5 +1551,6 @@ object NetworkPolicyEngine {
         imeComposingActive = false
         activeComposerOpenedAtMs = 0L
         pendingInteractiveVerifyFromBackground = false
+        DiscourseSessionBootstrap.reset(clearPluginCache = true)
     }
 }

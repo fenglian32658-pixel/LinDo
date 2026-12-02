@@ -61,6 +61,11 @@ class Round4StabilityAndBadgesRegressionTest {
         savedPrepareRecovery = UserApiKeyAuthManager.onPrepareManualRecovery
         savedRequireBrowserOnly = UserApiKeyAuthManager.requireBrowserTransportOnly
 
+        do_.linux.lindo.core.network.DesktopNetworkPolicy.enabled = false
+        do_.linux.lindo.core.network.DesktopNetworkPolicy.verifying = false
+        do_.linux.lindo.core.network.NetworkRecoveryPolicy.androidEnabled = false
+        do_.linux.lindo.core.network.NetworkRecoveryPolicy.androidVerifying = false
+        do_.linux.lindo.core.network.NetworkPolicyEngine.resetForTesting()
         UserApiKeyAuthManager.requireBrowserTransportOnly = false
         UserApiKeyAuthManager.webViewHttpExecutor = null
         UserApiKeyAuthManager.onAuthStateChanged = null

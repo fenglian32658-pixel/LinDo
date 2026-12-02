@@ -786,4 +786,103 @@ class CloudflareShieldSimulationInstrumentedTest {
             }
         )
     }
+
+    /**
+     * 场景 S9（精确复现 v1.1.21 10:17:05 `POST /posts.json -> 403` 根因回归）：
+     * - `POST /posts.json` 同时要求有效 `cf_clearance` 与 Discourse 指纹插件签发的 `_rt` HttpOnly Cookie；
+     * - `/challenge` 通过后返回裸 404（`origin404=true`），本身不会运行 Discourse Ember/指纹插件；
+     * - 验证通过后 `ensureDiscourseSessionBootstrap` 在同源 `apiWebView` 内执行轻量指纹插件上报，铸造 `_rt=sim_rt_s9_ok`；
+     * - 随后单次重放 `POST /posts.json` 同时携带 `sim_cf_s9_fresh` + `sim_rt_s9_ok` 直接返回 `200 OK`，绝不触发二次 403 与 60s 冷却！
+     */
+    @Test
+    fun s9_postWriteAfterOrigin404Verify_bootstrapsRtCookieAndSucceedsOnSingleReplay() {
+        seedLoggedInPrefsAndCookies(initialCf = "sim_cf_s9_stale")
+        val challengeStarted = AtomicBoolean(false)
+        val mockFingerprintPluginJs = """
+            // initializers/fingerprint
+            (function() {
+              var fpMod = (function(e){e.load=function(){return Promise.resolve({get:function(){return Promise.resolve({visitorId:'v_sim_9',version:'4.2.0',components:{platform:{value:'Android'}}});}});};Object.defineProperty(e,"__esModule",{value:!0}),e})({});
+              function L(u, o) { return fetch(u, o); }
+              L("/fingerprint/sim_report",{type:"POST",data:{visitor_id:"v_sim_9",version:"4.2.0",data:"{}"}});
+            })();
+        """.trimIndent()
+        val mockHomeHtml = """
+            <!doctype html><html><head><meta name="csrf-token" content="sim_csrf_s9_home">
+            <script defer src="/assets/plugins/discourse-fingerprint-sim.digested.js" data-official="false"></script>
+            </head><body><div id="d-splash"></div></body></html>
+        """.trimIndent()
+
+        fun readLiveRt(): String? = runCatching {
+            val raw = CookieManager.getInstance().getCookie("https://linux.do").orEmpty()
+            raw.split(';').map { it.trim() }.firstOrNull { it.startsWith("_rt=") }?.substringAfter('=')
+        }.getOrNull()
+
+        MainActivity.webViewTestInterceptor = MainActivity.WebViewTestInterceptor { role, req ->
+            val host = req.url?.host.orEmpty()
+            val path = req.url?.path.orEmpty()
+            val method = req.method.orEmpty().uppercase()
+            val liveCf = readLiveCfClearance()
+            val liveRt = readLiveRt()
+            hits.add(InterceptedHit(role, method, path, req.url.toString(), liveCf, req.isForMainFrame))
+            if (!host.equals("linux.do", ignoreCase = true)) return@WebViewTestInterceptor empty204()
+            when {
+                path == "/" && req.url?.query?.contains("__lindo_session_bootstrap") == true -> {
+                    if (liveCf == "sim_cf_s9_fresh") htmlResp(200, "OK", mockHomeHtml)
+                    else challengeResp(403)
+                }
+                path == "/assets/plugins/discourse-fingerprint-sim.digested.js" ->
+                    android.webkit.WebResourceResponse(
+                        "application/javascript",
+                        "utf-8",
+                        200,
+                        "OK",
+                        mapOf("Cache-Control" to "public, max-age=31536000"),
+                        java.io.ByteArrayInputStream(mockFingerprintPluginJs.toByteArray(Charsets.UTF_8))
+                    )
+                path == "/fingerprint/sim_report" && method == "POST" && liveCf == "sim_cf_s9_fresh" -> {
+                    CookieManager.getInstance().setCookie("https://linux.do", "_rt=sim_rt_s9_ok; Path=/; Secure; HttpOnly; SameSite=Lax")
+                    CookieManager.getInstance().flush()
+                    jsonResp(200, "OK", """{"success":"OK"}""")
+                }
+                path == "/session/csrf.json" -> jsonResp(200, "OK", """{"csrf":"sim_csrf_s9"}""")
+                path == "/site.json" -> jsonResp(200, "OK", """{"categories":[]}""")
+                path == "/session/current.json" -> jsonResp(200, "OK", """{"current_user":{"id":42,"username":"jedilus","name":"jedilus","trust_level":3}}""")
+                path == "/notifications.json" -> jsonResp(200, "OK", """{"notifications":[]}""")
+                path.startsWith("/message-bus/") -> jsonResp(404, "Not Found", "Not Found.")
+                path.startsWith("/challenge") && (role == MainActivity.WebViewHostRole.SILENT_VERIFY || role == MainActivity.WebViewHostRole.INTERACTIVE_MODAL) -> {
+                    if (liveCf == "sim_cf_s9_fresh") {
+                        origin404Resp()
+                    } else {
+                        if (challengeStarted.compareAndSet(false, true)) {
+                            mintCfClearanceDelayed("sim_cf_s9_fresh", delayMs = 200L)
+                        }
+                        challengeResp(403, interactive = true, autoSubmitAfterMs = 320L)
+                    }
+                }
+                path == "/posts.json" && method == "POST" -> {
+                    if (liveCf == "sim_cf_s9_fresh" && liveRt == "sim_rt_s9_ok") {
+                        jsonResp(200, "OK", """{"id":88001,"post_number":2,"cooked":"<p>reply ok</p>"}""")
+                    } else {
+                        challengeResp(403)
+                    }
+                }
+                else -> jsonResp(200, "OK", """{"topic_list":{"topics":[]}}""")
+            }
+        }
+
+        launchAndWaitReady()
+        LinDoDiagnosticLogger.clearAllLogs()
+        hits.clear()
+
+        val res = executeViaBridgeSync(
+            url = "https://linux.do/posts.json",
+            method = "POST",
+            formParams = mapOf("topic_id" to "3278828", "raw" to "测试过盾后带 _rt 回复一次成功"),
+            headers = mapOf("Referer" to "https://linux.do/t/3278828")
+        )
+        assertEquals("Expected POST /posts.json 200 OK after /challenge + _rt bootstrap, got ${res?.first}: ${res?.second?.take(100)}", 200, res?.first)
+        assertEquals("sim_cf_s9_fresh", readLiveCfClearance())
+        assertEquals("sim_rt_s9_ok", readLiveRt())
+        assertFalse("Must NOT enter 60s ineffective cooldown", NetworkPolicyEngine.verifyCoordinator.isInCooldown())
+    }
 }

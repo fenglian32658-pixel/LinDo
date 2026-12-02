@@ -188,6 +188,12 @@ object CfClearanceAuthority {
     }
 
     @Synchronized
+    fun clearIncumbent() {
+        incumbent = null
+        updatedAtEpochMs = 0L
+    }
+
+    @Synchronized
     fun reset() {
         incumbent = null
         challenged = null

@@ -617,4 +617,181 @@ class NetworkPolicyEngineTddTest {
             NetworkPolicyEngine.resetForTesting()
         }
     }
+
+    @Test
+    fun t15_v1122_discourseSessionBootstrap_deadCfNeverResurrected_and_readNoStore() {
+        try {
+            NetworkPolicyEngine.resetForTesting()
+            CfClearanceAuthority.reset()
+            CookieSentinel.clearAll()
+
+            // 1. DiscourseSessionBootstrap scheduling & force-penetration recovery behavior
+            assertFalse(
+                do_.linux.lindo.core.network.DiscourseSessionBootstrap.shouldRun(
+                    nowMs = 1_000L,
+                    isAuthorized = false,
+                    currentToken = "tok_1",
+                    hasRtCookie = false
+                ),
+                "Unauthenticated sessions must never run _rt session bootstrap"
+            )
+            assertTrue(
+                do_.linux.lindo.core.network.DiscourseSessionBootstrap.shouldRun(
+                    nowMs = 1_000L,
+                    isAuthorized = true,
+                    currentToken = "tok_1",
+                    hasRtCookie = false
+                ),
+                "Authenticated session missing _rt must schedule bootstrap"
+            )
+
+            // Simulate CF-blocked failure during cold start -> 45s failure cooldown
+            do_.linux.lindo.core.network.DiscourseSessionBootstrap.recordOutcome(
+                outcome = do_.linux.lindo.core.network.SessionBootstrapOutcome(
+                    ok = false,
+                    cfBlocked = true,
+                    status = 403,
+                    phase = "exception"
+                ),
+                currentToken = "tok_1",
+                nowMs = 1_200L
+            )
+            assertEquals(45_000L, do_.linux.lindo.core.network.DiscourseSessionBootstrap.effectiveFailureCooldownMs())
+            assertFalse(
+                do_.linux.lindo.core.network.DiscourseSessionBootstrap.shouldRun(
+                    nowMs = 2_500L,
+                    isAuthorized = true,
+                    currentToken = "tok_1",
+                    hasRtCookie = false,
+                    force = false
+                ),
+                "Non-force callers must respect 45s failure backoff"
+            )
+            assertTrue(
+                do_.linux.lindo.core.network.DiscourseSessionBootstrap.shouldRun(
+                    nowMs = 2_500L,
+                    isAuthorized = true,
+                    currentToken = "tok_1",
+                    hasRtCookie = false,
+                    force = true
+                ),
+                "force=true (cf_recover / login) MUST penetrate spacing & failure backoff so post-CF writes get _rt immediately"
+            )
+
+            // Simulate success -> caches plugin URL, clears failureStreak, suppresses non-force within 15m TTL when _rt is present
+            do_.linux.lindo.core.network.DiscourseSessionBootstrap.recordOutcome(
+                outcome = do_.linux.lindo.core.network.SessionBootstrapOutcome(
+                    ok = true,
+                    status = 200,
+                    phase = "post",
+                    pluginUrl = "https://linux.do/assets/plugins/fp.digested.js",
+                    endpoint = "/fingerprint/report"
+                ),
+                currentToken = "tok_1",
+                nowMs = 3_000L
+            )
+            assertEquals(0, do_.linux.lindo.core.network.DiscourseSessionBootstrap.failureStreak)
+            assertEquals(
+                "https://linux.do/assets/plugins/fp.digested.js",
+                do_.linux.lindo.core.network.DiscourseSessionBootstrap.lastMatchedPluginUrl
+            )
+            assertFalse(
+                do_.linux.lindo.core.network.DiscourseSessionBootstrap.shouldRun(
+                    nowMs = 60_000L,
+                    isAuthorized = true,
+                    currentToken = "tok_1",
+                    hasRtCookie = true,
+                    force = false
+                ),
+                "Healthy _rt within 15m TTL must skip redundant bootstrap"
+            )
+            assertTrue(
+                do_.linux.lindo.core.network.DiscourseSessionBootstrap.shouldRun(
+                    nowMs = 60_000L,
+                    isAuthorized = true,
+                    currentToken = "tok_1",
+                    hasRtCookie = false,
+                    force = false
+                ),
+                "If _rt was evicted/missing after spacing elapsed, bootstrap must re-run"
+            )
+
+            // Endpoint 404 invalidates cached plugin URL & forces fresh discovery, with capped exponential backoff
+            do_.linux.lindo.core.network.DiscourseSessionBootstrap.recordOutcome(
+                outcome = do_.linux.lindo.core.network.SessionBootstrapOutcome(ok = false, status = 404, phase = "exception"),
+                currentToken = "tok_1",
+                nowMs = 70_000L
+            )
+            assertTrue(do_.linux.lindo.core.network.DiscourseSessionBootstrap.forceFreshPlugin)
+            assertEquals(null, do_.linux.lindo.core.network.DiscourseSessionBootstrap.lastMatchedPluginUrl)
+            repeat(6) { idx ->
+                do_.linux.lindo.core.network.DiscourseSessionBootstrap.recordOutcome(
+                    outcome = do_.linux.lindo.core.network.SessionBootstrapOutcome(ok = false, status = 500, phase = "exception"),
+                    currentToken = "tok_1",
+                    nowMs = 80_000L + idx * 1_000L
+                )
+            }
+            assertEquals(
+                do_.linux.lindo.core.network.DiscourseSessionBootstrap.MAX_FAILURE_COOLDOWN_MS,
+                do_.linux.lindo.core.network.DiscourseSessionBootstrap.effectiveFailureCooldownMs(),
+                "Exponential failure cooldown must cap at 15m"
+            )
+
+            val bootJs = do_.linux.lindo.core.network.DiscourseSessionBootstrap.buildBootstrapScript(
+                reqId = "boot_test_1",
+                lastPluginUrl = "https://linux.do/assets/plugins/fp.digested.js",
+                freshPlugin = false
+            )
+            assertTrue(bootJs.contains("onSessionBootstrapResult"))
+            assertTrue(bootJs.contains("initializers/fingerprint"))
+            assertTrue(bootJs.contains("visitor_id"))
+
+            // 2. Purging or evicting cf_clearance MUST preserve CfClearanceAuthority.challenged so dead cf_clearance is NEVER resurrected
+            CfClearanceAuthority.selectWinner(listOf("cf_session3_dead"), verified = true, nowMs = 1_000L)
+            CfClearanceAuthority.noteChallenged("cf_session3_dead")
+            assertTrue(CfClearanceAuthority.isChallenged("cf_session3_dead"))
+            CookieSentinel.ingestRawCookieString("_t=tok_live; _rt=rt_live", domain = "linux.do")
+            CookieSentinel.syncFromAuthoritativeBrowserCookieString("_t=tok_live; _rt=rt_live", domain = "linux.do")
+            assertFalse(CfClearanceAuthority.hasHealthyIncumbent())
+            assertTrue(
+                CfClearanceAuthority.isChallenged("cf_session3_dead"),
+                "Browser snapshot without cf_clearance must clear incumbent WITHOUT erasing challenged marker"
+            )
+
+            // 3. _rt whitelist, restore, diagnostic Auth Flags & logout cleanup
+            assertTrue(NetworkPolicyEngine.isSessionCookieAllowedForProfileMigration("_rt"))
+            val restoredHeader = do_.linux.lindo.core.network.sessionCookiesForRestore(
+                browserCookies = "__cf_bm=bm_1",
+                savedCookies = "_t=saved_tok; _forum_session=saved_fs; _rt=saved_rt"
+            )
+            assertTrue(restoredHeader.contains("_rt=saved_rt"), "Missing _rt must restore alongside _t: $restoredHeader")
+            val report = do_.linux.lindo.core.diagnostics.LinDoDiagnosticLogger.buildExportReport()
+            assertTrue(report.contains("cookie_rt=true"), "Diagnostic Auth Flags must expose cookie_rt status: $report")
+
+            CookieSentinel.clearAuthCookiesOnly()
+            assertEquals(null, CookieSentinel.resolveWinningCookies(targetHost = "linux.do")["_rt"], "Logout must clear account-bound _rt")
+
+            // 4. AndroidWebViewBridgeContract: all API GET/HEAD reads must use cache: 'no-store'
+            val bridgeJs = do_.linux.lindo.core.network.AndroidWebViewBridgeContract.buildHttpBridgeScript(
+                do_.linux.lindo.core.network.AndroidHttpBridgeConfig(
+                    reqId = "r1",
+                    url = "https://linux.do/latest.json",
+                    method = "GET",
+                    headers = emptyMap(),
+                    formBodyEncoded = "",
+                    preferredReferer = "https://linux.do/",
+                    csrfOwnerTag = "o1",
+                    initialCachedCsrf = "",
+                    csrfInCooldown = false,
+                    csrfFallbackErrorMsg = "err",
+                    timeouts = do_.linux.lindo.core.network.AndroidWebViewBridgeContract.computeTimeouts(isRead = true, isBackground = false)
+                )
+            )
+            assertTrue(bridgeJs.contains("cache: isRead ? 'no-store' : 'default'"))
+        } finally {
+            NetworkPolicyEngine.resetForTesting()
+            CfClearanceAuthority.reset()
+            CookieSentinel.clearAll()
+        }
+    }
 }

@@ -372,14 +372,13 @@ internal val ANDROID_HTTP_BRIDGE_TEMPLATE_JS: String = """
         if (hasBody) {
             hdrs['Content-Type'] = 'application/x-www-form-urlencoded; charset=UTF-8';
         }
-        const mustNoStore = isRead && /\/session\/(csrf|current)\.json|\/notifications|\/drafts/i.test(targetUrl);
         const targetReferer = cfg.referer || 'https://linux.do/';
         function buildBaseOpts() {
             const o = {
                 method: method,
                 headers: Object.assign({}, hdrs),
                 credentials: 'include',
-                cache: mustNoStore ? 'no-store' : 'default',
+                cache: isRead ? 'no-store' : 'default',
                 referrer: targetReferer,
                 referrerPolicy: 'strict-origin-when-cross-origin'
             };

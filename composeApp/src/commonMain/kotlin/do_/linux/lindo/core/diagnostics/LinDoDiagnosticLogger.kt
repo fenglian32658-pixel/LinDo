@@ -577,6 +577,7 @@ object LinDoDiagnosticLogger {
         val winningCookies = runCatching { CookieSentinel.resolveWinningCookies(targetHost = "linux.do") }.getOrDefault(emptyMap())
         val hasT = winningCookies["_t"]?.value?.let { it.isNotBlank() && it != "demo_session_token" } == true
         val hasForumSession = winningCookies["_forum_session"]?.value?.isNotBlank() == true
+        val hasRt = winningCookies["_rt"]?.value?.isNotBlank() == true
         val hasCfClearance = winningCookies["cf_clearance"]?.value?.isNotBlank() == true
         val hasApiKey = !UserApiKeyAuthManager.getApiKey().isNullOrBlank()
         val transportMode = if (UserApiKeyAuthManager.webViewHttpExecutor != null) "webview_bridge" else "okhttp_direct"
@@ -591,7 +592,7 @@ object LinDoDiagnosticLogger {
             appendLine("Transport    : $transportMode (browserOnly=${UserApiKeyAuthManager.requireBrowserTransportOnly})")
             appendLine(
                 "Auth Flags   : authorized=${UserApiKeyAuthManager.isAuthorized()}, " +
-                    "cookie_t=$hasT, forum_session=$hasForumSession, cf_clearance=$hasCfClearance, api_key=$hasApiKey"
+                    "cookie_t=$hasT, forum_session=$hasForumSession, cookie_rt=$hasRt, cf_clearance=$hasCfClearance, api_key=$hasApiKey"
             )
             appendLine(
                 "Guard State  : rateLimited=${LinuxDoRepository.isRateLimitedNow()}, " +

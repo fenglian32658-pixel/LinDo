@@ -270,7 +270,7 @@ object CookieSentinel {
     ) {
         if (rawCookieHeader.isNullOrBlank()) return
         val now = System.currentTimeMillis()
-        val discourseHostOnlyNames = setOf("_t", "_forum_session")
+        val discourseHostOnlyNames = setOf("_t", "_forum_session", "_rt")
         rawCookieHeader.split(";").forEach { segment ->
             val trimmed = segment.trim()
             val eqIdx = trimmed.indexOf('=')
@@ -369,7 +369,7 @@ object CookieSentinel {
                 if (cfName !in presentCookies) {
                     removeCookieByName(cfName, domain = domain)
                     if (cfName == "cf_clearance") {
-                        CfClearanceAuthority.reset()
+                        CfClearanceAuthority.clearIncumbent()
                     }
                 }
             }
@@ -447,7 +447,7 @@ object CookieSentinel {
             }
             return
         }
-        val discourseHostOnlyNames = setOf("_t", "_forum_session")
+        val discourseHostOnlyNames = setOf("_t", "_forum_session", "_rt")
         val effectiveHostOnly = !hasExplicitDomain || name in discourseHostOnlyNames
         putCookie(
             StoredCookieRecord(
@@ -499,6 +499,7 @@ object CookieSentinel {
         lastObservedWinningT = ""
         val keysToRemove = store.keys.filter { it.name !in cfTrustCookieNames }
         keysToRemove.forEach { store.remove(it) }
+        DiscourseSessionBootstrap.reset()
         notifyIfAuthCookieChanged()
     }
 }
