@@ -342,6 +342,7 @@ describe("Boost eligibility & max-limit hiding", () => {
     await act(async () => {
       sendBtn.click();
     });
+    expect(sendPostBoostMock).toHaveBeenCalledWith(1, "及时止损", { topicId: 9001 });
 
     // After max-limit error: composer closes, button disappears, Chinese toast shown
     expect(container.querySelectorAll('button[title="发短评"]').length).toBe(0);

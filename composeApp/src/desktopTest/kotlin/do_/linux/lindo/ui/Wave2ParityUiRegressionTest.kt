@@ -948,7 +948,8 @@ class Wave2ParityUiRegressionTest {
                 }
             }
 
-            // 1. Verify CommunityProfileScreen live status ("刷新验证票据" -> "待验证") + tap triggers official /challenge#lindo-verify
+            // 1. Verify CommunityProfileScreen omits proactive "站点安全验证" row across idle/attention states
+            //    and leaves no empty "网络" header when !EchRoutingPolicy.snapshot.supported
             val slowImageServer = java.net.ServerSocket(0)
             val slowImageThread = Thread {
                 runCatching {
@@ -959,6 +960,7 @@ class Wave2ParityUiRegressionTest {
             }.apply { isDaemon = true; start() }
             val slowImageUrl = "http://127.0.0.1:${slowImageServer.localPort}/skeleton-demo.png"
             try {
+            do_.linux.lindo.core.network.EchRoutingPolicy.resetForTest()
             var stage by mutableStateOf(0)
             val profileOpenedUrls = CopyOnWriteArrayList<String>()
             setContent {
@@ -1004,21 +1006,47 @@ class Wave2ParityUiRegressionTest {
 
             edt {
                 onAllNodes(hasScrollToNodeAction()).onFirst()
-                    .performScrollToNode(hasTestTag("settings_site_verify_row"))
-            }
-            waitForTag("settings_site_verify_row")
-            edt {
-                onNodeWithText("站点安全验证").assertIsDisplayed()
-                onNodeWithText("刷新验证票据").assertIsDisplayed()
+                    .performScrollToNode(hasText("清理本地缓存"))
+                assertTrue(
+                    onAllNodesWithTag("settings_site_verify_row").fetchSemanticsNodes().isEmpty(),
+                    "Proactive settings_site_verify_row must be removed from CommunityProfileScreen"
+                )
+                assertTrue(
+                    onAllNodesWithText("站点安全验证").fetchSemanticsNodes().isEmpty(),
+                    "Proactive '站点安全验证' row must not appear in idle Settings"
+                )
+                assertTrue(
+                    onAllNodesWithText("网络").fetchSemanticsNodes().isEmpty(),
+                    "No empty '网络' group header may remain when !EchRoutingPolicy.snapshot.supported"
+                )
             }
             NetworkPolicyEngine.updateVerifyAttentionNeeded(true)
-            waitForText("待验证")
-            edt { onNodeWithTag("settings_site_verify_row").performClick() }
-            assertEquals(listOf("https://linux.do/challenge#lindo-verify"), profileOpenedUrls.toList())
+            waitForIdle()
+            edt {
+                assertTrue(
+                    onAllNodesWithTag("settings_site_verify_row").fetchSemanticsNodes().isEmpty(),
+                    "Settings must still omit proactive '站点安全验证' row when verifyAttentionNeeded = true"
+                )
+            }
+            do_.linux.lindo.core.network.EchRoutingPolicy.publishSnapshot(
+                do_.linux.lindo.core.network.EchRuntimeSnapshot(supported = true)
+            )
+            edt {
+                onAllNodes(hasScrollToNodeAction()).onFirst()
+                    .performScrollToNode(hasText("网络"))
+                onNodeWithText("网络").assertIsDisplayed()
+                assertTrue(
+                    onAllNodesWithTag("settings_site_verify_row").fetchSemanticsNodes().isEmpty(),
+                    "Enabling ECH routing row must show '网络' header without re-introducing settings_site_verify_row"
+                )
+            }
+            do_.linux.lindo.core.network.EchRoutingPolicy.resetForTest()
+            assertTrue(profileOpenedUrls.isEmpty())
 
-            // 2a. Cancelling (×) a Settings forceRefresh modal while CfClearanceAuthority.hasHealthyIncumbent() == true
-            //     MUST NOT update lastSiteVerifiedAtMs, MUST NOT toast "安全验证已刷新", MUST arm dismiss snooze, and MUST preserve _t!
+            // 2a. Passive recovery pill ("需安全确认"): cancelling (×) modal while CfClearanceAuthority.hasHealthyIncumbent() == true
+            //     MUST NOT toast "安全验证已刷新", MUST arm dismiss snooze + re-surface passive pill, and MUST preserve _t!
             NetworkPolicyEngine.updateVerifyAttentionNeeded(false)
+            PlatformSessionRecovery.verifyPillVisible = false
             NetworkPolicyEngine.clearUserDismissedVerify()
             do_.linux.lindo.core.network.CfClearanceAuthority.reset()
             do_.linux.lindo.core.network.CfClearanceAuthority.selectWinner(listOf("incumbent_healthy_cf_001"), verified = true)
@@ -1032,42 +1060,51 @@ class Wave2ParityUiRegressionTest {
             edt {
                 onAllNodes(hasScrollToNodeAction()).onLast()
                     .performScrollToNode(hasText("清理本地缓存"))
+                assertTrue(
+                    onAllNodesWithTag("settings_site_verify_row").fetchSemanticsNodes().isEmpty(),
+                    "LinDoApp Settings must not render proactive settings_site_verify_row"
+                )
+                NetworkPolicyEngine.updateVerifyAttentionNeeded(true)
+                PlatformSessionRecovery.verifyPillVisible = true
             }
-            waitForTag("settings_site_verify_row")
-            edt { onNodeWithTag("settings_site_verify_row").performClick() }
+            waitForText("需安全确认")
+            // Also arm a cooldown before clicking passive pill to verify cooldown penetration
+            val cooldownRound = NetworkPolicyEngine.verifyCoordinator.recordManualVerifyCompleted()
+            NetworkPolicyEngine.verifyCoordinator.recordIneffectiveClearance(cooldownRound)
+            assertTrue(NetworkPolicyEngine.verifyCoordinator.isInCooldown(), "Precondition: 60s ineffective cooldown active")
+            edt { onNodeWithText("需安全确认").performClick() }
             waitUntil(timeoutMillis = 5_000L) { openedUrls.contains("https://linux.do/challenge#lindo-verify") }
-            assertEquals(listOf(true), capturedForceRefreshFlags.toList(), "Settings 站点安全验证 must arm one-shot forceRefresh = true")
-            assertTrue(!PlatformWebLoginHost.peekOneShotForceRefreshForTest(), "One-shot forceRefresh must be consumed & cleared immediately")
+            assertTrue(!NetworkPolicyEngine.verifyCoordinator.isInCooldown(), "Clicking passive '需安全确认' pill must penetrate 60s cooldown")
+            assertEquals(listOf(false), capturedForceRefreshFlags.toList(), "Passive verify pill must keep forceRefresh = false")
+            assertTrue(!PlatformWebLoginHost.peekOneShotForceRefreshForTest(), "One-shot forceRefresh must stay false")
             assertTrue(onDismissCallback != null, "Embedded verification modal must wire onDismiss")
             val oldSuccess = onVerifiedCallback
             edt { onDismissCallback?.invoke() }
             waitUntil(timeoutMillis = 5_000L) { NetworkPolicyEngine.isProactiveVerifySnoozed() }
-            assertTrue(NetworkPolicyEngine.isProactiveVerifySnoozed(), "Cancelling forceRefresh must arm dismiss snooze")
-            assertTrue(PlatformSessionRecovery.verifyPillVisible, "Cancelling forceRefresh must surface verify pill")
+            assertTrue(NetworkPolicyEngine.isProactiveVerifySnoozed(), "Cancelling verify modal must arm dismiss snooze")
+            assertTrue(PlatformSessionRecovery.verifyPillVisible, "Cancelling verify modal must keep passive verify pill visible")
             edt {
                 assertTrue(
                     onAllNodesWithText("安全验证已刷新").fetchSemanticsNodes().isEmpty(),
-                    "Cancelled forceRefresh must NEVER show '安全验证已刷新' toast"
-                )
-                assertTrue(
-                    onAllNodesWithText("刚刚已验证").fetchSemanticsNodes().isEmpty(),
-                    "Cancelled forceRefresh must NEVER update lastSiteVerifiedAtMs"
+                    "Cancelled verify modal must NEVER show '安全验证已刷新' toast"
                 )
             }
             assertEquals(
                 "keep_login_session_token",
                 CookieSentinel.resolveWinningCookies(targetHost = "linux.do")["_t"]?.value,
-                "Cancelling forceRefresh must NEVER drop _t login session cookie"
+                "Cancelling verify modal must NEVER drop _t login session cookie"
             )
-            assertTrue(UserApiKeyAuthManager.isAuthorized(), "Cancelling forceRefresh must keep user logged in")
+            assertTrue(UserApiKeyAuthManager.isAuthorized(), "Cancelling verify modal must keep user logged in")
 
-            // 2b. Re-opening Settings 站点安全验证 and completing via onVerified -> "安全验证已刷新" toast + "刚刚已验证"
+            // 2b. Re-opening passive "需安全确认" pill and completing via onVerified -> "安全验证已刷新" toast + clears attention/snooze/pill
             openedUrls.clear()
             capturedForceRefreshFlags.clear()
-            edt { onNodeWithTag("settings_site_verify_row").performClick() }
+            NetworkPolicyEngine.updateVerifyAttentionNeeded(true)
+            PlatformSessionRecovery.verifyPillVisible = true
+            waitForText("需安全确认")
+            edt { onNodeWithText("需安全确认").performClick() }
             waitUntil(timeoutMillis = 5_000L) { openedUrls.contains("https://linux.do/challenge#lindo-verify") }
-            assertEquals(listOf(true), capturedForceRefreshFlags.toList(), "Settings 站点安全验证 must arm one-shot forceRefresh = true again")
-            assertTrue(!PlatformWebLoginHost.peekOneShotForceRefreshForTest(), "One-shot forceRefresh must be consumed & cleared immediately")
+            assertEquals(listOf(false), capturedForceRefreshFlags.toList(), "Passive verify pill must keep forceRefresh = false")
             assertTrue(onVerifiedCallback != null, "Embedded verification modal must open for human verification")
             val joinedResults = mutableListOf<VerificationDialogResult>()
             edt {
@@ -1078,19 +1115,18 @@ class Wave2ParityUiRegressionTest {
             edt { onVerifiedCallback?.invoke() }
             waitForText("安全验证已刷新")
             assertEquals(listOf(VerificationDialogResult.Passed), joinedResults)
-            waitForText("刚刚已验证")
             assertTrue(!NetworkPolicyEngine.verifyAttentionNeeded, "Verify attention flag must clear after verification")
+            assertTrue(!PlatformSessionRecovery.verifyPillVisible, "Verify pill must clear after verification")
 
-            // Verify reactive PlatformSessionRecovery.openEmbeddedVerifyModal keeps forceRefresh = false (never sticky!)
+            // 2c. Single-flight modal guard: re-triggering openEmbeddedVerifyModal while modal is ALREADY open must NOT tear down & spawn session=2
             openedUrls.clear()
             capturedForceRefreshFlags.clear()
             edt { PlatformSessionRecovery.openEmbeddedVerifyModal?.invoke {} }
             waitUntil(timeoutMillis = 5_000L) { openedUrls.contains("https://linux.do/challenge#lindo-verify") }
             assertEquals(listOf(false), capturedForceRefreshFlags.toList(), "Reactive verify modal must keep forceRefresh = false")
-            // 2c. Single-flight modal guard: re-triggering manual verify while modal is ALREADY open must NOT tear down & spawn session=2
-            edt { onNodeWithTag("settings_site_verify_row").performClick() }
+            edt { PlatformSessionRecovery.openEmbeddedVerifyModal?.invoke {} }
             waitForIdle()
-            assertEquals(1, openedUrls.size, "Manual verify while modal is already open must not spawn a duplicate session")
+            assertEquals(1, openedUrls.size, "Concurrent verify request while modal is already open must join single-flight without spawning duplicate session")
             edt { onVerifiedCallback?.invoke() }
 
             // 2d. Android production parity (checkForumConnection == null): completing verification immediately clears
@@ -1114,6 +1150,7 @@ class Wave2ParityUiRegressionTest {
             waitForTag("post_image_skeleton_0")
             edt { onNodeWithTag("post_image_skeleton_0").assertIsDisplayed() }
             } finally {
+                do_.linux.lindo.core.network.EchRoutingPolicy.resetForTest()
                 do_.linux.lindo.core.network.CfClearanceAuthority.reset()
                 runCatching { slowImageServer.close() }
                 runCatching { slowImageThread.interrupt() }

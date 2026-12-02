@@ -661,6 +661,8 @@ object UserApiKeyAuthManager {
 
     var webViewJsonFetcher: (suspend (String) -> String?)? = null
     var webViewBinaryFetcher: (suspend (String) -> BinaryHttpPayload?)? = null
+    /** 顶层浏览器导航读取 `https://connect.linux.do/` 真实 DOM（自动跟随主站 `/session/sso_provider` 与登录跳转）。 */
+    var webViewConnectHtmlFetcher: (suspend (allowInteractiveEscalation: Boolean) -> String?)? = null
     var webViewHttpExecutor: (suspend (
         url: String,
         method: String,
@@ -951,7 +953,10 @@ object UserApiKeyAuthManager {
     fun logout(removeSavedAccount: Boolean = true) {
         if (removeSavedAccount) {
             expiredSessionUsername = null
-            currentUser?.let { SavedAccounts.forget(it.username) }
+            currentUser?.let {
+                SavedAccounts.forget(it.username)
+                do_.linux.lindo.core.connect.ConnectReportCache.remove(it.username)
+            }
         }
         sessionGeneration++
         lastAuthenticatedAtEpochMs = 0L
@@ -3001,6 +3006,18 @@ object LinuxDoRepository {
     internal fun isChallengeCooldownActive(): Boolean =
         System.currentTimeMillis() < challengeBlockedUntilMs.get()
 
+    private fun shouldPauseBackgroundSideTraffic(): Boolean =
+        isChallengeCooldownActive() ||
+            NetworkRecoveryPolicy.verifying ||
+            NetworkPolicyEngine.verifyCoordinator.isActive() ||
+            NetworkPolicyEngine.verifyCoordinator.isInCooldown()
+
+    private fun shouldDeferBackgroundNotificationDrain(): Boolean =
+        shouldPauseBackgroundSideTraffic() ||
+            isAuthFailureCooldownActive() ||
+            (NetworkPolicyEngine.backgroundChallengeTracker.hasUnresolvedWriteChallenges() &&
+                !CfClearanceAuthority.hasHealthyIncumbent())
+
     internal fun clearTransientRateLimit() {
         rateLimitedUntilMs.set(0L)
         challenge429Streak.set(0)
@@ -3279,10 +3296,15 @@ object LinuxDoRepository {
                             noteBackgroundChallenge(method, url, writeResult.first)
                         }
                     }
+                } else if (!isForegroundRequest && writeIsCfChallenge && !isLocalPausedVerificationResponse(writeResult?.second)) {
+                    // Android platform bridge intentionally skips background challenges; track them here so stale
+                    // clearances are falsified and background notification drains pause instead of looping every ~4.6s.
+                    noteBackgroundChallenge(method, url, writeResult.first)
                 }
                 if (!writeIsCfChallenge && writeResult != null && isSuccessfulApiResponse(writeResult.first, writeResult.second)) {
                     challengeBlockedUntilMs.set(0L)
                     challenge429Streak.set(0)
+                    NetworkPolicyEngine.cf429Classifier.noteHealthy2xx()
                     NetworkPolicyEngine.timeoutBlackholeDetector.noteHealthyResponse()
                     if (!isSilentTiming || !NetworkPolicyEngine.verifyCoordinator.hasUnresolvedIneffectiveClearance()) {
                         NetworkPolicyEngine.verifyCoordinator.resetOnHealthyResponse()
@@ -3333,17 +3355,26 @@ object LinuxDoRepository {
                                 noteBackgroundChallenge(method, url, candidate.first)
                             }
                         }
+                    } else if (!isForegroundRequest && candidateIsCfChallenge && !isLocalPausedVerificationResponse(candidate?.second)) {
+                        noteBackgroundChallenge(method, url, candidate.first)
                     }
                     if (candidate != null && isExpectedResponse(candidate.first, candidate.second)) {
                         challenge429Streak.set(0)
+                        NetworkPolicyEngine.cf429Classifier.noteHealthy2xx()
                         NetworkPolicyEngine.timeoutBlackholeDetector.noteHealthyResponse()
                         val hasIneffectiveBreaker =
                             NetworkPolicyEngine.verifyCoordinator.hasUnresolvedIneffectiveClearance()
                         if (!hasIneffectiveBreaker) {
                             NetworkPolicyEngine.verifyCoordinator.resetOnHealthyResponse()
-                            CfClearanceAuthority.confirmHealthy(
-                                CookieSentinel.resolveWinningCookies(targetHost = "linux.do")["cf_clearance"]?.value
-                            )
+                            // Read GET endpoints on linux.do often pass without checking IP-bound cf_clearance;
+                            // never promote an unverified/stale cf_clearance to healthy when write/bootstrap challenges are unresolved.
+                            if (!NetworkPolicyEngine.backgroundChallengeTracker.hasUnresolvedWriteChallenges() &&
+                                DiscourseSessionBootstrap.failureStreak == 0
+                            ) {
+                                CfClearanceAuthority.confirmHealthy(
+                                    CookieSentinel.resolveWinningCookies(targetHost = "linux.do")["cf_clearance"]?.value
+                                )
+                            }
                             if (!NetworkPolicyEngine.isProactiveVerifySnoozed() &&
                                 (CfClearanceAuthority.hasHealthyIncumbent() || isForegroundRequest)
                             ) {
@@ -5858,9 +5889,15 @@ object LinuxDoRepository {
     fun acknowledgeNotificationRead(notificationId: Int) {
         if (notificationId <= 0 || !UserApiKeyAuthManager.isAuthorized()) return
         recordLocalNotificationReadLocked(notificationId)
+        if (shouldDeferBackgroundNotificationDrain()) {
+            return
+        }
         val startGen = UserApiKeyAuthManager.sessionGeneration
         launchDetachedDraftOp {
-            if (!UserApiKeyAuthManager.isAuthorized() || UserApiKeyAuthManager.sessionGeneration != startGen) {
+            if (!UserApiKeyAuthManager.isAuthorized() ||
+                UserApiKeyAuthManager.sessionGeneration != startGen ||
+                shouldDeferBackgroundNotificationDrain()
+            ) {
                 return@launchDetachedDraftOp
             }
             val res = executeHttp(
@@ -5877,7 +5914,10 @@ object LinuxDoRepository {
     }
 
     fun drainPendingNotificationReadsAsync() {
-        if (!UserApiKeyAuthManager.isAuthorized() || NotificationReadCoordinator.snapshotPendingIds().isEmpty()) {
+        if (!UserApiKeyAuthManager.isAuthorized() ||
+            NotificationReadCoordinator.snapshotPendingIds().isEmpty() ||
+            shouldDeferBackgroundNotificationDrain()
+        ) {
             return
         }
         if (!pendingNotificationReadDrainActive.compareAndSet(false, true)) {
@@ -5891,7 +5931,7 @@ object LinuxDoRepository {
                     if (!UserApiKeyAuthManager.isAuthorized() || UserApiKeyAuthManager.sessionGeneration != startGen) {
                         break
                     }
-                    if (isChallengeCooldownActive() || isAuthFailureCooldownActive()) {
+                    if (shouldDeferBackgroundNotificationDrain()) {
                         break
                     }
                     val res = executeHttp(
@@ -6275,7 +6315,11 @@ object LinuxDoRepository {
      * 发送小火箭 Boost (`POST /discourse-boosts/posts/{postId}/boosts.json`)
      * 支持表情（含站点自定义 `:shortcode:`）+ 16 个可见字符以内的短评（最多 5 个表情）
      */
-    suspend fun createPostBoost(postId: Int, raw: String): BoostMutationResult = withContext(Dispatchers.IO) {
+    suspend fun createPostBoost(
+        postId: Int,
+        raw: String,
+        refererUrl: String? = null
+    ): BoostMutationResult = withContext(Dispatchers.IO) {
         val trimmed = raw.trim()
         val stats = BoostInputStats.compute(trimmed)
         if (stats.isEmpty) {
@@ -6300,10 +6344,12 @@ object LinuxDoRepository {
             )
         }
 
+        val cleanReferer = refererUrl?.trim()?.takeIf { it.startsWith("https://linux.do/") } ?: "https://linux.do/"
         val res = executeHttp(
             url = "https://linux.do/discourse-boosts/posts/$postId/boosts.json",
             method = "POST",
             formParams = mapOf("raw" to trimmed),
+            extraHeaders = mapOf("Referer" to cleanReferer),
             preserveFailure = true
         )
         if (res != null && isSuccessfulApiResponse(res.first, res.second)) {
@@ -7717,12 +7763,12 @@ object LinuxDoRepository {
             try {
                 avatarResolveSemaphore.withPermit {
                     getCachedUserAvatar(clean)?.let { return@withPermit it }
-                    if (isChallengeCooldownActive() || NetworkRecoveryPolicy.verifying) return@withPermit null
+                    if (shouldPauseBackgroundSideTraffic()) return@withPermit null
                     val cooldownRemain = (rateLimitedUntilMs.get() - System.currentTimeMillis()).coerceAtMost(3_000L)
                     if (cooldownRemain > 0L) {
                         kotlinx.coroutines.delay(cooldownRemain)
                     }
-                    if (isChallengeCooldownActive() || NetworkRecoveryPolicy.verifying) return@withPermit null
+                    if (shouldPauseBackgroundSideTraffic()) return@withPermit null
                     val encoded = java.net.URLEncoder.encode(clean, "UTF-8")
                     val bgHeaders = mapOf("Discourse-Background" to "true")
                     val cardRes = executeHttp(
@@ -7812,12 +7858,12 @@ object LinuxDoRepository {
                     if (item.topicId > 0 && (isFirstPostKind || item.postNumber <= 1)) {
                         topicOpCache[item.topicId]?.let { return@withPermit it }
                     }
-                    if (isChallengeCooldownActive() || NetworkRecoveryPolicy.verifying) return@withPermit null
+                    if (shouldPauseBackgroundSideTraffic()) return@withPermit null
                     val cooldownRemain = (rateLimitedUntilMs.get() - System.currentTimeMillis()).coerceAtMost(3_000L)
                     if (cooldownRemain > 0L) {
                         kotlinx.coroutines.delay(cooldownRemain)
                     }
-                    if (isChallengeCooldownActive() || NetworkRecoveryPolicy.verifying) return@withPermit null
+                    if (shouldPauseBackgroundSideTraffic()) return@withPermit null
                     val bgHeaders = mapOf("Discourse-Background" to "true")
 
                     if (item.originalPostId > 0) {
@@ -7923,7 +7969,7 @@ object LinuxDoRepository {
      * 避免一次性发起 18 条后台请求导致点击帖子时触发 HTTP 429（「请求太频繁，请稍后再试」）。
      */
     private suspend fun hydrateFirstScreenExcerptsAndPrefetchRest(topics: List<TopicSummary>): List<TopicSummary> {
-        if (isRateLimitedNow() || isChallengeCooldownActive() || UserApiKeyAuthManager.uiCompactFeed) return topics
+        if (isRateLimitedNow() || shouldPauseBackgroundSideTraffic() || UserApiKeyAuthManager.uiCompactFeed) return topics
         val missingTopics = topics.filter { !it.pinned && it.id > 0 && it.excerpt.isNullOrBlank() && !topicExcerptCache.containsKey(it.id) }
         if (missingTopics.isEmpty()) return topics
 
@@ -7990,7 +8036,7 @@ object LinuxDoRepository {
         topicExcerptCache[topicId]?.let { cached ->
             return@withContext cached.takeIf { it.isNotBlank() }
         }
-        if (isRateLimitedNow() || isChallengeCooldownActive()) return@withContext null
+        if (isRateLimitedNow() || shouldPauseBackgroundSideTraffic()) return@withContext null
         startExcerptFetchAsync(topicId).await()
     }
 
@@ -7998,15 +8044,15 @@ object LinuxDoRepository {
         topicExcerptCache[topicId]?.let { cached ->
             return cached.takeIf { it.isNotBlank() }
         }
-        if (isRateLimitedNow() || isChallengeCooldownActive()) return null
+        if (isRateLimitedNow() || shouldPauseBackgroundSideTraffic()) return null
         return excerptFetchSemaphore.withPermit {
             topicExcerptCache[topicId]?.let { cached ->
                 return@withPermit cached.takeIf { it.isNotBlank() }
             }
-            if (isRateLimitedNow() || isChallengeCooldownActive()) return@withPermit null
+            if (isRateLimitedNow() || shouldPauseBackgroundSideTraffic()) return@withPermit null
             if (isForegroundPriorityActive()) {
                 kotlinx.coroutines.delay(320L)
-                if (isRateLimitedNow() || isChallengeCooldownActive()) return@withPermit null
+                if (isRateLimitedNow() || shouldPauseBackgroundSideTraffic()) return@withPermit null
             }
             val bgHeaders = mapOf("Discourse-Background" to "true")
             val fastUrl = "https://linux.do/posts/by_number/" + topicId.toString() + "/1.json"
@@ -8130,11 +8176,17 @@ object LinuxDoRepository {
         statusCode
     }
 
+    private val connectReportMutex = kotlinx.coroutines.sync.Mutex()
+    @Volatile
+    private var activeConnectReportDeferred: kotlinx.coroutines.CompletableDeferred<ConnectTrustLevelReport>? = null
+
     /**
-     * 获取 `connect.linux.do` 信任等级概览（可见完整滚动周期数据请直接打开同源 `https://connect.linux.do/` WebView）：
+     * 获取 `connect.linux.do` 信任等级概览（优先通过顶层 WebView 导航跟随 SSO 获取实时 100 天滚动周期数据并按账号缓存）：
      * 注意：在已挂载 WebView 的平台严禁通过 OkHttp 直连 `connect.linux.do` 发送 `cf_clearance`，防止跨 TLS 栈污染会话。
      */
-    suspend fun fetchConnectTrustLevelReport(): ConnectTrustLevelReport = withContext(Dispatchers.IO) {
+    suspend fun fetchConnectTrustLevelReport(
+        allowInteractiveEscalation: Boolean = true
+    ): ConnectTrustLevelReport = withContext(Dispatchers.IO) {
         if (!UserApiKeyAuthManager.isAuthorized()) {
             return@withContext ConnectStatsParser.buildSessionBaselineReport(
                 sessionTopicsEntered = ScreenTrackEngine.sessionTopicsEntered,
@@ -8142,8 +8194,94 @@ object LinuxDoRepository {
             )
         }
 
+        activeConnectReportDeferred?.takeIf { it.isActive }?.let { inflight ->
+            return@withContext inflight.await()
+        }
+
+        connectReportMutex.withLock {
+            activeConnectReportDeferred?.takeIf { it.isActive }?.let { inflight ->
+                return@withLock inflight.await()
+            }
+            val deferred = kotlinx.coroutines.CompletableDeferred<ConnectTrustLevelReport>()
+            activeConnectReportDeferred = deferred
+            try {
+                val computed = fetchConnectTrustLevelReportInternal(allowInteractiveEscalation)
+                deferred.complete(computed)
+                computed
+            } catch (cancelled: CancellationException) {
+                deferred.cancel(cancelled)
+                throw cancelled
+            } catch (t: Throwable) {
+                deferred.completeExceptionally(t)
+                throw t
+            } finally {
+                if (activeConnectReportDeferred === deferred) {
+                    activeConnectReportDeferred = null
+                }
+            }
+        }
+    }
+
+    private suspend fun fetchConnectTrustLevelReportInternal(
+        allowInteractiveEscalation: Boolean
+    ): ConnectTrustLevelReport {
+        val startGen = UserApiKeyAuthManager.sessionGeneration
+        val initialUsername = UserApiKeyAuthManager.currentUser?.username?.trim().orEmpty()
+        var loadedProfile: UserFullProfileSummary? = null
+        var profileFetched = false
+
+        suspend fun resolveProfileOnce(): UserFullProfileSummary? {
+            if (!profileFetched) {
+                profileFetched = true
+                loadedProfile = try {
+                    fetchCurrentUserProfile() ?: UserApiKeyAuthManager.fullProfileCache
+                } catch (_: Throwable) {
+                    UserApiKeyAuthManager.fullProfileCache
+                }
+            }
+            return loadedProfile
+        }
+
+        suspend fun parseAndCacheLiveHtml(html: String): ConnectTrustLevelReport? {
+            if (html.isBlank() || looksLikeCloudflareChallenge(html)) return null
+            val baseline = if (html.contains("empty-state")) {
+                resolveProfileOnce()?.let { p ->
+                    do_.linux.lindo.core.connect.ConnectProfileBaselineSummary(
+                        trustLevel = p.trustLevel,
+                        daysVisited = p.daysVisited,
+                        topicsEntered = p.topicsEntered,
+                        postsReadCount = p.postsReadCount,
+                        postCount = p.postCount,
+                        likesGiven = p.likesGiven,
+                        likesReceived = p.likesReceived,
+                        timeReadSeconds = p.timeReadSeconds
+                    )
+                }
+            } else null
+            val parsed = ConnectStatsParser.parseConnectHtml(html, baseline) ?: return null
+            if (UserApiKeyAuthManager.sessionGeneration == startGen) {
+                val cacheUser = initialUsername.ifBlank {
+                    UserApiKeyAuthManager.currentUser?.username?.trim()
+                        ?: loadedProfile?.username?.trim()
+                }
+                do_.linux.lindo.core.connect.ConnectReportCache.put(cacheUser, parsed)
+            }
+            return parsed
+        }
+
+        val topLevelConnectFetcher = UserApiKeyAuthManager.webViewConnectHtmlFetcher
         val browserExec = UserApiKeyAuthManager.webViewHttpExecutor
-        if (browserExec != null) {
+        if (topLevelConnectFetcher != null) {
+            try {
+                val html = topLevelConnectFetcher(allowInteractiveEscalation)
+                if (!html.isNullOrBlank()) {
+                    parseAndCacheLiveHtml(html)?.let { return it }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Throwable) {
+            }
+        } else if (browserExec != null) {
             try {
                 val res = browserExec(
                     "https://connect.linux.do/",
@@ -8151,8 +8289,8 @@ object LinuxDoRepository {
                     null,
                     mapOf("Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
                 )
-                if (res != null && res.first in 200..299 && !looksLikeCloudflareChallenge(res.second)) {
-                    ConnectStatsParser.parseConnectHtml(res.second)?.let { return@withContext it }
+                if (res != null && res.first in 200..299) {
+                    parseAndCacheLiveHtml(res.second)?.let { return it }
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -8160,12 +8298,14 @@ object LinuxDoRepository {
             }
         }
 
-        if (browserExec == null && !UserApiKeyAuthManager.requireBrowserTransportOnly) {
+        if (browserExec == null && topLevelConnectFetcher == null && !UserApiKeyAuthManager.requireBrowserTransportOnly) {
             try {
                 val allowedHosts = setOf("connect.linux.do", "linux.do")
                 val redirectStatuses = setOf(301, 302, 303, 307, 308)
                 var currentUri = java.net.URI("https://connect.linux.do/")
-                for (hop in 0..6) {
+                var clickedLogin = false
+                var clickedApprove = false
+                for (hop in 0..8) {
                     val scheme = currentUri.scheme?.lowercase().orEmpty()
                     val currentHost = currentUri.host?.lowercase().orEmpty()
                     if (scheme != "https" || currentHost !in allowedHosts) break
@@ -8191,7 +8331,25 @@ object LinuxDoRepository {
                     if (status in 200..299) {
                         val html = response.bodyAsText()
                         if (!looksLikeCloudflareChallenge(html)) {
-                            ConnectStatsParser.parseConnectHtml(html)?.let { return@withContext it }
+                            parseAndCacheLiveHtml(html)?.let { return it }
+                            val doc = runCatching { org.jsoup.Jsoup.parse(html) }.getOrNull()
+                            val approveHref = if (!clickedApprove) {
+                                doc?.selectFirst("""a[href*="/oauth2/approve/"]""")?.attr("href")?.trim()?.takeIf { it.isNotEmpty() }
+                            } else null
+                            if (approveHref != null) {
+                                clickedApprove = true
+                                currentUri = runCatching { currentUri.resolve(approveHref) }.getOrNull() ?: break
+                                continue
+                            }
+                            val loginHref = if (!clickedLogin && currentHost == "connect.linux.do") {
+                                doc?.selectFirst("""a[href*="/login"], a[href*="/oauth"], a[href*="/auth"], a[href*="/oidc"]""")
+                                    ?.attr("href")?.trim()?.takeIf { it.isNotEmpty() }
+                            } else null
+                            if (loginHref != null) {
+                                clickedLogin = true
+                                currentUri = runCatching { currentUri.resolve(loginHref) }.getOrNull() ?: break
+                                continue
+                            }
                         }
                     }
                     break
@@ -8202,15 +8360,17 @@ object LinuxDoRepository {
             }
         }
 
-        // 3. 拉取当前登录用户的真实个人档案 (`/u/{username}.json` + `/u/{username}/summary.json`)
-        val realProfile = try {
-            fetchCurrentUserProfile() ?: UserApiKeyAuthManager.fullProfileCache
-        } catch (_: Throwable) {
-            UserApiKeyAuthManager.fullProfileCache
+        // 若当前账号已有缓存的 Connect 真实周期数据，网络或风控暂态波动时优先保留周期数据，避免闪退回累计统计
+        val realProfile = resolveProfileOnce()
+        val effectiveUsername = initialUsername.ifBlank {
+            UserApiKeyAuthManager.currentUser?.username?.trim() ?: realProfile?.username?.trim().orEmpty()
+        }
+        do_.linux.lindo.core.connect.ConnectReportCache.get(effectiveUsername)?.let { cachedLive ->
+            return cachedLive
         }
 
         if (realProfile != null) {
-            return@withContext ConnectStatsParser.buildRealProfileConnectReport(
+            return ConnectStatsParser.buildRealProfileConnectReport(
                 username = realProfile.username,
                 trustLevel = realProfile.trustLevel,
                 daysVisited = realProfile.daysVisited,
@@ -8224,7 +8384,7 @@ object LinuxDoRepository {
             )
         }
 
-        ConnectStatsParser.buildSessionBaselineReport(
+        return ConnectStatsParser.buildSessionBaselineReport(
             sessionTopicsEntered = ScreenTrackEngine.sessionTopicsEntered,
             sessionPostsRead = ScreenTrackEngine.sessionPostsRead
         )

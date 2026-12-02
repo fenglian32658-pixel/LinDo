@@ -450,6 +450,8 @@ static NSDictionary *lindoReadLocalMediaFile(NSString *path, NSUInteger maxBytes
 @property BOOL challengeInteractiveRequired;
 @property BOOL userReloading;
 @property NSUInteger reloadEpoch;
+@property NSUInteger postChallengeNavs;
+@property NSTimeInterval lastPostChallengeNavAt;
 @property NSProgressIndicator *progress;
 @property NSButton *browserAuthBtn;
 @property BOOL cancelled;
@@ -541,15 +543,23 @@ static NSDictionary *lindoReadLocalMediaFile(NSString *path, NSUInteger maxBytes
         _challengeInteractiveRequired = NO;
         _userReloading = NO;
         _reloadEpoch = 0;
+        _postChallengeNavs = 0;
+        _lastPostChallengeNavAt = 0.0;
     }
     return self;
+}
+
+- (BOOL)isHoldingPostChallengeMask {
+    if (self.postChallengeNavs < 1 || self.lastPostChallengeNavAt <= 0.0) return NO;
+    NSTimeInterval elapsed = NSDate.date.timeIntervalSince1970 - self.lastPostChallengeNavAt;
+    return elapsed >= 0.0 && elapsed < 2.2;
 }
 
 - (void)handleCfScriptEvent:(NSString *)eventName {
     if ([eventName isEqualToString:@"interactive"]) {
         self.challengeInteractiveRequired = YES;
         self.userReloading = NO;
-        if (!self.loginModeState && _panel && _panel.isVisible && !self.challengeOriginReached) {
+        if (!self.loginModeState && _panel && _panel.isVisible && !self.challengeOriginReached && ![self isHoldingPostChallengeMask]) {
             [self setVerifyMask:NO dark:self.maskDarkState message:@""];
         }
         if (gEventReply) {
@@ -755,6 +765,8 @@ static NSDictionary *lindoReadLocalMediaFile(NSString *path, NSUInteger maxBytes
         self.reloadEpoch += 1;
         self.challengeOriginReached = NO;
         self.challengeInteractiveRequired = NO;
+        self.postChallengeNavs = 0;
+        self.lastPostChallengeNavAt = 0.0;
         self.navigationError = nil;
         [self setVerifyMask:YES dark:self.maskDarkState message:@"正在重新加载验证…"];
         NSURL *challengeUrl = [NSURL URLWithString:@"https://linux.do/challenge"];
@@ -821,6 +833,8 @@ static NSDictionary *lindoReadLocalMediaFile(NSString *path, NSUInteger maxBytes
     _maskVisibleState = NO;
     _loginModeState = NO;
     _showingForumConnection = NO;
+    _postChallengeNavs = 0;
+    _lastPostChallengeNavAt = 0.0;
     _web.alphaValue = 1.0;
     if (_maskSpinner) [_maskSpinner stopAnimation:nil];
     if (_progress) [_progress stopAnimation:nil];
@@ -937,8 +951,13 @@ static NSDictionary *lindoReadLocalMediaFile(NSString *path, NSUInteger maxBytes
         return;
     }
     BOOL allowed = [scheme isEqualToString:@"https"] || [url.absoluteString isEqualToString:@"about:blank"];
-    // If we already displayed Turnstile and main frame is navigating back to bare `/challenge`, cover immediately before request!
-    if (allowed && !self.loginModeState && !self.userReloading && self.challengeInteractiveRequired && [url.path isEqualToString:@"/challenge"] && !url.query.length) {
+    // If we already displayed Turnstile and main frame is navigating back to `/challenge` (or `/` main-site fallback), cover immediately before request!
+    NSString *navHost = url.host.lowercaseString ?: @"";
+    NSString *navPath = url.path ?: @"";
+    BOOL isPostTurnstileOriginPath = [navPath hasPrefix:@"/challenge"] || [navPath isEqualToString:@"/"] || navPath.length == 0;
+    if (allowed && !self.loginModeState && !self.showingForumConnection && !self.userReloading && self.challengeInteractiveRequired && isForumHost(navHost) && isPostTurnstileOriginPath) {
+        self.postChallengeNavs += 1;
+        self.lastPostChallengeNavAt = NSDate.date.timeIntervalSince1970;
         [self setVerifyMask:YES dark:self.maskDarkState message:@"正在确认验证结果…"];
     }
     decision(allowed ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel);
@@ -961,7 +980,7 @@ static NSDictionary *lindoReadLocalMediaFile(NSString *path, NSUInteger maxBytes
         if (!self.loginModeState && isForumHost(host)) {
             if (isCfChallenge) {
                 self.challengeOriginReached = NO;
-                if (_maskVisibleState && [_maskMessageState isEqualToString:@"正在确认验证结果…"]) {
+                if (_maskVisibleState && [_maskMessageState isEqualToString:@"正在确认验证结果…"] && ![self isHoldingPostChallengeMask]) {
                     [self setVerifyMask:YES dark:self.maskDarkState message:@"校验连接中…"];
                 }
             } else if ([path hasPrefix:@"/challenge"] && (http.statusCode == 404 || (http.statusCode >= 200 && http.statusCode < 400))) {
@@ -1217,15 +1236,32 @@ static LindoBridgeHost *gHost = nil;
 static LindoBrowseHost *gBrowser = nil;
 
 /* ==================== 3b. Offscreen Connect Probe (Zero Interference with gHost.web) ==================== */
+@class LindoConnectProbe;
+@interface LindoConnectCfHandler : NSObject <WKScriptMessageHandler>
+@property (nonatomic, weak) LindoConnectProbe *probe;
+@end
+
 @interface LindoConnectProbe : NSObject <WKNavigationDelegate>
 @property (nonatomic, strong) WKWebView *web;
+@property (nonatomic, strong) NSPanel *probeWindow;
 @property (nonatomic, assign) LindoBridgeReply callback;
 @property (nonatomic, assign) long long reqId;
 @property (nonatomic, assign) BOOL finished;
 @property (nonatomic, assign) NSInteger challengeTicks;
+@property (nonatomic, assign) NSInteger oauthConsentTicks;
 @property (nonatomic, assign) BOOL clickedLogin;
+@property (nonatomic, assign) BOOL clickedApprove;
+@property (nonatomic, assign) BOOL interactiveRequired;
 - (instancetype)initWithCallback:(LindoBridgeReply)cb reqId:(long long)reqId;
 - (void)start;
+@end
+
+@implementation LindoConnectCfHandler
+- (void)userContentController:(WKUserContentController *)userContentController didReceiveScriptMessage:(WKScriptMessage *)message {
+    if ([message.body isKindOfClass:[NSString class]] && [(NSString *)message.body isEqualToString:@"interactive"]) {
+        self.probe.interactiveRequired = YES;
+    }
+}
 @end
 
 static NSMutableSet<LindoConnectProbe *> *gActiveConnectProbes = nil;
@@ -1237,12 +1273,66 @@ static NSMutableSet<LindoConnectProbe *> *gActiveConnectProbes = nil;
         _reqId = reqId;
         _finished = NO;
         _challengeTicks = 0;
+        _oauthConsentTicks = 0;
         _clickedLogin = NO;
+        _clickedApprove = NO;
+        _interactiveRequired = NO;
         WKWebViewConfiguration *cfg = [[WKWebViewConfiguration alloc] init];
         cfg.websiteDataStore = [WKWebsiteDataStore defaultDataStore];
         cfg.applicationNameForUserAgent = lindoSafariAppNameForUserAgent();
+
+        WKUserContentController *ucc = [WKUserContentController new];
+        LindoConnectCfHandler *cfHandler = [LindoConnectCfHandler new];
+        cfHandler.probe = self;
+        [ucc addScriptMessageHandler:cfHandler contentWorld:WKContentWorld.defaultClientWorld name:@"lindoConnectCf"];
+        NSString *cfJs =
+            @"(function(){"
+             "  var sent=false;"
+             "  function notify(){if(!sent){sent=true;try{window.webkit.messageHandlers.lindoConnectCf.postMessage('interactive');}catch(_){}}}"
+             "  window.addEventListener('message',function(e){"
+             "    try{"
+             "      var d=e&&e.data;"
+             "      if(typeof d==='string'){"
+             "        var t=d.trim();"
+             "        if(t==='interactiveBegin'||t==='interactive-begin'||t==='interactiveTimeout'){notify();return;}"
+             "        if(t.charAt(0)==='{'){d=JSON.parse(t);}"
+             "      }"
+             "      if(d&&d.source==='cloudflare-challenge'&&(d.event==='interactiveBegin'||d.event==='interactiveTimeout')){notify();}"
+             "    }catch(_){}"
+             "  },false);"
+             "})();";
+        WKUserScript *us = [[WKUserScript alloc] initWithSource:cfJs
+                                                  injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+                                               forMainFrameOnly:YES
+                                                 inContentWorld:WKContentWorld.defaultClientWorld];
+        [ucc addUserScript:us];
+        cfg.userContentController = ucc;
+
         _web = [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, 1024, 768) configuration:cfg];
         _web.navigationDelegate = self;
+
+        // Host inside a 1x1 non-activating clipped panel so macOS WebKit keeps visibilityState='visible'
+        // and drives non-interactive Turnstile PoW + SSO redirects without throttling or stealing focus.
+        NSPanel *panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(8, 8, 1, 1)
+                                                    styleMask:(NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel)
+                                                      backing:NSBackingStoreBuffered
+                                                        defer:NO];
+        panel.releasedWhenClosed = NO;
+        panel.opaque = NO;
+        panel.backgroundColor = NSColor.clearColor;
+        panel.alphaValue = 0.01;
+        panel.hasShadow = NO;
+        panel.ignoresMouseEvents = YES;
+        panel.hidesOnDeactivate = NO;
+        panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
+                                   NSWindowCollectionBehaviorStationary |
+                                   NSWindowCollectionBehaviorIgnoresCycle;
+        NSView *clipRoot = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 1, 1)];
+        clipRoot.wantsLayer = YES;
+        clipRoot.layer.masksToBounds = YES;
+        [clipRoot addSubview:_web];
+        panel.contentView = clipRoot;
+        _probeWindow = panel;
     }
     return self;
 }
@@ -1250,8 +1340,14 @@ static NSMutableSet<LindoConnectProbe *> *gActiveConnectProbes = nil;
 - (void)finishWithHtml:(NSString *)html challenged:(BOOL)challenged needsOAuth:(BOOL)needsOAuth {
     if (_finished) return;
     _finished = YES;
+    [_web.configuration.userContentController removeAllScriptMessageHandlersFromContentWorld:WKContentWorld.defaultClientWorld];
     [_web stopLoading];
     _web.navigationDelegate = nil;
+    [_web removeFromSuperview];
+    if (_probeWindow) {
+        [_probeWindow orderOut:nil];
+        _probeWindow = nil;
+    }
     sendReply(_callback, _reqId, @{
         @"html": html ?: @"",
         @"challenged": @(challenged),
@@ -1266,36 +1362,43 @@ static NSMutableSet<LindoConnectProbe *> *gActiveConnectProbes = nil;
 
 - (void)pollTick:(NSInteger)tick {
     if (_finished) return;
-    if (tick >= 32) {
-        [self finishWithHtml:@"" challenged:(self.challengeTicks > 0) needsOAuth:NO];
+    if (tick >= 44) {
+        [self finishWithHtml:@"" challenged:(self.challengeTicks > 0) needsOAuth:(self.oauthConsentTicks > 0)];
         return;
     }
     NSString *js = [NSString stringWithFormat:@"(() => {"
         "const h = (location && location.hostname) || '';"
         "const path = (location && location.pathname) || '';"
+        "const ready = document.readyState === 'complete';"
         "const isChallenge = Boolean(document.querySelector('#challenge-running, #challenge-stage, #challenge-form, .cf-turnstile, #turnstile-wrapper, iframe[src*=\"challenges.cloudflare.com\"]')) || /^(Just a moment|请稍候|Attention Required|Security Check)/i.test(document.title || '');"
-        "const wf = document.querySelector('iframe[src*=\"challenges.cloudflare.com\"], #turnstile-wrapper iframe, .cf-turnstile iframe');"
-        "const wr = wf ? wf.getBoundingClientRect() : null;"
-        "const wh = document.querySelector('#turnstile-wrapper, .cf-turnstile, #challenge-stage > div');"
-        "const whr = wh ? wh.getBoundingClientRect() : null;"
-        "const hasWidget = Boolean((wr && wr.width >= 80 && wr.height >= 30) || (whr && whr.width >= 220 && whr.height >= 55));"
-        "const hasMarkers = h === 'connect.linux.do' && Boolean(document.querySelector('.tl3-ring, .tl3-bar-item, .tl3-quota-card, .card-title, table'));"
-        "const isOAuthConsent = (h === 'linux.do' || h === 'www.linux.do') && (path.indexOf('/oauth2/') === 0 || path.indexOf('/login') === 0);"
-        "let autoClicked = false;"
-        "if (%@ && h === 'connect.linux.do' && !isChallenge && !hasMarkers && document.readyState === 'complete') {"
-        "  const loginLink = document.querySelector('a[href*=\"/login\"], a[href*=\"/oauth\"], a[href*=\"/auth\"]');"
-        "  if (loginLink) { loginLink.click(); autoClicked = true; }"
+        "const loginEl = h === 'connect.linux.do' ? document.querySelector('a[href*=\"/login\"], a[href*=\"/oauth\"], a[href*=\"/auth\"], a[href*=\"/oidc\"]') : null;"
+        "const loginForm = h === 'connect.linux.do' ? document.querySelector('form[action*=\"/login\"], form[action*=\"/oauth\"], form[action*=\"/oidc\"]') : null;"
+        "const approveEl = (h === 'connect.linux.do' || h === 'linux.do' || h === 'www.linux.do') ? document.querySelector('a[href*=\"/oauth2/approve/\"]') : null;"
+        "const hasDataNodes = h === 'connect.linux.do' && Boolean(document.querySelector('.tl3-ring, .tl3-bar-item, .tl3-quota-card, .tl3-veto-item, .card.empty-state, table'));"
+        "const hasMarkers = h === 'connect.linux.do' && !isChallenge && ready && hasDataNodes && !loginEl && !loginForm;"
+        "let autoClickedLogin = false;"
+        "let autoClickedApprove = false;"
+        "if (%@ && !isChallenge && ready && approveEl) {"
+        "  approveEl.click(); autoClickedApprove = true;"
+        "} else if (%@ && h === 'connect.linux.do' && !isChallenge && !hasMarkers && ready) {"
+        "  if (loginEl) { loginEl.click(); autoClickedLogin = true; }"
+        "  else if (loginForm && typeof loginForm.submit === 'function') { loginForm.submit(); autoClickedLogin = true; }"
         "}"
-        "return { host: h, isChallenge, hasWidget, isOAuthConsent, autoClicked, hasMarkers, html: hasMarkers && document.documentElement ? document.documentElement.outerHTML : '' };"
-    "})()", self.clickedLogin ? @"false" : @"true"];
+        "const isForumLogin = (h === 'linux.do' || h === 'www.linux.do') && !isChallenge && ready && path.indexOf('/login') === 0;"
+        "const isManualOAuth = (h === 'linux.do' || h === 'www.linux.do') && !isChallenge && ready && path.indexOf('/oauth2/') === 0 && !approveEl;"
+        "return { host: h, isChallenge, isForumLogin, isManualOAuth, autoClickedLogin, autoClickedApprove, hasMarkers, html: hasMarkers && document.documentElement ? document.documentElement.outerHTML : '' };"
+    "})()", self.clickedApprove ? @"false" : @"true", self.clickedLogin ? @"false" : @"true"];
     __weak typeof(self) weakSelf = self;
     [_web evaluateJavaScript:js completionHandler:^(id res, NSError *err) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf || strongSelf.finished) return;
         if (!err && [res isKindOfClass:[NSDictionary class]]) {
             NSDictionary *dict = (NSDictionary *)res;
-            if ([dict[@"autoClicked"] boolValue]) {
+            if ([dict[@"autoClickedLogin"] boolValue]) {
                 strongSelf.clickedLogin = YES;
+            }
+            if ([dict[@"autoClickedApprove"] boolValue]) {
+                strongSelf.clickedApprove = YES;
             }
             if ([dict[@"hasMarkers"] boolValue]) {
                 NSString *html = [dict[@"html"] isKindOfClass:[NSString class]] ? dict[@"html"] : @"";
@@ -1304,13 +1407,22 @@ static NSMutableSet<LindoConnectProbe *> *gActiveConnectProbes = nil;
                     return;
                 }
             }
-            if ([dict[@"isOAuthConsent"] boolValue]) {
+            if ([dict[@"isForumLogin"] boolValue]) {
                 [strongSelf finishWithHtml:@"" challenged:NO needsOAuth:YES];
                 return;
             }
+            if ([dict[@"isManualOAuth"] boolValue]) {
+                strongSelf.oauthConsentTicks += 1;
+                if (strongSelf.oauthConsentTicks >= 3) {
+                    [strongSelf finishWithHtml:@"" challenged:NO needsOAuth:YES];
+                    return;
+                }
+            } else {
+                strongSelf.oauthConsentTicks = 0;
+            }
             if ([dict[@"isChallenge"] boolValue]) {
                 strongSelf.challengeTicks += 1;
-                if ([dict[@"hasWidget"] boolValue] || strongSelf.challengeTicks >= 12) {
+                if (strongSelf.interactiveRequired || strongSelf.challengeTicks >= 28) {
                     [strongSelf finishWithHtml:@"" challenged:YES needsOAuth:NO];
                     return;
                 }
@@ -1318,7 +1430,7 @@ static NSMutableSet<LindoConnectProbe *> *gActiveConnectProbes = nil;
                 strongSelf.challengeTicks = 0;
             }
         }
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(280 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(260 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
             [weakSelf pollTick:tick + 1];
         });
     }];
@@ -1329,13 +1441,14 @@ static NSMutableSet<LindoConnectProbe *> *gActiveConnectProbes = nil;
         gActiveConnectProbes = [NSMutableSet new];
     }
     [gActiveConnectProbes addObject:self];
+    [_probeWindow orderBack:nil];
     NSURL *url = [NSURL URLWithString:@"https://connect.linux.do/"];
     NSURLRequest *req = [NSURLRequest requestWithURL:url
                                          cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
-                                     timeoutInterval:10.0];
+                                     timeoutInterval:12.0];
     [_web loadRequest:req];
     __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(350 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(300 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
         [weakSelf pollTick:0];
     });
 }
@@ -1481,7 +1594,7 @@ static void purgeSharedStorageAuthCookies(BOOL includePendingOAuth) {
     NSHTTPCookieStorage *shared = [NSHTTPCookieStorage sharedHTTPCookieStorage];
     NSArray<NSHTTPCookie *> *all = [shared.cookies copy];
     NSSet<NSString *> *authNames = includePendingOAuth
-        ? [NSSet setWithObjects:@"_t", @"_forum_session", @"authentication_data", nil]
+        ? [NSSet setWithObjects:@"_t", @"_forum_session", @"authentication_data", @"_rt", nil]
         : [NSSet setWithObjects:@"_t", @"_forum_session", nil];
     for (NSHTTPCookie *c in all) {
         NSString *dom = [c.domain hasPrefix:@"."] ? [c.domain substringFromIndex:1] : c.domain;
@@ -1577,6 +1690,7 @@ __attribute__((visibility("default"))) void lindo_bridge_command(long long reque
                 @"interactiveRequired": @(gHost.challengeInteractiveRequired),
                 @"userReloading": @(gHost.userReloading),
                 @"reloadEpoch": @(gHost.reloadEpoch),
+                @"postChallengeNavs": @(gHost.postChallengeNavs),
                 @"maskVisible": @(gHost.maskVisibleState),
                 @"maskMessage": gHost.maskMessageState ?: @"",
                 @"bridgeUa": lindoSafariAppNameForUserAgent(),
@@ -1599,6 +1713,8 @@ __attribute__((visibility("default"))) void lindo_bridge_command(long long reque
             gHost.processTerminated = NO;
             gHost.challengeOriginReached = NO;
             gHost.challengeInteractiveRequired = NO;
+            gHost.postChallengeNavs = 0;
+            gHost.lastPostChallengeNavAt = 0.0;
             gHost.userReloading = [url.path hasPrefix:@"/challenge"];
             if ([url.path hasPrefix:@"/login"] || [url.path hasPrefix:@"/session/otp/"]) {
                 gHost.loginModeState = YES;
@@ -1655,7 +1771,7 @@ __attribute__((visibility("default"))) void lindo_bridge_command(long long reque
                 // Site-owned Cloudflare cookies remain 100% managed by WKHTTPCookieStore; never delete or synthesize them.
                 if (![name isKindOfClass:NSString.class] || !name.length || isCloudflareDomainCookieName(name)) continue;
                 if (![val isKindOfClass:NSString.class] || !val.length) continue;
-                BOOL persistent = [name isEqualToString:@"_t"];
+                BOOL persistent = [name isEqualToString:@"_t"] || [name isEqualToString:@"_rt"];
                 NSHTTPCookie *cookie = makeHostOnlyForumCookie(name, val, persistent);
                 if (cookie) {
                     [targetNames addObject:name];
@@ -1705,7 +1821,7 @@ __attribute__((visibility("default"))) void lindo_bridge_command(long long reque
             BOOL isClearMode = [mode isEqualToString:@"clear"];
             purgeSharedStorageAuthCookies(isClearMode);
             NSString *preferredT = [p[@"preferredT"] isKindOfClass:NSString.class] ? p[@"preferredT"] : @"";
-            NSSet<NSString *> *authNames = [NSSet setWithObjects:@"_t", @"_forum_session", @"authentication_data", nil];
+            NSSet<NSString *> *authNames = [NSSet setWithObjects:@"_t", @"_forum_session", @"authentication_data", @"_rt", nil];
             [store getAllCookies:^(NSArray<NSHTTPCookie *> *cookies) {
                 if (isClearMode) {
                     dispatch_group_t grp = dispatch_group_create();
@@ -1856,6 +1972,50 @@ __attribute__((visibility("default"))) void lindo_bridge_command(long long reque
                 dispatch_group_notify(group, dispatch_get_main_queue(), ^{
                     sendReply(callback, request, @{@"deleted": deletedValues}, nil);
                 });
+            }];
+        } else if ([method isEqualToString:@"restoreCfClearance"]) {
+            NSString *val = [p[@"value"] isKindOfClass:NSString.class] ? [p[@"value"] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] : @"";
+            if (!val.length) {
+                sendReply(callback, request, @{@"restored": @NO}, nil);
+                return;
+            }
+            [store getAllCookies:^(NSArray<NSHTTPCookie *> *cookies) {
+                for (NSHTTPCookie *existing in cookies) {
+                    NSString *dom = [existing.domain hasPrefix:@"."] ? [existing.domain substringFromIndex:1] : existing.domain;
+                    if (isForumHost(dom) && [existing.name isEqualToString:@"cf_clearance"] && existing.value.length > 0) {
+                        sendReply(callback, request, @{@"restored": @NO, @"alreadyPresent": @YES}, nil);
+                        return;
+                    }
+                }
+                NSURL *originUrl = [NSURL URLWithString:@"https://linux.do/"];
+                NSString *header = [NSString stringWithFormat:@"cf_clearance=%@; Domain=.linux.do; Path=/; Max-Age=43200; Secure; HttpOnly; SameSite=None", val];
+                NSHTTPCookie *cookie = [NSHTTPCookie cookiesWithResponseHeaderFields:@{@"Set-Cookie": header} forURL:originUrl].firstObject;
+                if (!cookie) {
+                    cookie = [NSHTTPCookie cookieWithProperties:@{
+                        NSHTTPCookieName: @"cf_clearance",
+                        NSHTTPCookieValue: val,
+                        NSHTTPCookieDomain: @".linux.do",
+                        NSHTTPCookiePath: @"/",
+                        NSHTTPCookieSecure: @"TRUE",
+                        NSHTTPCookieExpires: [NSDate dateWithTimeIntervalSinceNow:43200.0]
+                    }];
+                }
+                if (!cookie) {
+                    sendReply(callback, request, @{@"restored": @NO}, nil);
+                    return;
+                }
+                WKHTTPCookieStore * __weak weakStore = store;
+                [store setCookie:cookie completionHandler:^{
+                    WKHTTPCookieStore *strongStore = weakStore;
+                    if (!strongStore) {
+                        sendReply(callback, request, @{@"restored": @YES}, nil);
+                        return;
+                    }
+                    [strongStore getAllCookies:^(NSArray<NSHTTPCookie *> *after) {
+                        (void)after;
+                        sendReply(callback, request, @{@"restored": @YES}, nil);
+                    }];
+                }];
             }];
         } else if ([method isEqualToString:@"clearCookies"] || [method isEqualToString:@"deleteCookie"]) {
             [store getAllCookies:^(NSArray<NSHTTPCookie *> *cookies) {

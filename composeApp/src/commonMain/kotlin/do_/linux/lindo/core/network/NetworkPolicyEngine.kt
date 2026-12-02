@@ -1125,6 +1125,38 @@ object ManualForceRefreshPolicy {
     }
 
     /**
+     * Prevents premature removal of the post-Turnstile "安全确认已完成，正在恢复…" mask when `/challenge`
+     * re-renders a secondary challenge page after Turnstile form submission (`postChallengeNavCount >= 1`)
+     * while `CookieManager` is flushing the rotated `cf_clearance` or `/session/csrf.json` XHR is in flight.
+     *
+     * - `postChallengeNavCount < 1`: initial load, never hold post-submit mask (`false`);
+     * - `< settleGraceMs` (default 650ms): hold mask so `<50ms` console DOM events or `240ms` polls cannot
+     *   flash a second Turnstile checkbox before `Set-Cookie: cf_clearance` surfaces in `CookieManager`;
+     * - `settleGraceMs .. maxConfirmHoldMs` (default 4500ms): hold mask ONLY while an unfailed rotated
+     *   `cf_clearance` candidate exists or its `/session/csrf.json` XHR confirmation is actively in flight;
+     * - `>= maxConfirmHoldMs` or no candidate / candidate rejected: release mask (`false`) so genuine
+     *   re-challenges never stall.
+     */
+    fun shouldHoldPostChallengeConfirmMask(
+        postChallengeNavCount: Int,
+        elapsedSincePostChallengeNavMs: Long,
+        hasUnfailedRotatedCandidate: Boolean,
+        isRotatedProbeInFlight: Boolean,
+        documentReady: Boolean = true,
+        elapsedSinceDocReadyMs: Long = elapsedSincePostChallengeNavMs,
+        settleGraceMs: Long = 650L,
+        maxConfirmHoldMs: Long = 4_500L
+    ): Boolean {
+        if (postChallengeNavCount < 1) return false
+        val safeNavElapsed = elapsedSincePostChallengeNavMs.coerceAtLeast(0L)
+        if (safeNavElapsed >= maxConfirmHoldMs) return false
+        if (!documentReady) return true
+        val safeDocElapsed = elapsedSinceDocReadyMs.coerceAtLeast(0L)
+        if (safeDocElapsed < settleGraceMs) return true
+        return isRotatedProbeInFlight || hasUnfailedRotatedCandidate
+    }
+
+    /**
      * When the user taps `×` on a verification modal AFTER Turnstile already rotated a fresh,
      * unchallenged `cf_clearance` during that modal session, route completion to connection verification
      * instead of falsely arming the 180s dismiss snooze & stuck `待验证` / `需安全确认` indicators.

@@ -1914,11 +1914,6 @@ export const App: React.FC = () => {
     void handleTriggerVerify({ forceRefresh: false, source: "page" });
   }, [handleTriggerVerify]);
 
-  // Settings resumes a pending challenge. An idle explicit check requests a fresh verification.
-  const handleSettingsVerify = useCallback(() => {
-    void handleTriggerVerify({ forceRefresh: !cfAttentionNeeded && !connectionPending, source: "settings" });
-  }, [cfAttentionNeeded, connectionPending, handleTriggerVerify]);
-
   const handleLoadMoreTopics = useCallback(async () => {
     if (loadingMoreTopics || !hasMoreTopics || feedLoading) return;
     setLoadingMoreTopics(true);
@@ -2355,12 +2350,6 @@ export const App: React.FC = () => {
                 onRefreshEchStatus={() => {
                   getEchStatus().then(setEchStatus).catch(() => {});
                 }}
-                cfAttentionNeeded={cfAttentionNeeded}
-                connectionRecovering={connectionRecovering}
-                connectionPending={connectionPending}
-                verifyActive={verifyActive}
-                lastVerifiedAtMs={lastVerifiedAtMs}
-                onTriggerVerify={handleSettingsVerify}
               />
             ) : isWideLayout ? (
               <>

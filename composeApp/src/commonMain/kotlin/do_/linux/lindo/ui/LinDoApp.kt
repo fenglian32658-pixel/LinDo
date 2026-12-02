@@ -2128,35 +2128,6 @@ internal fun LinDoApp(
         topicDetailUiCache.clear()
     }
 
-    fun openManualSiteVerifyFromSettings() {
-        if (isVerificationModalOpen() || openingVerifyModal) return
-        if (handleConnectionAction()) return
-        rootFocusManager.clearFocus(force = true)
-        rootKeyboardController?.hide()
-        guestLoginPrompt = null
-        // 用户主动点验证时立即清除自动冷却，永远允许打开 `/challenge`
-        do_.linux.lindo.core.network.NetworkPolicyEngine.verifyCoordinator.clearCooldownForManualVerify()
-        LinuxDoRepository.clearChallengeCooldown()
-        do_.linux.lindo.core.network.NetworkPolicyEngine.clearUserDismissedVerify()
-        do_.linux.lindo.core.network.NetworkPolicyEngine.updateVerifyAttentionNeeded(false)
-        PlatformSessionRecovery.verifyPillVisible = false
-        pendingVerifyTargetUrl = "https://linux.do/challenge#lindo-verify"
-        val allowForce = do_.linux.lindo.core.network.ManualForceRefreshPolicy.allowForceRefresh(
-            requestedForceRefresh = true,
-            presentation = do_.linux.lindo.core.network.VerifyPresentation.MANUAL,
-            isExplicitSettingsTrigger = true,
-            appForeground = do_.linux.lindo.core.connect.UserPresenceService.isForeground
-        )
-        PlatformWebLoginHost.armOneShotForceRefresh(allowForce)
-        if (hasEmbeddedWebLogin) {
-            cancelPendingVerifyModalIfAny()
-            openEmbeddedPage("https://linux.do/challenge#lindo-verify")
-        } else {
-            PlatformWebLoginHost.armOneShotForceRefresh(false)
-            showSiteVerifySheet = true
-        }
-    }
-
     fun openWebPage(url: String) {
         rootFocusManager.clearFocus(force = true)
         rootKeyboardController?.hide()
@@ -4691,8 +4662,6 @@ internal fun LinDoApp(
                                         onOpenAuthSheet = ::openAccountManagement,
                                         onGenerateQrLogin = { qrLoginSheetMode = QrLoginMode.GENERATE },
                                         onScanQrLogin = { qrLoginSheetMode = QrLoginMode.REDEEM },
-                                        onTriggerManualSiteVerify = ::openManualSiteVerifyFromSettings,
-                                        lastSiteVerifiedAtMs = lastSiteVerifiedAtMs,
                                         onOpenWebUrl = { openSmartUrl(it) },
                                         onRequestLogin = ::showLoginOptions,
                                         onRequestGuestLogin = ::requestGuestLogin,
@@ -4938,8 +4907,6 @@ internal fun LinDoApp(
                                                 onOpenAuthSheet = ::openAccountManagement,
                                                 onGenerateQrLogin = { qrLoginSheetMode = QrLoginMode.GENERATE },
                                                 onScanQrLogin = { qrLoginSheetMode = QrLoginMode.REDEEM },
-                                                onTriggerManualSiteVerify = ::openManualSiteVerifyFromSettings,
-                                                lastSiteVerifiedAtMs = lastSiteVerifiedAtMs,
                                                 onOpenWebUrl = { openSmartUrl(it) },
                                                 onRequestLogin = ::showLoginOptions,
                                                 onRequestGuestLogin = ::requestGuestLogin,
@@ -12371,7 +12338,7 @@ internal fun CommunityPostFloor(
 
         scope.launch {
             try {
-                val res = LinuxDoRepository.createPostBoost(post.id, trimmed)
+                val res = LinuxDoRepository.createPostBoost(post.id, trimmed, refererUrl = originalUrl)
                 if (res.ok && res.boost != null) {
                     localBoosts = localBoosts.filterNot { it.id == res.boost.id } + res.boost
                     canBoostLocal = false
@@ -15863,10 +15830,10 @@ internal fun CommunityProfileScreen(
                         valueVisual = { SettingsFontPreview(fontScalePreset.scale, palette.inkSecondary) }) {
                         SettingsFontSlider(fontScalePreset) { onChangeFontScale(it.scale) }
                     }
-                    HorizontalDivider(thickness = 0.5.dp, color = palette.hairline)
-                    LinDoGroupHeader(text = "网络")
-
                     if (do_.linux.lindo.core.network.EchRoutingPolicy.snapshot.supported) {
+                        HorizontalDivider(thickness = 0.5.dp, color = palette.hairline)
+                        LinDoGroupHeader(text = "网络")
+
                         ExpandableSetting(
                             icon = LinDoIcons.Globe,
                             title = "网络加速 (ECH)",
@@ -15881,65 +15848,6 @@ internal fun CommunityProfileScreen(
                             )
                         }
                     }
-
-                    val siteVerifyAttention =
-                        do_.linux.lindo.core.network.NetworkPolicyEngine.verifyAttentionNeeded ||
-                            PlatformSessionRecovery.verifyPillVisible ||
-                            LinuxDoRepository.isChallengeCooldownActive()
-                    val siteVerifyActive = PlatformSessionRecovery.verifying
-                    var siteVerifyNowMs by remember(lastSiteVerifiedAtMs) { mutableStateOf(System.currentTimeMillis()) }
-                    LaunchedEffect(lastSiteVerifiedAtMs) {
-                        val ts = lastSiteVerifiedAtMs ?: return@LaunchedEffect
-                        while (System.currentTimeMillis() - ts < 60L * 60_000L) {
-                            delay(30_000L)
-                            siteVerifyNowMs = System.currentTimeMillis()
-                        }
-                    }
-                    val siteVerifyStatusText = PlatformSessionRecovery.forumConnection.stage.label.ifEmpty { formatSiteVerifyStatusLabel(
-                        isVerifying = siteVerifyActive,
-                        attentionNeeded = siteVerifyAttention,
-                        lastVerifiedAtMs = lastSiteVerifiedAtMs,
-                        nowMs = siteVerifyNowMs
-                    ) }
-                    LinDoSettingRow(
-                        icon = LinDoIcons.ShieldCheck,
-                        title = "站点安全验证",
-                        showDivider = false,
-                        modifier = Modifier.testTag("settings_site_verify_row"),
-                        onClick = {
-                            if (onTriggerManualSiteVerify != null) {
-                                onTriggerManualSiteVerify()
-                            } else {
-                                onOpenWebUrl("https://linux.do/challenge#lindo-verify")
-                            }
-                        },
-                        trailing = {
-                            if (siteVerifyAttention && !siteVerifyActive) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(6.5.dp)
-                                        .clip(CircleShape)
-                                        .background(palette.brandGold)
-                                )
-                                Spacer(Modifier.width(6.dp))
-                            }
-                            Text(
-                                text = siteVerifyStatusText,
-                                fontSize = LinDoTokens.Sub,
-                                fontWeight = if (siteVerifyAttention || siteVerifyActive) FontWeight.SemiBold else FontWeight.Normal,
-                                color = if (siteVerifyAttention || siteVerifyActive) palette.brandGold else palette.inkTertiary,
-                                maxLines = 1,
-                                modifier = Modifier.testTag("settings_site_verify_status")
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Icon(
-                                imageVector = LinDoIcons.ChevronRight,
-                                contentDescription = null,
-                                modifier = Modifier.size(LinDoTokens.IconXS),
-                                tint = palette.inkTertiary
-                            )
-                        }
-                    )
 
                     HorizontalDivider(thickness = 0.5.dp, color = palette.hairline)
                     LinDoGroupHeader(text = "通用")
@@ -16896,27 +16804,37 @@ internal fun ConnectTrustLevelSheet(
     val scope = rememberCoroutineScope()
     val netRestoreVer = LocalLinDoNetworkRestoreVersion.current
     var lastHandledNetRestoreVer by remember { mutableIntStateOf(netRestoreVer) }
-    var report by remember { mutableStateOf<ConnectTrustLevelReport?>(null) }
-    var isLoading by remember { mutableStateOf(true) }
+    val activeUsername = UserApiKeyAuthManager.currentUser?.username.orEmpty()
+    val initialCached = remember(activeUsername) {
+        do_.linux.lindo.core.connect.ConnectReportCache.get(activeUsername)
+    }
+    var report by remember(activeUsername) { mutableStateOf<ConnectTrustLevelReport?>(initialCached) }
+    var isLoading by remember(activeUsername) { mutableStateOf(initialCached == null) }
+    var isRefreshing by remember(activeUsername) { mutableStateOf(false) }
     suspend fun refresh(isManualRetry: Boolean = false) {
-        isLoading = true
+        if (report == null) isLoading = true
+        isRefreshing = true
         try {
             if (isManualRetry) {
                 LinuxDoRepository.prepareForManualRecovery()
             }
-            report = LinuxDoRepository.fetchConnectTrustLevelReport()
+            val allowEscalation = isManualRetry || report?.isLiveConnectData != true
+            report = LinuxDoRepository.fetchConnectTrustLevelReport(
+                allowInteractiveEscalation = allowEscalation
+            )
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
         } catch (_: Exception) {
         } finally {
             isLoading = false
+            isRefreshing = false
         }
     }
-    LaunchedEffect(Unit) { refresh() }
+    LaunchedEffect(activeUsername) { refresh() }
     LaunchedEffect(netRestoreVer) {
         if (netRestoreVer > 0 && netRestoreVer != lastHandledNetRestoreVer) {
             lastHandledNetRestoreVer = netRestoreVer
-            if (!isLoading && report?.metrics.isNullOrEmpty()) {
+            if (!isRefreshing && (report?.metrics.isNullOrEmpty() || report?.isLiveConnectData != true)) {
                 refresh(isManualRetry = true)
             }
         }
@@ -16961,7 +16879,7 @@ internal fun ConnectTrustLevelSheet(
                         )
                     }
                     IconButton(
-                        enabled = !isLoading,
+                        enabled = !isLoading && !isRefreshing,
                         onClick = { scope.launch { refresh(isManualRetry = true) } }
                     ) {
                         Icon(
@@ -22239,7 +22157,11 @@ internal fun UserPrivateMessagesSheet(
                                                 LocalComposerDrafts.remove(draftOwner, draftToClean.draftKey)
                                                 launch {
                                                     runCatching {
-                                                        LinuxDoRepository.deleteCloudDraft(draftToClean.draftKey, draftToClean.sequence)
+                                                        LinuxDoRepository.deleteCloudDraft(
+                                                            draftToClean.draftKey,
+                                                            draftToClean.sequence,
+                                                            background = true
+                                                        )
                                                     }
                                                 }
                                                 activeDraft = null

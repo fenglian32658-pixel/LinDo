@@ -73,6 +73,7 @@ import {
   fetchBadgeDetailById,
   fetchCloudDrafts,
   fetchConnectTrustLevelReport,
+  getCachedConnectReport,
   fetchNotifications,
   fetchPrivateMessages,
   fetchPublicUserProfile,
@@ -3627,22 +3628,7 @@ export const ProfileSettingsView: React.FC<{
   onOpenMessages,
   echStatus,
   onRefreshEchStatus,
-  cfAttentionNeeded = false,
-  verifyActive = false,
-  connectionRecovering = false,
-  connectionPending = false,
-  lastVerifiedAtMs = null,
-  onTriggerVerify,
 }) => {
-  const [verifyStatusNowMs, setVerifyStatusNowMs] = useState<number>(() => Date.now());
-  useEffect(() => {
-    if (lastVerifiedAtMs == null) return;
-    setVerifyStatusNowMs(Date.now());
-    const id = window.setInterval(() => {
-      setVerifyStatusNowMs(Date.now());
-    }, 30_000);
-    return () => window.clearInterval(id);
-  }, [lastVerifiedAtMs]);
   const [expandedRow, setExpandedRow] = useState<
     "appearance" | "theme" | "density" | "font" | "ech" | null
   >(null);
@@ -4390,23 +4376,6 @@ export const ProfileSettingsView: React.FC<{
                 </div>
               </ExpandableSetting>
             )}
-            <SettingRow
-              icon={<LinDoIcons.ShieldCheck size={19} />}
-              title="站点安全验证"
-              dot={Boolean(cfAttentionNeeded) && !verifyActive}
-              highlightValue={Boolean(cfAttentionNeeded) && !verifyActive}
-              valueColor={cfAttentionNeeded && !verifyActive ? "var(--brand-gold)" : undefined}
-              value={formatSiteVerifyStatusLabel({
-                cfAttentionNeeded,
-                verifyActive,
-                connectionRecovering,
-                connectionPending,
-                lastVerifiedAtMs,
-                nowMs: verifyStatusNowMs,
-              })}
-              disabled={verifyActive || connectionRecovering}
-              onClick={() => onTriggerVerify?.()}
-            />
             <ToggleSettingRow
               icon={<LinDoIcons.Sparkles size={19} />}
               title="界面与头像动效"
@@ -10581,7 +10550,9 @@ export const ConnectTrustLevelModal: React.FC<{
   onOpenWebConnect: () => void;
   onClose: () => void;
 }> = ({ username, isDark = true, onOpenWebConnect, onClose }) => {
-  const [report, setReport] = useState<ConnectTrustLevelReport | null>(null);
+  const [report, setReport] = useState<ConnectTrustLevelReport | null>(() =>
+    getCachedConnectReport(username)
+  );
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -10599,6 +10570,7 @@ export const ConnectTrustLevelModal: React.FC<{
   };
 
   useEffect(() => {
+    setReport(getCachedConnectReport(username));
     void loadReport();
   }, [username]);
 

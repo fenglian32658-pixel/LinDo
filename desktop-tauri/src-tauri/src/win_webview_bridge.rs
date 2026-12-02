@@ -211,6 +211,14 @@ async fn eval_async_promise(
     wv.eval(launch_js)
         .map_err(|e| format!("WebView2 启动异步脚本失败: {e}"))?;
 
+    poll_async_slot(wv, &slot, timeout_secs).await
+}
+
+async fn poll_async_slot(
+    wv: &WebviewWindow,
+    slot: &str,
+    timeout_secs: u64,
+) -> Result<Value, String> {
     let poll_js = format!(
         r#"(() => {{
   const st = window.__lindoAsyncStore;
@@ -466,7 +474,7 @@ pub async fn native_call(
                 "interactiveRequired": interactive_required,
                 "userReloading": false,
                 "reloadEpoch": RELOAD_EPOCH.load(Ordering::Relaxed),
-                "maskVisible": false,
+                "maskVisible": Value::Null,
                 "maskMessage": "",
                 "processTerminated": false,
                 "bridgeUa": ua
@@ -519,18 +527,30 @@ pub async fn native_call(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             if isolated {
-                // Zero-footprint synchronous read without mutating `window.__lindoAsyncStore` on verification pages
-                let sync_js = format!(
+                let slot = format!("__lindo_r_{}", EVAL_SEQ.fetch_add(1, Ordering::Relaxed));
+                let sync_or_thenable_js = format!(
                     r#"(() => {{
   try {{
     const val = ({script});
+    if (val && (typeof val === 'object' || typeof val === 'function') && typeof val.then === 'function') {{
+      window.__lindoAsyncStore = window.__lindoAsyncStore || Object.create(null);
+      Promise.resolve(val).then(
+        (resolved) => {{
+          window.__lindoAsyncStore["{slot}"] = JSON.stringify({{ done: true, ok: true, value: resolved === undefined ? null : resolved }});
+        }},
+        (err) => {{
+          window.__lindoAsyncStore["{slot}"] = JSON.stringify({{ done: true, ok: false, error: String((err && err.message) || err || "Eval error") }});
+        }}
+      );
+      return JSON.stringify({{ pendingPromise: true }});
+    }}
     return JSON.stringify({{ ok: true, value: val === undefined ? null : val }});
   }} catch (err) {{
     return JSON.stringify({{ ok: false, error: String((err && err.message) || err || "Eval error") }});
   }}
 }})()"#
                 );
-                let raw = eval_single_sync(&wv, sync_js).await?;
+                let raw = eval_single_sync(&wv, sync_or_thenable_js).await?;
                 let trimmed = raw.trim();
                 let inner_json_str: String = match serde_json::from_str::<String>(trimmed) {
                     Ok(s) => s,
@@ -538,7 +558,9 @@ pub async fn native_call(
                 };
                 let envelope: Value = serde_json::from_str(&inner_json_str)
                     .map_err(|e| format!("解析 WebView2 返回结果失败: {e}"))?;
-                if envelope.get("ok").and_then(|b| b.as_bool()) == Some(true) {
+                if envelope.get("pendingPromise").and_then(|b| b.as_bool()) == Some(true) {
+                    poll_async_slot(&wv, &slot, timeout_secs).await
+                } else if envelope.get("ok").and_then(|b| b.as_bool()) == Some(true) {
                     Ok(envelope.get("value").cloned().unwrap_or(Value::Null))
                 } else {
                     Err(envelope
@@ -623,7 +645,7 @@ pub async fn native_call(
                     if name.is_empty() || val.is_empty() || is_cloudflare_domain_cookie_name(name) {
                         continue;
                     }
-                    let persistent = name == "_t";
+                    let persistent = name == "_t" || name == "_rt";
                     let ck = build_host_only_forum_cookie(name.to_string(), val.to_string(), persistent);
                     let _ = wv.set_cookie(ck);
                 }
@@ -654,7 +676,7 @@ pub async fn native_call(
 
                 if mode == "clear" {
                     for c in existing {
-                        if matches!(c.name(), "_t" | "_forum_session" | "authentication_data") {
+                        if matches!(c.name(), "_t" | "_forum_session" | "authentication_data" | "_rt") {
                             let _ = wv.delete_cookie(c);
                         }
                     }
@@ -762,6 +784,41 @@ pub async fn native_call(
             .await
             .map_err(|e| format!("删除 cf_clearance 线程异常: {e}"))?
         }
+        "restoreCfClearance" => {
+            let wv = ensure_bridge_window(&app)?;
+            let val = params
+                .get("value")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if val.is_empty() {
+                return Ok(json!({ "restored": false }));
+            }
+            tokio::task::spawn_blocking(move || {
+                let forum_url: Url = "https://linux.do/".parse().unwrap();
+                if let Ok(existing) = wv.cookies_for_url(forum_url) {
+                    if existing
+                        .iter()
+                        .any(|c| c.name() == "cf_clearance" && !c.value().is_empty())
+                    {
+                        return Ok(json!({ "restored": false, "alreadyPresent": true }));
+                    }
+                }
+                let ck = Cookie::build(("cf_clearance".to_string(), val))
+                    .domain(".linux.do")
+                    .path("/")
+                    .secure(true)
+                    .http_only(true)
+                    .same_site(cookie::SameSite::None)
+                    .max_age(CookieDuration::hours(12))
+                    .build();
+                let _ = wv.set_cookie(ck);
+                Ok(json!({ "restored": true }))
+            })
+            .await
+            .map_err(|e| format!("恢复 cf_clearance 线程异常: {e}"))?
+        }
         "clearCookies" | "deleteCookie" => {
             let wv = ensure_bridge_window(&app)?;
             let is_clear_all = method == "clearCookies";
@@ -804,41 +861,51 @@ pub async fn native_call(
                     .map_err(|e| format!("初始化 Connect 探测窗口失败: {e}"))?
             };
 
-            let deadline = Instant::now() + Duration::from_secs(9);
+            let deadline = Instant::now() + Duration::from_secs(12);
             let mut extracted = String::new();
             let mut challenged = false;
             let mut needs_oauth = false;
             let mut challenge_ticks = 0u32;
+            let mut oauth_ticks = 0u32;
             let mut clicked_login = false;
+            let mut clicked_approve = false;
             while Instant::now() < deadline {
-                tokio::time::sleep(Duration::from_millis(280)).await;
-                let allow_click = if clicked_login { "false" } else { "true" };
+                tokio::time::sleep(Duration::from_millis(260)).await;
+                let allow_click_login = if clicked_login { "false" } else { "true" };
+                let allow_click_approve = if clicked_approve { "false" } else { "true" };
                 let check_js = format!(
                     r#"(() => {{
   const h = (location && location.hostname) || '';
   const path = (location && location.pathname) || '';
+  const ready = document.readyState === 'complete';
   const isChallenge = Boolean(document.querySelector('#challenge-running, #challenge-stage, #challenge-form, .cf-turnstile, #turnstile-wrapper, iframe[src*="challenges.cloudflare.com"]')) || /^(Just a moment|请稍候|Attention Required|Security Check)/i.test(document.title || '');
-  const wf = document.querySelector('iframe[src*="challenges.cloudflare.com"], #turnstile-wrapper iframe, .cf-turnstile iframe');
-  const wr = wf ? wf.getBoundingClientRect() : null;
-  const wh = document.querySelector('#turnstile-wrapper, .cf-turnstile, #challenge-stage > div');
-  const whr = wh ? wh.getBoundingClientRect() : null;
-  const hasWidget = Boolean((wr && wr.width >= 80 && wr.height >= 30) || (whr && whr.width >= 220 && whr.height >= 55));
-  const hasMarkers = h === 'connect.linux.do' && Boolean(document.querySelector('.tl3-ring, .tl3-bar-item, .tl3-quota-card, .card-title, table'));
-  const isOAuthConsent = (h === 'linux.do' || h === 'www.linux.do') && (path.indexOf('/oauth2/') === 0 || path.indexOf('/login') === 0);
-  let autoClicked = false;
-  if ({allow_click} && h === 'connect.linux.do' && !isChallenge && !hasMarkers && document.readyState === 'complete') {{
-    const loginLink = document.querySelector('a[href*="/login"], a[href*="/oauth"], a[href*="/auth"]');
-    if (loginLink) {{ loginLink.click(); autoClicked = true; }}
+  const loginEl = h === 'connect.linux.do' ? document.querySelector('a[href*="/login"], a[href*="/oauth"], a[href*="/auth"], a[href*="/oidc"]') : null;
+  const loginForm = h === 'connect.linux.do' ? document.querySelector('form[action*="/login"], form[action*="/oauth"], form[action*="/oidc"]') : null;
+  const approveEl = (h === 'connect.linux.do' || h === 'linux.do' || h === 'www.linux.do') ? document.querySelector('a[href*="/oauth2/approve/"]') : null;
+  const hasDataNodes = h === 'connect.linux.do' && Boolean(document.querySelector('.tl3-ring, .tl3-bar-item, .tl3-quota-card, .tl3-veto-item, .card.empty-state, table'));
+  const hasMarkers = h === 'connect.linux.do' && !isChallenge && ready && hasDataNodes && !loginEl && !loginForm;
+  let autoClickedLogin = false;
+  let autoClickedApprove = false;
+  if ({allow_click_approve} && !isChallenge && ready && approveEl) {{
+    approveEl.click(); autoClickedApprove = true;
+  }} else if ({allow_click_login} && h === 'connect.linux.do' && !isChallenge && !hasMarkers && ready) {{
+    if (loginEl) {{ loginEl.click(); autoClickedLogin = true; }}
+    else if (loginForm && typeof loginForm.submit === 'function') {{ loginForm.submit(); autoClickedLogin = true; }}
   }}
-  return JSON.stringify({{ host: h, isChallenge, hasWidget, isOAuthConsent, autoClicked, hasMarkers, html: hasMarkers && document.documentElement ? document.documentElement.outerHTML : '' }});
+  const isForumLogin = (h === 'linux.do' || h === 'www.linux.do') && !isChallenge && ready && path.indexOf('/login') === 0;
+  const isManualOAuth = (h === 'linux.do' || h === 'www.linux.do') && !isChallenge && ready && path.indexOf('/oauth2/') === 0 && !approveEl;
+  return JSON.stringify({{ host: h, isChallenge, isForumLogin, isManualOAuth, autoClickedLogin, autoClickedApprove, hasMarkers, html: hasMarkers && document.documentElement ? document.documentElement.outerHTML : '' }});
 }})()"#
                 );
                 if let Ok(raw) = eval_single_sync(&probe, check_js).await {
                     let inner_str = serde_json::from_str::<String>(raw.trim())
                         .unwrap_or_else(|_| raw.trim().to_string());
                     if let Ok(v) = serde_json::from_str::<Value>(&inner_str) {
-                        if v.get("autoClicked").and_then(|b| b.as_bool()) == Some(true) {
+                        if v.get("autoClickedLogin").and_then(|b| b.as_bool()) == Some(true) {
                             clicked_login = true;
+                        }
+                        if v.get("autoClickedApprove").and_then(|b| b.as_bool()) == Some(true) {
+                            clicked_approve = true;
                         }
                         if v.get("hasMarkers").and_then(|b| b.as_bool()) == Some(true) {
                             let h = v.get("html").and_then(|s| s.as_str()).unwrap_or("");
@@ -848,16 +915,23 @@ pub async fn native_call(
                                 break;
                             }
                         }
-                        if v.get("isOAuthConsent").and_then(|b| b.as_bool()) == Some(true) {
+                        if v.get("isForumLogin").and_then(|b| b.as_bool()) == Some(true) {
                             needs_oauth = true;
                             break;
+                        }
+                        if v.get("isManualOAuth").and_then(|b| b.as_bool()) == Some(true) {
+                            oauth_ticks += 1;
+                            if oauth_ticks >= 3 {
+                                needs_oauth = true;
+                                break;
+                            }
+                        } else {
+                            oauth_ticks = 0;
                         }
                         if v.get("isChallenge").and_then(|b| b.as_bool()) == Some(true) {
                             challenged = true;
                             challenge_ticks += 1;
-                            let has_widget =
-                                v.get("hasWidget").and_then(|b| b.as_bool()) == Some(true);
-                            if has_widget || challenge_ticks >= 12 {
+                            if challenge_ticks >= 28 {
                                 break;
                             }
                         } else {

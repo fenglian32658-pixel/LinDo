@@ -40,9 +40,17 @@ data class AndroidHttpBridgeConfig(
 
 object AndroidWebViewBridgeContract {
     private val forbiddenJsHeaders = setOf(
-        "origin", "referer", "sec-fetch-dest", "sec-fetch-mode", "sec-fetch-site",
-        "cookie", "user-agent"
+        "accept-charset", "accept-encoding", "access-control-request-headers",
+        "access-control-request-method", "connection", "content-length",
+        "cookie", "cookie2", "date", "dnt", "expect", "host", "keep-alive",
+        "origin", "referer", "te", "trailer", "transfer-encoding", "upgrade",
+        "upgrade-insecure-requests", "user-agent", "via"
     )
+
+    private fun isBrowserManagedHeader(lowerName: String): Boolean =
+        lowerName in forbiddenJsHeaders ||
+            lowerName.startsWith("sec-") ||
+            lowerName.startsWith("proxy-")
 
     fun isValidLinuxDoDocumentUrl(url: String?): Boolean {
         val clean = url?.trim().orEmpty()
@@ -100,8 +108,11 @@ object AndroidWebViewBridgeContract {
         hasBrowserSessionCookie: Boolean
     ): Map<String, String> = buildMap {
         rawHeaders.forEach { (k, v) ->
-            val lower = k.lowercase()
-            if (lower !in forbiddenJsHeaders && (lower != "discourse-logged-in" || hasBrowserSessionCookie)) {
+            val lower = k.trim().lowercase()
+            if (lower.isNotEmpty() &&
+                !isBrowserManagedHeader(lower) &&
+                (lower != "discourse-logged-in" || hasBrowserSessionCookie)
+            ) {
                 put(k, v)
             }
         }

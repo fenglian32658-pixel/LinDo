@@ -9,8 +9,11 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import androidx.compose.ui.test.hasScrollToNodeAction
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onLast
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -454,10 +457,10 @@ class CloudflareShieldSimulationInstrumentedTest {
     }
 
     /**
-     * S4（60s 冷却期间自动验证静默跳过并如实提示「验证未生效，请稍后重试」，但用户手动点「站点安全验证」永远可打开！）：
+     * S4（60s 冷却期间自动验证静默跳过并如实提示「验证未生效，请稍后重试」，同时浮出被动「需安全确认」轻胶囊且设置页不再保留主动验证入口，点击胶囊永远可穿透冷却打开验证！）：
      */
     @Test
-    fun s4_during60sCooldown_autoBlockedWithHonestMessage_manualSettingsAlwaysAllowed() {
+    fun s4_during60sCooldown_autoBlockedWithHonestMessage_passiveRecoveryPillAlwaysAllowed() {
         seedLoggedInPrefsAndCookies(initialCf = "sim_cf_s4")
         val modalMint = AtomicBoolean(false)
 
@@ -498,7 +501,7 @@ class CloudflareShieldSimulationInstrumentedTest {
         NetworkPolicyEngine.verifyCoordinator.recordIneffectiveClearance(round)
         assertTrue(NetworkPolicyEngine.verifyCoordinator.hasUnresolvedIneffectiveClearance())
 
-        // 1. 冷却期内前台起飞撞 429 挑战 -> 不弹窗，返回诚实文案「验证未生效，请稍后重试」
+        // 1. 冷却期内前台起飞撞 429 挑战 -> 不自动弹窗，返回诚实文案「验证未生效，请稍后重试」，并浮出被动「需安全确认」轻胶囊
         val modalBeforeAuto = MainActivity.currentModalSessionNonceForTest()
         val boostRef = AtomicReference<String?>(null)
         val boostDone = AtomicBoolean(false)
@@ -510,13 +513,18 @@ class CloudflareShieldSimulationInstrumentedTest {
         composeRule.waitUntil(timeoutMillis = 10_000L) { boostDone.get() }
         assertEquals("验证未生效，请稍后重试", boostRef.get())
         assertEquals("Auto verify must stay suppressed during 60s cooldown", modalBeforeAuto, MainActivity.currentModalSessionNonceForTest())
+        assertTrue("Passive attention flag must surface when blocked by cooldown", NetworkPolicyEngine.verifyAttentionNeeded)
 
-        // 2. 用户主动去设置页点击「站点安全验证」（`showManualVerifyNow`）-> 必须清掉冷却并正常开窗签发新票据！
+        // 2. 设置页不再渲染主动「站点安全验证」入口；用户点击被动「需安全确认」胶囊 -> 必须清掉冷却并正常开窗签发新票据！
         val modalBeforeManual = MainActivity.currentModalSessionNonceForTest()
         composeRule.onNodeWithText("我的").performClick()
         composeRule.waitForIdle()
-        composeRule.onAllNodes(hasScrollToNodeAction()).onLast().performScrollToNode(hasText("站点安全验证"))
-        composeRule.onNodeWithTag("settings_site_verify_row").performClick()
+        composeRule.onAllNodes(hasScrollToNodeAction()).onLast().performScrollToNode(hasText("清理本地缓存"))
+        assertTrue(
+            "Proactive settings_site_verify_row must not exist in Settings",
+            composeRule.onAllNodesWithTag("settings_site_verify_row").fetchSemanticsNodes().isEmpty()
+        )
+        composeRule.onNodeWithText("需安全确认").performClick()
         composeRule.waitUntil(timeoutMillis = 10_000L) {
             MainActivity.currentModalSessionNonceForTest() > modalBeforeManual &&
                 !NetworkRecoveryPolicy.androidVerifying &&
@@ -716,7 +724,7 @@ class CloudflareShieldSimulationInstrumentedTest {
 
     /**
      * 场景 S8（v1.1.19 真机主动刷盾死循环复现回归）：
-     * 当用户在设置点击「站点安全验证」时，`/challenge` 命中的 Cloudflare 强制 WAF 规则即使在已成功签发新有效票据
+     * 当用户通过被动恢复入口（「需安全确认」轻胶囊）打开验证时，`/challenge` 命中的 Cloudflare 强制 WAF 规则即使在已成功签发新有效票据
      * `sim_cf_s8_manual_fresh` 后，重定向回 `GET /challenge` 仍继续返回 403 挑战页（不返回 404），但普通站点接口
      * `/session/csrf.json` 已认可该新票据并返回 200 OK。
      *
@@ -725,7 +733,7 @@ class CloudflareShieldSimulationInstrumentedTest {
      * 2) 挑战提交重定向后通过同源 `/session/csrf.json` XHR 确认新票据有效并立即自动收起完成，绝不无限重刷验证框！
      */
     @Test
-    fun s8_manualVerifyWhenChallengeEndpointReChallenges_completesSingleShotWithoutLoop() {
+    fun s8_passiveVerifyWhenChallengeEndpointReChallenges_completesSingleShotWithoutLoop() {
         seedLoggedInPrefsAndCookies(initialCf = "sim_cf_s8_incumbent")
         val modalMint = AtomicBoolean(false)
 
@@ -764,10 +772,14 @@ class CloudflareShieldSimulationInstrumentedTest {
         hits.clear()
 
         val modalBeforeManual = MainActivity.currentModalSessionNonceForTest()
-        composeRule.onNodeWithText("我的").performClick()
-        composeRule.waitForIdle()
-        composeRule.onAllNodes(hasScrollToNodeAction()).onLast().performScrollToNode(hasText("站点安全验证"))
-        composeRule.onNodeWithTag("settings_site_verify_row").performClick()
+        NetworkPolicyEngine.updateVerifyAttentionNeeded(true)
+        composeRule.runOnUiThread {
+            do_.linux.lindo.ui.PlatformSessionRecovery.verifyPillVisible = true
+        }
+        composeRule.waitUntil(timeoutMillis = 5_000L) {
+            composeRule.onAllNodesWithText("需安全确认").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithText("需安全确认").performClick()
         composeRule.waitUntil(timeoutMillis = 10_000L) {
             MainActivity.currentModalSessionNonceForTest() > modalBeforeManual &&
                 !NetworkRecoveryPolicy.androidVerifying &&
@@ -884,5 +896,390 @@ class CloudflareShieldSimulationInstrumentedTest {
         assertEquals("sim_cf_s9_fresh", readLiveCfClearance())
         assertEquals("sim_rt_s9_ok", readLiveRt())
         assertFalse("Must NOT enter 60s ineffective cooldown", NetworkPolicyEngine.verifyCoordinator.isInCooldown())
+    }
+
+    /**
+     * 场景 S10（同窗二次 `/challenge` 盾牌遮罩保持回归：慢速 VPN 780ms 响应 + `<30ms` DOM 事件 + 900ms `/session/csrf.json` XHR）：
+     * - 首轮 Turnstile 提交跳回 `GET /challenge` 后，模拟蜂窝 VPN 耗时 780ms 才到达 `onPageCommitVisible`，
+     *   且新页面在 `15ms` 内即发出 `interactiveBegin` / 挂载 `#challenge-stage`，同时 `/session/csrf.json` XHR 耗时 900ms 才返回 200 OK；
+     * - 断言：「安全确认已完成，正在恢复…」遮罩一旦盖上，在 XHR 确认完成关窗前绝不提前掀开（零二次露盾、单次闭环）！
+     */
+    @Test
+    fun s10_sameModalSecondaryChallengeWithSlowVpnAndSlowXhr_holdsRecoveryMaskUntilConfirmed() {
+        seedLoggedInPrefsAndCookies(initialCf = "sim_cf_s10_stale")
+        val modalNavCount = java.util.concurrent.atomic.AtomicInteger(0)
+        val postSubmitRedirectStarted = AtomicBoolean(false)
+
+        MainActivity.webViewTestInterceptor = MainActivity.WebViewTestInterceptor { role, req ->
+            val host = req.url?.host.orEmpty()
+            val path = req.url?.path.orEmpty()
+            val method = req.method.orEmpty().uppercase()
+            val liveCf = readLiveCfClearance()
+            hits.add(InterceptedHit(role, method, path, req.url.toString(), liveCf, req.isForMainFrame))
+            if (!host.equals("linux.do", ignoreCase = true)) return@WebViewTestInterceptor empty204()
+            when {
+                path == "/session/csrf.json" && role == MainActivity.WebViewHostRole.INTERACTIVE_MODAL -> {
+                    if (liveCf == "sim_cf_s10_rotated") {
+                        Thread.sleep(900L)
+                        jsonResp(200, "OK", """{"csrf":"sim_csrf_s10_ok"}""")
+                    } else {
+                        challengeResp(403)
+                    }
+                }
+                path == "/session/csrf.json" -> jsonResp(200, "OK", """{"csrf":"sim_csrf_s10_bridge"}""")
+                path == "/site.json" -> jsonResp(200, "OK", """{"categories":[]}""")
+                path == "/session/current.json" -> jsonResp(200, "OK", """{"current_user":{"id":42,"username":"jedilus","name":"jedilus","trust_level":3}}""")
+                path == "/notifications.json" -> jsonResp(200, "OK", """{"notifications":[]}""")
+                path.startsWith("/message-bus/") -> jsonResp(404, "Not Found", "Not Found.")
+                path.startsWith("/challenge") && role == MainActivity.WebViewHostRole.SILENT_VERIFY -> {
+                    // 静默阶段立即触发 interactiveBegin 原位升舱交棒给弹窗
+                    challengeResp(403, interactive = true)
+                }
+                path.startsWith("/challenge") && role == MainActivity.WebViewHostRole.INTERACTIVE_MODAL && req.isForMainFrame -> {
+                    val navIdx = modalNavCount.incrementAndGet()
+                    postSubmitRedirectStarted.set(true)
+                    // 模拟蜂窝 VPN 下 Turnstile 提交重定向回 GET /challenge 耗时 780ms 才返回挑战 HTML，并附带轮换后的新 cf_clearance
+                    mintCfClearanceDelayed("sim_cf_s10_rotated", delayMs = 120L)
+                    Thread.sleep(780L)
+                    val fastSecondaryChallengeHtml = """
+                        <!doctype html><html dir="ltr"><head><title>Just a moment...</title></head>
+                        <body>
+                          <div id="challenge-stage"><div class="cf-turnstile"></div>
+                            <iframe src="https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/g/turnstile/v1"></iframe>
+                          </div>
+                          <script>
+                            window._cf_chl_opt={cType:'managed'};
+                            setTimeout(function(){ window.postMessage('interactiveBegin', '*'); }, 15);
+                          </script>
+                        </body></html>
+                    """.trimIndent()
+                    Log.i("ShieldSimS10", "INTERACTIVE_MODAL /challenge navIdx=$navIdx")
+                    htmlResp(403, "Forbidden", fastSecondaryChallengeHtml, mapOf("cf-mitigated" to "challenge"))
+                }
+                path.contains("/custom-reactions/") && liveCf == "sim_cf_s10_rotated" ->
+                    jsonResp(200, "OK", """{"id":25500001,"reaction_users_count":1}""")
+                path.contains("/custom-reactions/") ->
+                    challengeResp(403)
+                else -> jsonResp(200, "OK", """{"topic_list":{"topics":[]}}""")
+            }
+        }
+
+        launchAndWaitReady()
+        LinDoDiagnosticLogger.clearAllLogs()
+        hits.clear()
+
+        // 驱动交棒弹窗内的首轮 Turnstile 自动提交重定向
+        val reqDone = AtomicBoolean(false)
+        val reqRes = AtomicReference<Pair<Int, String>?>(null)
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                reqRes.set(
+                    UserApiKeyAuthManager.webViewHttpExecutor!!.invoke(
+                        "https://linux.do/discourse-reactions/posts/25500001/custom-reactions/heart/toggle.json",
+                        "PUT",
+                        null,
+                        mapOf("Accept" to "application/json", "X-Requested-With" to "XMLHttpRequest")
+                    )
+                )
+            } finally {
+                reqDone.set(true)
+            }
+        }
+
+        // 等待交棒弹窗打开，然后在弹窗内模拟用户点击完第 1 个盾触发单次跳转回 /challenge
+        MainActivity.postChallengeMaskDropCountForTest = 0
+        composeRule.waitUntil(timeoutMillis = 8_000L) { NetworkRecoveryPolicy.androidVerifying }
+
+        // 等待请求闭环或验证期间持续采样「安全确认已完成，正在恢复…」遮罩状态
+        var sawConfirmMask = false
+        val deadline = System.currentTimeMillis() + 20_000L
+        var triggeredDialogNav = false
+        while (!reqDone.get() && System.currentTimeMillis() < deadline) {
+            if (NetworkRecoveryPolicy.androidVerifying && !triggeredDialogNav) {
+                // 查找进程内所有 Window 的顶层可见验证 WebView 触发单次首轮提交重定向
+                mainHandler.post {
+                    if (triggeredDialogNav) return@post
+                    runCatching {
+                        val wmgClass = Class.forName("android.view.WindowManagerGlobal")
+                        val wmg = wmgClass.getMethod("getInstance").invoke(null)
+                        @Suppress("UNCHECKED_CAST")
+                        val views = wmgClass.getMethod("getViewRootNames").let { _ ->
+                            val f = wmgClass.getDeclaredField("mViews").apply { isAccessible = true }
+                            f.get(wmg) as? List<android.view.View>
+                        }.orEmpty()
+                        fun findDialogWv(v: android.view.View): android.webkit.WebView? {
+                            if (v is android.webkit.WebView && v.url?.contains("/challenge") == true && v.alpha > 0.5f) return v
+                            if (v is android.view.ViewGroup) {
+                                for (i in 0 until v.childCount) {
+                                    findDialogWv(v.getChildAt(i))?.let { return it }
+                                }
+                            }
+                            return null
+                        }
+                        for (root in views) {
+                            val wv = findDialogWv(root)
+                            if (wv != null && !postSubmitRedirectStarted.get()) {
+                                triggeredDialogNav = true
+                                wv.evaluateJavascript("window.location.replace('https://linux.do/challenge');", null)
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            if (postSubmitRedirectStarted.get() && NetworkRecoveryPolicy.androidVerifying) {
+                val maskVisibleNow = runCatching {
+                    composeRule.onAllNodes(
+                        hasTestTag("verify_modal_recovery_mask").or(hasText("安全确认已完成，正在恢复", substring = true)),
+                        useUnmergedTree = true
+                    ).fetchSemanticsNodes().isNotEmpty()
+                }.getOrDefault(false)
+                if (maskVisibleNow) {
+                    sawConfirmMask = true
+                }
+            }
+            Thread.sleep(60L)
+        }
+
+        assertTrue("Expected request to complete within budget", reqDone.get())
+        assertEquals("Expected PUT reaction 200 OK after XHR confirmation", 200, reqRes.get()?.first)
+        assertEquals("sim_cf_s10_rotated", readLiveCfClearance())
+        assertTrue("Expected post-Turnstile redirect to occur in modal", postSubmitRedirectStarted.get())
+        assertTrue("Expected recovery confirmation mask to be displayed during post-submit redirect", sawConfirmMask)
+        assertEquals(
+            "Confirmation mask MUST NOT drop even for a single frame (<50ms / 240ms / 800ms / 1200ms) while /session/csrf.json XHR is confirming rotated cf_clearance",
+            0,
+            MainActivity.postChallengeMaskDropCountForTest
+        )
+        assertEquals("Modal should only navigate back to /challenge once (zero double-shield loop)", 1, modalNavCount.get())
+    }
+
+    /**
+     * 场景 S11（裸 `/challenge` 404 零票防假通过 + 自动回退 `https://linux.do/` 闭环回归）：
+     * - 旧票据已被 403 证伪后打开验证，`/challenge` 返回不含 `cf_clearance` 且不含 `<meta name="csrf-token">` 的裸 404，
+     *   同时同源 `/session/csrf.json` XHR 仍返回 403 挑战；
+     * - 断言：绝不盲目零票判 Passed，而是自动单次回退至 `https://linux.do/` 触发真实 Turnstile 签发 `sim_cf_s11_main_fresh` 后完成！
+     */
+    @Test
+    fun s11_bareOrigin404WithoutClearanceWhenCsrfChallenged_fallsBackToMainSiteAndRotates() {
+        seedLoggedInPrefsAndCookies(initialCf = "sim_cf_s11_stale")
+        val challengePhaseArmed = AtomicBoolean(false)
+        val mainSiteChallengeServed = AtomicBoolean(false)
+
+        MainActivity.webViewTestInterceptor = MainActivity.WebViewTestInterceptor { role, req ->
+            val host = req.url?.host.orEmpty()
+            val path = req.url?.path.orEmpty()
+            val method = req.method.orEmpty().uppercase()
+            val liveCf = readLiveCfClearance()
+            hits.add(InterceptedHit(role, method, path, req.url.toString(), liveCf, req.isForMainFrame))
+            if (!host.equals("linux.do", ignoreCase = true)) return@WebViewTestInterceptor empty204()
+            when {
+                path == "/session/csrf.json" -> {
+                    if (!challengePhaseArmed.get() || liveCf == "sim_cf_s11_main_fresh") {
+                        jsonResp(200, "OK", """{"csrf":"sim_csrf_s11_ok"}""")
+                    } else {
+                        challengeResp(403)
+                    }
+                }
+                path == "/site.json" -> jsonResp(200, "OK", """{"categories":[]}""")
+                path == "/session/current.json" -> jsonResp(200, "OK", """{"current_user":{"id":42,"username":"jedilus","name":"jedilus","trust_level":3}}""")
+                path == "/notifications.json" -> jsonResp(200, "OK", """{"notifications":[]}""")
+                path.startsWith("/message-bus/") -> jsonResp(404, "Not Found", "Not Found.")
+                path.startsWith("/challenge") && role == MainActivity.WebViewHostRole.INTERACTIVE_MODAL -> {
+                    // 无 meta csrf 且未签发新票据的裸 404
+                    htmlResp(404, "Not Found", """<!doctype html><html><head><title>404 Not Found</title></head><body><div class="page-not-found">Not Found</div></body></html>""")
+                }
+                (path == "/" || path.isEmpty()) && role == MainActivity.WebViewHostRole.INTERACTIVE_MODAL && req.isForMainFrame -> {
+                    if (liveCf == "sim_cf_s11_main_fresh") {
+                        htmlResp(
+                            200,
+                            "OK",
+                            """<!doctype html><html><head><meta name="csrf-token" content="sim_csrf_s11_home"><title>LINUX DO</title></head><body><div id="d-splash"></div><header class="d-header"></header></body></html>"""
+                        )
+                    } else {
+                        if (mainSiteChallengeServed.compareAndSet(false, true)) {
+                            mintCfClearanceDelayed("sim_cf_s11_main_fresh", delayMs = 180L)
+                        }
+                        val autoMainRedirectHtml = """
+                            <!doctype html><html dir="ltr"><head><title>Just a moment...</title></head>
+                            <body><div id="challenge-stage"><div class="cf-turnstile"></div></div>
+                            <script>
+                              window._cf_chl_opt={cType:'managed'};
+                              setTimeout(function(){ window.postMessage('interactiveBegin', '*'); }, 30);
+                              setTimeout(function(){ window.location.replace('https://linux.do/'); }, 300);
+                            </script></body></html>
+                        """.trimIndent()
+                        htmlResp(403, "Forbidden", autoMainRedirectHtml, mapOf("cf-mitigated" to "challenge"))
+                    }
+                }
+                else -> jsonResp(200, "OK", """{"topic_list":{"topics":[]}}""")
+            }
+        }
+
+        launchAndWaitReady()
+        challengePhaseArmed.set(true)
+        CfClearanceAuthority.noteChallenged("sim_cf_s11_stale")
+        hits.clear()
+
+        val beforeModal = MainActivity.currentModalSessionNonceForTest()
+        PlatformSessionRecovery.onExpandVerifyPill?.let { expand -> mainHandler.post { expand() } }
+        composeRule.waitUntil(timeoutMillis = 12_000L) {
+            MainActivity.currentModalSessionNonceForTest() > beforeModal &&
+                !NetworkRecoveryPolicy.androidVerifying &&
+                readLiveCfClearance() == "sim_cf_s11_main_fresh"
+        }
+        assertTrue("Expected fallback to https://linux.do/ main site when bare /challenge 404 had challenged CSRF", mainSiteChallengeServed.get())
+        assertEquals("sim_cf_s11_main_fresh", readLiveCfClearance())
+    }
+
+    /**
+     * 场景 S12（回帖 A 过盾 + 铸造 `_rt` -> 数秒内点「去验证」免删健康新票 -> 紧接着回帖 B 遇突发 `429 [cf-mitigated: challenge]` 退让成功全链路回归）：
+     * 1) 回复帖子 A 撞 403 盾 -> 升舱单次过盾拿到 `sim_cf_s12_fresh` + 铸造 `sim_rt_s12_ok` -> 重放 `POST /posts.json` 200 OK；
+     * 2) 2s 内点击「去验证」 -> 正常开窗（零静默死锁）且保留刚旋转的 `sim_cf_s12_fresh`，经 `/session/csrf.json` 200 OK 实测确认后瞬间完成（零二次刷盾）；
+     * 3) 随后立即回复帖子 B，首个请求遭遇突发 `429 [cf-mitigated: challenge]` -> `Cf429AdaptiveClassifier` 短退避重试成功 200 OK，绝不清空健康 `sim_cf_s12_fresh`、绝不重弹验证窗！
+     */
+    @Test
+    fun s12_replyTopicAThenImmediateGoVerifyAndTopicBBurst429_preservesClearanceZeroSecondVerify() {
+        seedLoggedInPrefsAndCookies(initialCf = "sim_cf_s12_stale")
+        val challengePhaseArmed = AtomicBoolean(false)
+        val topicBPhaseArmed = AtomicBoolean(false)
+        val topicAChallengeStarted = AtomicBoolean(false)
+        val topicBFirst429Injected = AtomicBoolean(false)
+        val topicBRefererSeen = AtomicReference<String>("")
+        val extraTurnstileRenderedAfterRotation = AtomicBoolean(false)
+        val mockFingerprintPluginJs = """
+            // initializers/fingerprint
+            (function() {
+              var fpMod = (function(e){e.load=function(){return Promise.resolve({get:function(){return Promise.resolve({visitorId:'v_sim_12',version:'4.2.0',components:{platform:{value:'Android'}}});}});};Object.defineProperty(e,"__esModule",{value:!0}),e})({});
+              function L(u, o) { return fetch(u, o); }
+              L("/fingerprint/sim_report",{type:"POST",data:{visitor_id:"v_sim_12",version:"4.2.0",data:"{}"}});
+            })();
+        """.trimIndent()
+        val mockHomeHtml = """
+            <!doctype html><html><head><meta name="csrf-token" content="sim_csrf_s12_home">
+            <script defer src="/assets/plugins/discourse-fingerprint-sim12.digested.js" data-official="false"></script>
+            </head><body><div id="d-splash"></div></body></html>
+        """.trimIndent()
+
+        fun readLiveRt(): String? = runCatching {
+            val raw = CookieManager.getInstance().getCookie("https://linux.do").orEmpty()
+            raw.split(';').map { it.trim() }.firstOrNull { it.startsWith("_rt=") }?.substringAfter('=')
+        }.getOrNull()
+
+        MainActivity.webViewTestInterceptor = MainActivity.WebViewTestInterceptor { role, req ->
+            val host = req.url?.host.orEmpty()
+            val path = req.url?.path.orEmpty()
+            val method = req.method.orEmpty().uppercase()
+            val liveCf = readLiveCfClearance()
+            val liveRt = readLiveRt()
+            hits.add(InterceptedHit(role, method, path, req.url.toString(), liveCf, req.isForMainFrame))
+            if (!host.equals("linux.do", ignoreCase = true)) return@WebViewTestInterceptor empty204()
+            when {
+                path == "/" && req.url?.query?.contains("__lindo_session_bootstrap") == true -> {
+                    if (liveCf == "sim_cf_s12_fresh") htmlResp(200, "OK", mockHomeHtml)
+                    else challengeResp(403)
+                }
+                path == "/assets/plugins/discourse-fingerprint-sim12.digested.js" ->
+                    WebResourceResponse(
+                        "application/javascript",
+                        "utf-8",
+                        200,
+                        "OK",
+                        mapOf("Cache-Control" to "public, max-age=31536000"),
+                        ByteArrayInputStream(mockFingerprintPluginJs.toByteArray(Charsets.UTF_8))
+                    )
+                path == "/fingerprint/sim_report" && method == "POST" && liveCf == "sim_cf_s12_fresh" -> {
+                    CookieManager.getInstance().setCookie("https://linux.do", "_rt=sim_rt_s12_ok; Path=/; Secure; HttpOnly; SameSite=Lax")
+                    CookieManager.getInstance().flush()
+                    jsonResp(200, "OK", """{"success":"OK"}""")
+                }
+                path == "/session/csrf.json" -> {
+                    if (!challengePhaseArmed.get() || liveCf == "sim_cf_s12_fresh") {
+                        jsonResp(200, "OK", """{"csrf":"sim_csrf_s12_ok"}""")
+                    } else {
+                        challengeResp(403)
+                    }
+                }
+                path == "/site.json" -> jsonResp(200, "OK", """{"categories":[]}""")
+                path == "/session/current.json" -> jsonResp(200, "OK", """{"current_user":{"id":42,"username":"jedilus","name":"jedilus","trust_level":3}}""")
+                path == "/notifications.json" -> jsonResp(200, "OK", """{"notifications":[]}""")
+                path.startsWith("/message-bus/") -> jsonResp(404, "Not Found", "Not Found.")
+                path.startsWith("/challenge") && (role == MainActivity.WebViewHostRole.SILENT_VERIFY || role == MainActivity.WebViewHostRole.INTERACTIVE_MODAL) -> {
+                    if (liveCf == "sim_cf_s12_fresh") {
+                        // 携带刚旋转的有效新票据访问 /challenge 时直接返回裸 404（不弹二盾）
+                        htmlResp(404, "Not Found", """<!doctype html><html><head><title>404 Not Found</title></head><body><div class="page-not-found">Not Found</div></body></html>""")
+                    } else {
+                        if (topicAChallengeStarted.get()) {
+                            extraTurnstileRenderedAfterRotation.set(true)
+                        }
+                        if (topicAChallengeStarted.compareAndSet(false, true)) {
+                            mintCfClearanceDelayed("sim_cf_s12_fresh", delayMs = 180L)
+                        }
+                        challengeResp(403, interactive = true, autoSubmitAfterMs = 300L)
+                    }
+                }
+                path == "/posts.json" && method == "POST" -> {
+                    if (liveCf == "sim_cf_s12_fresh" && liveRt == "sim_rt_s12_ok") {
+                        val ref = req.requestHeaders?.entries?.firstOrNull { it.key.equals("Referer", true) }?.value.orEmpty()
+                        if (topicBPhaseArmed.get()) {
+                            topicBRefererSeen.set(ref)
+                        }
+                        if (topicBPhaseArmed.get() && topicBFirst429Injected.compareAndSet(false, true)) {
+                            challengeResp(429)
+                        } else {
+                            jsonResp(200, "OK", """{"id":99002,"post_number":3,"cooked":"<p>ok</p>"}""")
+                        }
+                    } else {
+                        challengeResp(403)
+                    }
+                }
+                else -> jsonResp(200, "OK", """{"topic_list":{"topics":[]}}""")
+            }
+        }
+
+        launchAndWaitReady()
+        challengePhaseArmed.set(true)
+        LinDoDiagnosticLogger.clearAllLogs()
+        hits.clear()
+
+        // Step 1: 回复帖子 A -> 单次过盾 + 铸造 _rt + 重放 200 OK
+        val resA = executeViaBridgeSync(
+            url = "https://linux.do/posts.json",
+            method = "POST",
+            formParams = mapOf("topic_id" to "1001", "raw" to "回复第一个帖子"),
+            headers = mapOf("Referer" to "https://linux.do/t/1001")
+        )
+        assertEquals(200, resA?.first)
+        assertEquals("sim_cf_s12_fresh", readLiveCfClearance())
+        assertEquals("sim_rt_s12_ok", readLiveRt())
+
+        // Step 2: 2s 内点击「去验证」 -> 正常开窗但不预删刚签发的 sim_cf_s12_fresh，经 /session/csrf.json 200 OK 瞬间完成且零二次弹盾
+        extraTurnstileRenderedAfterRotation.set(false)
+        val beforeGoVerify = MainActivity.currentModalSessionNonceForTest()
+        PlatformSessionRecovery.onExpandVerifyPill?.let { expand -> mainHandler.post { expand() } }
+        composeRule.waitUntil(timeoutMillis = 10_000L) {
+            MainActivity.currentModalSessionNonceForTest() > beforeGoVerify &&
+                !NetworkRecoveryPolicy.androidVerifying &&
+                !NetworkPolicyEngine.verifyCoordinator.isActive()
+        }
+        assertFalse("Freshly rotated cf_clearance must NOT be deleted on immediate 去验证 causing a 2nd Turnstile", extraTurnstileRenderedAfterRotation.get())
+        assertEquals("sim_cf_s12_fresh", readLiveCfClearance())
+        assertTrue(CfClearanceAuthority.hasHealthyIncumbent())
+
+        // Step 3: 紧接着去回复帖子 B，首包遇突发 429 [cf-mitigated: challenge] -> Cf429AdaptiveClassifier 短退避重试 200 OK，零弹窗、零清票据！
+        topicBPhaseArmed.set(true)
+        val modalBeforeTopicB = MainActivity.currentModalSessionNonceForTest()
+        val resB = executeViaBridgeSync(
+            url = "https://linux.do/posts.json",
+            method = "POST",
+            formParams = mapOf("topic_id" to "1002", "raw" to "紧接着回复第二个帖子"),
+            headers = mapOf("Referer" to "https://linux.do/t/1002")
+        )
+        assertEquals("Expected Topic B reply 200 OK after burst 429 short backoff, got ${resB?.first}", 200, resB?.first)
+        assertTrue("Expected burst 429 to have been injected once on Topic B", topicBFirst429Injected.get())
+        assertEquals("https://linux.do/t/1002", topicBRefererSeen.get())
+        assertEquals("Burst 429 with healthy cf_clearance must open 0 modals", modalBeforeTopicB, MainActivity.currentModalSessionNonceForTest())
+        assertEquals("sim_cf_s12_fresh", readLiveCfClearance())
+        assertTrue("Healthy cf_clearance must remain intact after burst 429 recovery", CfClearanceAuthority.hasHealthyIncumbent())
     }
 }

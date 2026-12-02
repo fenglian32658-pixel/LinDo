@@ -1,6 +1,9 @@
 package do_.linux.lindo
 
+import do_.linux.lindo.core.connect.ConnectDomProbeContract
 import do_.linux.lindo.core.connect.ConnectMetricKind
+import do_.linux.lindo.core.connect.ConnectProfileBaselineSummary
+import do_.linux.lindo.core.connect.ConnectReportCache
 import do_.linux.lindo.core.connect.ConnectStatsParser
 import do_.linux.lindo.core.network.CookieSentinel
 import do_.linux.lindo.core.network.LinuxDoRepository
@@ -22,8 +25,11 @@ class Wave1ParityRegressionTest {
 
     @BeforeTest
     fun setUp() {
+        UserApiKeyAuthManager.webViewConnectHtmlFetcher = null
         UserApiKeyAuthManager.webViewHttpExecutor = null
         UserApiKeyAuthManager.requireBrowserTransportOnly = false
+        ConnectReportCache.onPersist = null
+        ConnectReportCache.clearAll()
         UserApiKeyAuthManager.logout()
         CookieSentinel.clearAll()
         LinuxDoRepository.clearUserSessionCaches()
@@ -35,8 +41,11 @@ class Wave1ParityRegressionTest {
 
     @AfterTest
     fun tearDown() {
+        UserApiKeyAuthManager.webViewConnectHtmlFetcher = null
         UserApiKeyAuthManager.webViewHttpExecutor = null
         UserApiKeyAuthManager.requireBrowserTransportOnly = false
+        ConnectReportCache.onPersist = null
+        ConnectReportCache.clearAll()
         UserApiKeyAuthManager.logout()
         CookieSentinel.clearAll()
         LinuxDoRepository.clearUserSessionCaches()
@@ -266,5 +275,124 @@ class Wave1ParityRegressionTest {
         assertFalse(isFakeOrTunIpv4String("172.18.0.1"))
         assertFalse(isFakeOrTunIpv4String("172.20.0.1"))
         assertTrue(isFakeOrTunIpv4String("198.18.1.1"))
+    }
+
+    @Test
+    fun connectTopLevelLoaderEmptyStateVetoCardsAndPerAccountCacheNeverRegressToCumulative() = runTest {
+        // 1. Unauthenticated login card with `.card-title` + `/login` link must NEVER be treated as valid Connect data
+        val unauthedLoginHtml = """
+            <div class="card">
+              <h2 class="card-title">LINUX DO Connect</h2>
+              <p>请使用社区账号登录以查看信任等级数据</p>
+              <a href="/login" class="btn">使用 LINUX DO 登录</a>
+            </div>
+        """.trimIndent()
+        kotlin.test.assertNull(ConnectStatsParser.parseConnectHtml(unauthedLoginHtml))
+
+        val probeJs = ConnectDomProbeContract.buildConnectProbeScript(allowClickLogin = true, allowClickApprove = true)
+        assertTrue(probeJs.contains(".card.empty-state"))
+        assertTrue(probeJs.contains("!loginEl && !loginForm"))
+        assertTrue(probeJs.contains("/oauth2/approve/"))
+
+        // 2. `.tl3-veto-item` front/back flip-card compliance parsing
+        val vetoHtml = """
+            <div class="card">
+              <h2 class="card-title">信任级别 3 的要求</h2>
+              <span class="badge badge-danger">不符合</span>
+              <div class="tl3-ring"><span class="tl3-ring-label">访问天数</span><div class="tl3-ring-circle met" style="--val: 62; --max: 50;"></div></div>
+              <div class="tl3-veto-item">
+                <div class="tl3-veto-front"><span class="tl3-veto-label">被禁言</span><span class="tl3-veto-desc">过去 6 个月</span><span class="tl3-veto-value">0</span></div>
+                <div class="tl3-veto-back"><span class="tl3-veto-label">被禁言</span><span class="tl3-veto-desc">过去 6 个月</span><span class="tl3-veto-value">9</span></div>
+              </div>
+              <div class="tl3-veto-item unmet">
+                <div class="tl3-veto-front"><span class="tl3-veto-label">被封禁</span><span class="tl3-veto-desc">过去 6 个月</span><span class="tl3-veto-value">0</span></div>
+                <div class="tl3-veto-back"><span class="tl3-veto-label">被封禁</span><span class="tl3-veto-desc">过去 6 个月</span><span class="tl3-veto-value">2</span></div>
+              </div>
+            </div>
+        """.trimIndent()
+        val vetoReport = assertNotNull(ConnectStatsParser.parseConnectHtml(vetoHtml))
+        assertTrue(vetoReport.isLiveConnectData)
+        assertEquals(0, vetoReport.metrics.first { it.label == "被禁言" }.currentValue)
+        assertTrue(vetoReport.metrics.first { it.label == "被禁言" }.isMet)
+        assertEquals(2, vetoReport.metrics.first { it.label == "被封禁" }.currentValue)
+        assertFalse(vetoReport.metrics.first { it.label == "被封禁" }.isMet)
+
+        // 3. `div.card.empty-state` for Lv.1 user produces real Lv.1 -> Lv.2 promotion requirement bars
+        val emptyStateHtml = """
+            <div class="dash-body">
+              <div class="card empty-state">
+                <h2 class="card-title">信任级别 3 的要求</h2>
+                <p>当前 1 级，达到 2 级可查看 3 级进度详情。</p>
+                <p>继续参与社区，解锁更多功能！</p>
+              </div>
+            </div>
+        """.trimIndent()
+        val lv1Summary = ConnectProfileBaselineSummary(
+            trustLevel = 1,
+            daysVisited = 16,
+            topicsEntered = 25,
+            postsReadCount = 120,
+            postCount = 2,
+            likesGiven = 3,
+            likesReceived = 1,
+            timeReadSeconds = 4200
+        )
+        val lv1Report = assertNotNull(ConnectStatsParser.parseConnectHtml(emptyStateHtml, lv1Summary))
+        assertTrue(lv1Report.isLiveConnectData)
+        assertEquals("Lv.1 → Lv.2 晋升进度", lv1Report.statusBadgeText)
+        assertFalse(lv1Report.isQualified) // postCount 2 < 3
+        assertEquals(16, lv1Report.metrics.first { it.label == "访问天数" }.currentValue)
+        assertEquals(3, lv1Report.metrics.first { it.label == "发表回复" }.targetValue)
+
+        // 4. Top-level `webViewConnectHtmlFetcher` bypasses cross-origin `webViewHttpExecutor` CORS failure & caches per user
+        var persistedJson: String? = null
+        ConnectReportCache.onPersist = { persistedJson = it }
+        UserApiKeyAuthManager.onSessionAuthenticated(
+            profile = do_.linux.lindo.core.network.AuthenticatedUserProfile(
+                userId = 1,
+                username = "alice",
+                displayName = "Alice",
+                trustLevel = 3
+            ),
+            rawCookies = "_t=tok_alice"
+        )
+        UserApiKeyAuthManager.requireBrowserTransportOnly = true
+        // Simulate cross-origin `fetch("https://connect.linux.do/")` failing with null (CORS blocked in apiWebView)
+        UserApiKeyAuthManager.webViewHttpExecutor = { url, _, _, _ ->
+            when {
+                url.contains("connect.linux.do") -> null
+                url.contains("/u/alice.json") -> 200 to """{"user":{"id":1,"username":"alice","trust_level":3}}"""
+                url.contains("/u/alice/summary.json") -> 200 to """{"user_summary":{"days_visited":300,"posts_read_count":9999}}"""
+                else -> 404 to "{}"
+            }
+        }
+        var shouldTopLevelSucceed = true
+        UserApiKeyAuthManager.webViewConnectHtmlFetcher = { _ ->
+            if (shouldTopLevelSucceed) vetoHtml else null
+        }
+
+        val liveFetched = LinuxDoRepository.fetchConnectTrustLevelReport()
+        assertTrue(liveFetched.isLiveConnectData)
+        assertEquals(62, liveFetched.daysVisited)
+        assertNotNull(persistedJson)
+
+        // Simulate transient top-level probe failure: must retain Alice's cached 100-day Connect report instead of regressing to 300-day cumulative stats!
+        shouldTopLevelSucceed = false
+        val retainedLive = LinuxDoRepository.fetchConnectTrustLevelReport()
+        assertTrue(retainedLive.isLiveConnectData)
+        assertEquals(62, retainedLive.daysVisited)
+
+        // Switching to Bob (who has no Connect cache yet) must NOT leak Alice's Connect cache!
+        UserApiKeyAuthManager.onSessionAuthenticated(
+            profile = do_.linux.lindo.core.network.AuthenticatedUserProfile(
+                userId = 2,
+                username = "bob",
+                displayName = "Bob",
+                trustLevel = 2
+            ),
+            rawCookies = "_t=tok_bob"
+        )
+        kotlin.test.assertNull(ConnectReportCache.get("bob"))
+        assertNotNull(ConnectReportCache.get("alice"))
     }
 }

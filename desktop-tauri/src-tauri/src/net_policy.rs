@@ -158,7 +158,7 @@ pub fn evaluate_force_refresh_decision(
     had_challenged_before_verify: bool,
     stale_purged_once: bool,
     clean_ip_csrf_200_ok: bool,
-    is_silent_or_proactive: bool,
+    _is_silent_or_proactive: bool,
 ) -> ForceRefreshOutcomeDecision {
     match ticket_outcome {
         VerifyTicketOutcome::Rotated => ForceRefreshOutcomeDecision::PassRotated,
@@ -179,16 +179,10 @@ pub fn evaluate_force_refresh_decision(
         VerifyTicketOutcome::Absent => {
             if had_challenged_before_verify && !stale_purged_once {
                 ForceRefreshOutcomeDecision::PurgeOnceAndNavigate
-            } else if effective_force_refresh {
-                if clean_ip_csrf_200_ok {
-                    ForceRefreshOutcomeDecision::PassCleanIpNoCookie
-                } else {
-                    ForceRefreshOutcomeDecision::FailNoLoop
-                }
-            } else if is_silent_or_proactive && !stale_purged_once {
-                ForceRefreshOutcomeDecision::FailNoLoop
-            } else {
+            } else if clean_ip_csrf_200_ok {
                 ForceRefreshOutcomeDecision::PassCleanIpNoCookie
+            } else {
+                ForceRefreshOutcomeDecision::FailNoLoop
             }
         }
     }
@@ -200,6 +194,8 @@ pub struct CfClearanceAuthority {
     pub last_challenged: Option<String>,
     pub updated_at_ms: u64,
     pub total_rotations: u32,
+    last_verify_rotated_value: Option<String>,
+    last_verify_rotated_at_ms: u64,
 }
 
 impl CfClearanceAuthority {
@@ -257,6 +253,52 @@ impl CfClearanceAuthority {
         }
     }
 
+    /// Records a `cf_clearance` that was genuinely rotated during an active verification session
+    /// (distinguished from cold-boot cookie seeding) so reactive "去验证" taps within 30s of
+    /// rotation can test `/challenge` + `/session/csrf.json` without preemptively deleting the
+    /// brand-new ticket and forcing a duplicate Turnstile solve.
+    pub fn note_verify_rotated(&mut self, value: &str, now_ms: u64) {
+        let trimmed = value.trim();
+        if trimmed.is_empty() || self.is_challenged(trimmed) {
+            return;
+        }
+        self.last_verify_rotated_value = Some(trimmed.to_string());
+        self.last_verify_rotated_at_ms = now_ms;
+        self.confirm_healthy(trimmed, now_ms);
+    }
+
+    pub fn is_freshly_rotated_within(&self, value: &str, max_age_ms: u64, now_ms: u64) -> bool {
+        let trimmed = value.trim();
+        if trimmed.is_empty() || self.is_challenged(trimmed) {
+            return false;
+        }
+        let Some(ref rotated) = self.last_verify_rotated_value else {
+            return false;
+        };
+        if trimmed != rotated || self.last_verify_rotated_at_ms == 0 {
+            return false;
+        }
+        now_ms.saturating_sub(self.last_verify_rotated_at_ms) <= max_age_ms
+    }
+
+    pub fn select_rotated_verify_candidate<'a>(
+        &self,
+        observed_cfs: &'a [String],
+        baseline_cfs: &std::collections::HashSet<String>,
+        failed_cfs: &std::collections::HashSet<String>,
+    ) -> Option<&'a str> {
+        observed_cfs
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| {
+                !s.is_empty()
+                    && !baseline_cfs.contains(*s)
+                    && !failed_cfs.contains(*s)
+                    && !self.is_challenged(s)
+            })
+            .last()
+    }
+
     pub fn note_challenged(&mut self, carried_value: Option<&str>) {
         let target = carried_value
             .map(|s| s.trim())
@@ -267,6 +309,10 @@ impl CfClearanceAuthority {
             if self.incumbent.as_deref() == Some(dead.as_str()) {
                 self.incumbent = None;
             }
+            if self.last_verify_rotated_value.as_deref() == Some(dead.as_str()) {
+                self.last_verify_rotated_value = None;
+                self.last_verify_rotated_at_ms = 0;
+            }
             self.last_challenged = Some(dead);
         }
     }
@@ -275,6 +321,8 @@ impl CfClearanceAuthority {
         self.incumbent = None;
         self.last_challenged = None;
         self.updated_at_ms = 0;
+        self.last_verify_rotated_value = None;
+        self.last_verify_rotated_at_ms = 0;
     }
 
     pub fn mark_rotation_open(&mut self) {
@@ -525,6 +573,167 @@ impl Cf429AdaptiveClassifier {
     pub fn reset(&mut self) {
         self.consecutive_hits = 0;
         self.last_hit_at = None;
+    }
+}
+
+/// Holds the post-Turnstile confirmation mask across macOS/Windows/Linux when `/challenge`
+/// re-renders a secondary challenge page after Turnstile form submission (`post_challenge_navs >= 1`)
+/// while the WebView cookie store flushes the rotated `cf_clearance` or `/session/csrf.json` XHR settles.
+pub fn should_hold_post_challenge_confirm_mask(
+    post_challenge_navs: u32,
+    elapsed_since_nav_ms: u64,
+    document_ready: bool,
+    elapsed_since_doc_ready_ms: u64,
+    has_unfailed_rotated_candidate: bool,
+) -> bool {
+    if post_challenge_navs < 1 {
+        return false;
+    }
+    if elapsed_since_nav_ms >= 4_500 {
+        return false;
+    }
+    if !document_ready {
+        return true;
+    }
+    if elapsed_since_doc_ready_ms < 650 {
+        return true;
+    }
+    has_unfailed_rotated_candidate
+}
+
+/// Returns `(should_continue_waiting, should_clear_expected_nonce)` for in-window navigation
+/// transitions (`navigate("https://linux.do/challenge")` or `navigate("https://linux.do/")`).
+/// Crucially, this MUST NOT be bypassed when `native_origin_404` is true, because on Windows
+/// WebView2 and Linux WebKitGTK `status.origin404` is read from the still-mounted old `/challenge`
+/// 404 DOM until the new navigation commits.
+pub fn evaluate_leaving_nonce_guard(
+    expected_nonce: &str,
+    observed_leaving_nonce: Option<&str>,
+    probe_present: bool,
+    elapsed_ms: u64,
+    max_hold_ms: u64,
+) -> (bool, bool) {
+    if expected_nonce.is_empty() || elapsed_ms >= max_hold_ms {
+        return (false, true);
+    }
+    let cur = observed_leaving_nonce.unwrap_or("");
+    if !cur.is_empty() && cur == expected_nonce {
+        (true, false)
+    } else if probe_present {
+        (false, true)
+    } else {
+        (false, false)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DiscourseRtBootstrapState {
+    pub last_attempt_at_ms: u64,
+    pub last_success_at_ms: u64,
+    pub last_success_token: String,
+    pub failure_streak: u32,
+    pub force_fresh_plugin: bool,
+    pub last_matched_plugin_url: Option<String>,
+}
+
+impl DiscourseRtBootstrapState {
+    pub const SUCCESS_TTL_MS: u64 = 6 * 3600 * 1000;
+    pub const FORCE_RECOVER_MIN_AGE_MS: u64 = 5 * 60 * 1000;
+    pub const MIN_ATTEMPT_SPACING_MS: u64 = 3_000;
+    pub const BASE_FAILURE_COOLDOWN_MS: u64 = 45_000;
+    pub const MAX_FAILURE_COOLDOWN_MS: u64 = 15 * 60 * 1000;
+
+    pub fn effective_failure_cooldown_ms(&self) -> u64 {
+        if self.failure_streak == 0 {
+            return 0;
+        }
+        let shift = (self.failure_streak - 1).min(5);
+        (Self::BASE_FAILURE_COOLDOWN_MS << shift).min(Self::MAX_FAILURE_COOLDOWN_MS)
+    }
+
+    pub fn should_run(
+        &mut self,
+        now_ms: u64,
+        is_authorized: bool,
+        current_token: Option<&str>,
+        has_rt_cookie: bool,
+        force: bool,
+    ) -> bool {
+        let clean_token = current_token.map(|s| s.trim()).unwrap_or("");
+        if !is_authorized || clean_token.is_empty() || clean_token == "demo_session_token" {
+            return false;
+        }
+        let token_changed =
+            !self.last_success_token.is_empty() && self.last_success_token != clean_token;
+        if token_changed {
+            self.last_success_at_ms = 0;
+            self.failure_streak = 0;
+        }
+        if force {
+            if !has_rt_cookie
+                || token_changed
+                || self.failure_streak > 0
+                || self.last_success_at_ms == 0
+            {
+                return true;
+            }
+            return now_ms.saturating_sub(self.last_success_at_ms) >= Self::FORCE_RECOVER_MIN_AGE_MS;
+        }
+        if self.last_attempt_at_ms > 0
+            && now_ms.saturating_sub(self.last_attempt_at_ms) < Self::MIN_ATTEMPT_SPACING_MS
+        {
+            return false;
+        }
+        if self.failure_streak > 0
+            && self.last_attempt_at_ms > 0
+            && now_ms.saturating_sub(self.last_attempt_at_ms) < self.effective_failure_cooldown_ms()
+        {
+            return false;
+        }
+        if !has_rt_cookie {
+            return true;
+        }
+        if self.last_success_at_ms == 0 {
+            self.last_success_at_ms = now_ms;
+            self.last_success_token = clean_token.to_string();
+            return false;
+        }
+        now_ms.saturating_sub(self.last_success_at_ms) >= Self::SUCCESS_TTL_MS
+    }
+
+    pub fn record_outcome(
+        &mut self,
+        ok: bool,
+        status: Option<u16>,
+        phase: Option<&str>,
+        plugin_url: Option<&str>,
+        current_token: Option<&str>,
+        now_ms: u64,
+    ) {
+        self.last_attempt_at_ms = now_ms;
+        if ok {
+            self.failure_streak = 0;
+            self.force_fresh_plugin = false;
+            self.last_success_at_ms = now_ms;
+            self.last_success_token = current_token.map(|s| s.trim()).unwrap_or("").to_string();
+            if let Some(u) = plugin_url.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                self.last_matched_plugin_url = Some(u.to_string());
+            }
+        } else {
+            self.failure_streak = (self.failure_streak + 1).min(10);
+            if status == Some(404) || phase == Some("discover") {
+                self.force_fresh_plugin = true;
+                self.last_matched_plugin_url = None;
+            }
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.last_attempt_at_ms = 0;
+        self.last_success_at_ms = 0;
+        self.last_success_token.clear();
+        self.failure_streak = 0;
+        self.force_fresh_plugin = false;
     }
 }
 
@@ -2798,6 +3007,160 @@ mod tests {
         assert_eq!(
             pacer.reserve(t0 + Duration::from_millis(7_000)),
             Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn post_challenge_confirm_mask_holds_across_slow_commit_and_rotated_candidate_with_hard_cap() {
+        assert!(!should_hold_post_challenge_confirm_mask(0, 50, false, 0, true));
+        // Slow VPN navigation not yet committed at 1.1s -> hold mask
+        assert!(should_hold_post_challenge_confirm_mask(1, 1_100, false, 0, false));
+        // Just committed 40ms ago after 1.1s navigation -> 650ms post-commit settle holds mask
+        assert!(should_hold_post_challenge_confirm_mask(1, 1_140, true, 40, false));
+        // Settled >650ms with rotated candidate awaiting XHR -> hold mask
+        assert!(should_hold_post_challenge_confirm_mask(1, 1_900, true, 800, true));
+        // Settled >650ms with NO candidate -> release mask so genuine re-challenge is interactive
+        assert!(!should_hold_post_challenge_confirm_mask(1, 1_900, true, 800, false));
+        // Hard 4.5s cap prevents permanent mask stall
+        assert!(!should_hold_post_challenge_confirm_mask(1, 4_600, true, 3_500, true));
+    }
+
+    #[test]
+    fn non_force_absent_ticket_requires_csrf_200_and_freshly_rotated_30s_guard_matches_mobile() {
+        let mut auth = CfClearanceAuthority::default();
+        // Cold-boot / select_winner must NOT mark a cookie as freshly rotated in active verify
+        auth.select_winner(&[("cf_cold_seed".to_string(), false)], true, 10_000);
+        assert!(
+            !auth.is_freshly_rotated_within("cf_cold_seed", 30_000, 12_000),
+            "Cold-boot seeding must not trigger 30s active-verify rotation guard"
+        );
+
+        auth.note_verify_rotated("cf_live_rot", 20_000);
+        assert!(auth.is_freshly_rotated_within("cf_live_rot", 30_000, 22_500));
+        assert!(!auth.is_freshly_rotated_within("cf_live_rot", 30_000, 55_000));
+
+        // Challenging the ticket immediately revokes 30s rotation protection
+        auth.note_challenged(Some("cf_live_rot"));
+        assert!(!auth.is_freshly_rotated_within("cf_live_rot", 30_000, 23_000));
+
+        // Passive verify (`effective_force_refresh = false`) hitting bare `/challenge` 404 (`Absent`) after pre-purge:
+        // MUST fail when `/session/csrf.json` is not 200 OK (no zero-ticket false pass!)
+        assert_eq!(
+            evaluate_force_refresh_decision(
+                VerifyTicketOutcome::Absent,
+                false,
+                true,
+                true,
+                false,
+                false
+            ),
+            ForceRefreshOutcomeDecision::FailNoLoop
+        );
+        // Only passes when `/session/csrf.json` is confirmed 200 OK
+        assert_eq!(
+            evaluate_force_refresh_decision(
+                VerifyTicketOutcome::Absent,
+                false,
+                true,
+                true,
+                true,
+                false
+            ),
+            ForceRefreshOutcomeDecision::PassCleanIpNoCookie
+        );
+    }
+
+    #[test]
+    fn rt_bootstrap_policy_skips_when_cookie_present_and_enforces_exponential_backoff() {
+        let mut rt = DiscourseRtBootstrapState::default();
+        assert!(!rt.should_run(10_000, false, Some("tok_a"), false, false));
+        // When `_rt` is already present in WebView store on cold boot, seed baseline with 0 network scrapes
+        assert!(!rt.should_run(10_000, true, Some("tok_a"), true, false));
+        assert!(!rt.should_run(60_000, true, Some("tok_a"), true, false));
+
+        // Missing `_rt` triggers bootstrap
+        assert!(rt.should_run(70_000, true, Some("tok_a"), false, false));
+        rt.record_outcome(false, Some(403), Some("discover"), None, Some("tok_a"), 70_000);
+        assert_eq!(rt.effective_failure_cooldown_ms(), 45_000);
+        // Suppressed during 45s failure cooldown unless forced
+        assert!(!rt.should_run(90_000, true, Some("tok_a"), false, false));
+        assert!(rt.should_run(90_000, true, Some("tok_a"), false, true));
+        // Success resets streak and caches digested plugin URL
+        rt.record_outcome(
+            true,
+            Some(200),
+            Some("post"),
+            Some("https://linux.do/assets/plugins/fp.digested.js"),
+            Some("tok_a"),
+            90_500,
+        );
+        assert_eq!(rt.failure_streak, 0);
+        assert_eq!(
+            rt.last_matched_plugin_url.as_deref(),
+            Some("https://linux.do/assets/plugins/fp.digested.js")
+        );
+    }
+
+    #[test]
+    fn leaving_nonce_guard_holds_across_old_404_dom_and_passive_manual_penetrates_ineffective_cooldown() {
+        // 1. Even when old `/challenge` 404 DOM is still mounted on Windows/Linux (`origin404=true`),
+        // matching `leavingNonce` holds the loop until the new navigation commits or 10s safety cap expires.
+        assert_eq!(
+            evaluate_leaving_nonce_guard("nav_1", Some("nav_1"), true, 220, 10_000),
+            (true, false)
+        );
+        assert_eq!(
+            evaluate_leaving_nonce_guard("nav_1", Some(""), true, 440, 10_000),
+            (false, true)
+        );
+        assert_eq!(
+            evaluate_leaving_nonce_guard("nav_1", None, false, 220, 10_000),
+            (false, false)
+        );
+        assert_eq!(
+            evaluate_leaving_nonce_guard("nav_1", Some("nav_1"), true, 10_000, 10_000),
+            (false, true)
+        );
+
+        // 2. Gap 3c + 30..60s passive recovery window:
+        // Suppose round 1 rotated `cf_rot_1` (not blacklisted in `CfClearanceAuthority`), then single-endpoint
+        // replay entered 60s `ineffective_clearance` cooldown.
+        let t0 = Instant::now();
+        let mut coord = VerifyCoordinator::default();
+        let join1 = coord.join_or_start(VerifyPresentation::Blocking, t0, false);
+        let round1 = match join1 {
+            VerifyJoin::Leader { round, .. } => round,
+            _ => panic!("expected Leader"),
+        };
+        coord.finish_flight(round1, true, false, VerifyPresentation::Blocking, t0 + Duration::from_secs(1));
+        let cool_ms = coord.record_ineffective_clearance(round1, t0 + Duration::from_secs(2));
+        assert_eq!(cool_ms, 60_000);
+        assert!(coord.snapshot(t0 + Duration::from_secs(35)).cooldown_is_ineffective);
+
+        // Auto foreground Blocking verify is suppressed during 60s cooldown:
+        assert!(matches!(
+            coord.join_or_start(VerifyPresentation::Blocking, t0 + Duration::from_secs(35), false),
+            VerifyJoin::BlockedByCooldown { ineffective: true, .. }
+        ));
+        // Passive manual recovery click (`SideRail` shield / pill -> `VerifyPresentation::Manual`, `force_refresh = false`)
+        // penetrates the 60s cooldown immediately:
+        assert!(matches!(
+            coord.join_or_start(VerifyPresentation::Manual, t0 + Duration::from_secs(35), false),
+            VerifyJoin::Leader { .. }
+        ));
+
+        // At t=+35s (after 30s rotation guard expired, `last_challenged == None` but `cooldown_is_ineffective == true`),
+        // `had_challenged_before_verify` is true -> `ExistingValid` MUST NOT blindly pass without fresh rotation or CSRF 200!
+        let mut auth = CfClearanceAuthority::default();
+        auth.note_verify_rotated("cf_rot_1", 1_000);
+        assert!(!auth.is_challenged("cf_rot_1"));
+        assert!(!auth.is_freshly_rotated_within("cf_rot_1", 30_000, 36_000));
+        let stale: std::collections::HashSet<String> = ["cf_rot_1".to_string()].into_iter().collect();
+        let outcome_35s = auth.evaluate_verify_outcome(&stale, &["cf_rot_1".to_string()], true, true);
+        assert_eq!(outcome_35s, VerifyTicketOutcome::StaleUnchallenged404);
+        assert_eq!(
+            evaluate_force_refresh_decision(outcome_35s, false, true, false, false, false),
+            ForceRefreshOutcomeDecision::PurgeOnceAndNavigate
         );
     }
 }

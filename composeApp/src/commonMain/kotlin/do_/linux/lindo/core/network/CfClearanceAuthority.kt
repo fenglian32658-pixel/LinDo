@@ -43,6 +43,12 @@ object CfClearanceAuthority {
     var totalRotations: Int = 0
         private set
 
+    @Volatile
+    private var lastVerifyRotatedValue: String? = null
+
+    @Volatile
+    private var lastVerifyRotatedAtEpochMs: Long = 0L
+
     @Synchronized
     fun isChallenged(value: String?): Boolean {
         val clean = value?.trim().orEmpty()
@@ -74,12 +80,44 @@ object CfClearanceAuthority {
         }
     }
 
+    /**
+     * Records a `cf_clearance` that was genuinely rotated during an active verification session
+     * (distinguished from cold-boot cookie seeding) so reactive "去验证" taps within seconds of
+     * rotation can test `/challenge` + `/session/csrf.json` without preemptively deleting the
+     * brand-new ticket and forcing a duplicate Turnstile solve.
+     */
+    @Synchronized
+    fun noteVerifyRotated(value: String?, nowMs: Long = System.currentTimeMillis()) {
+        val clean = value?.trim().orEmpty()
+        if (clean.isEmpty() || isChallenged(clean)) return
+        lastVerifyRotatedValue = clean
+        lastVerifyRotatedAtEpochMs = nowMs
+        confirmHealthy(clean, nowMs)
+    }
+
+    @Synchronized
+    fun isFreshlyRotatedWithin(
+        value: String?,
+        maxAgeMs: Long = 30_000L,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        val clean = value?.trim().orEmpty()
+        if (clean.isEmpty() || isChallenged(clean)) return false
+        val rotated = lastVerifyRotatedValue ?: return false
+        if (clean != rotated || lastVerifyRotatedAtEpochMs <= 0L) return false
+        return (nowMs - lastVerifyRotatedAtEpochMs).coerceAtLeast(0L) <= maxAgeMs
+    }
+
     @Synchronized
     fun noteChallenged(carriedValue: String? = null) {
         val target = carriedValue?.trim()?.takeIf { it.isNotEmpty() } ?: incumbent
         if (!target.isNullOrEmpty()) {
             if (incumbent == target) {
                 incumbent = null
+            }
+            if (lastVerifyRotatedValue == target) {
+                lastVerifyRotatedValue = null
+                lastVerifyRotatedAtEpochMs = 0L
             }
             challenged = target
         }
@@ -199,5 +237,7 @@ object CfClearanceAuthority {
         challenged = null
         updatedAtEpochMs = 0L
         totalRotations = 0
+        lastVerifyRotatedValue = null
+        lastVerifyRotatedAtEpochMs = 0L
     }
 }

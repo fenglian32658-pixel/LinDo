@@ -31,8 +31,8 @@ data class SessionBootstrapOutcome(
  * so write endpoints (`POST /posts.json`, `DELETE /drafts/...`) are not re-challenged after `/challenge`.
  */
 object DiscourseSessionBootstrap {
-    const val SUCCESS_TTL_MS: Long = 15L * 60_000L
-    const val FORCE_RECOVER_MIN_AGE_MS: Long = 45_000L
+    const val SUCCESS_TTL_MS: Long = 6L * 3600_000L
+    const val FORCE_RECOVER_MIN_AGE_MS: Long = 5L * 60_000L
     const val MIN_ATTEMPT_SPACING_MS: Long = 3_000L
     const val BASE_FAILURE_COOLDOWN_MS: Long = 45_000L
     const val MAX_FAILURE_COOLDOWN_MS: Long = 15L * 60_000L
@@ -62,6 +62,14 @@ object DiscourseSessionBootstrap {
         private set
 
     @Synchronized
+    fun restoreCachedPluginUrl(url: String?) {
+        val clean = url?.trim().orEmpty()
+        if (clean.startsWith("https://") && clean.contains("/assets/") && clean.contains("/plugins/")) {
+            lastMatchedPluginUrl = clean
+        }
+    }
+
+    @Synchronized
     fun effectiveFailureCooldownMs(): Long {
         if (failureStreak <= 0) return 0L
         val shift = (failureStreak - 1).coerceIn(0, 5)
@@ -88,7 +96,7 @@ object DiscourseSessionBootstrap {
         }
 
         if (force) {
-            if (!hasRtCookie || tokenChanged || lastSuccessAtMs <= 0L) {
+            if (!hasRtCookie || tokenChanged || failureStreak > 0 || lastSuccessAtMs <= 0L) {
                 return true
             }
             return (nowMs - lastSuccessAtMs) >= FORCE_RECOVER_MIN_AGE_MS
@@ -105,8 +113,16 @@ object DiscourseSessionBootstrap {
             }
         }
 
-        if (!hasRtCookie || lastSuccessAtMs <= 0L) {
+        if (!hasRtCookie) {
             return true
+        }
+        // When `_rt` is already present in Chromium CookieManager for the same `_t` session (e.g. cold boot
+        // or `Rebuild apiWebView` after background resume), seed the baseline timestamp instead of firing
+        // redundant passive `cold_start` scrapes that hit 403 and build exponential failure backoff.
+        if (lastSuccessAtMs <= 0L) {
+            lastSuccessAtMs = nowMs
+            lastSuccessToken = cleanToken
+            return false
         }
         return (nowMs - lastSuccessAtMs) >= SUCCESS_TTL_MS
     }
@@ -372,7 +388,7 @@ private val DISCOURSE_SESSION_BOOTSTRAP_JS_TEMPLATE: String = """
         return (
             source.indexOf('initializers/fingerprint') >= 0 &&
             source.indexOf('visitor_id') >= 0 &&
-            source.indexOf('Fingerprint') >= 0
+            (source.indexOf('Fingerprint') >= 0 || source.indexOf('visitorId') >= 0)
         );
     }
 
@@ -425,22 +441,26 @@ private val DISCOURSE_SESSION_BOOTSTRAP_JS_TEMPLATE: String = """
         const lastPluginUrl = (typeof cfg.lastPluginUrl === 'string' && cfg.lastPluginUrl.length > 0)
             ? cfg.lastPluginUrl
             : null;
-        const candidates = await discoverPluginUrls();
         let scannedCount = 0;
 
-        let remaining = candidates;
-        if (!freshPlugin && lastPluginUrl && candidates.indexOf(lastPluginUrl) >= 0) {
+        // Fast path: when the digested plugin bundle URL is already known, load it directly from
+        // Chromium HTTP cache without scraping `GET /` HTML (avoiding HTML WAF challenges & request bursts).
+        if (!freshPlugin && lastPluginUrl) {
             scannedCount++;
-            const hit = await probePluginUrl(lastPluginUrl, false, null);
-            if (hit) {
-                hit.scannedCount = scannedCount;
-                hit.discoverMs = Date.now() - discoverStart;
-                return hit;
+            const cachedHit = await probePluginUrl(lastPluginUrl, false, null);
+            if (cachedHit) {
+                cachedHit.scannedCount = scannedCount;
+                cachedHit.discoverMs = Date.now() - discoverStart;
+                return cachedHit;
             }
-            remaining = candidates.filter(function(u) { return u !== lastPluginUrl; });
         }
 
-        const concurrency = Math.min(6, remaining.length);
+        const candidates = await discoverPluginUrls();
+        const remaining = (!freshPlugin && lastPluginUrl)
+            ? candidates.filter(function(u) { return u !== lastPluginUrl; })
+            : candidates;
+
+        const concurrency = Math.min(3, remaining.length);
         if (concurrency <= 0) return null;
         const abortController = typeof AbortController === 'function' ? new AbortController() : null;
         const signal = abortController ? abortController.signal : null;
@@ -505,7 +525,9 @@ private val DISCOURSE_SESSION_BOOTSTRAP_JS_TEMPLATE: String = """
                 try {
                     const factory = (0, eval)('(' + candidate + ')');
                     if (typeof factory !== 'function') continue;
-                    const instance = factory({});
+                    const exportsObj = {};
+                    const ret = factory(exportsObj);
+                    const instance = (ret && typeof ret.load === 'function') ? ret : exportsObj;
                     if (instance && typeof instance.load === 'function') {
                         fingerprint = instance;
                         break;

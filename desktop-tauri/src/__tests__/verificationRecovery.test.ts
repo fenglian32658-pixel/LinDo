@@ -24,10 +24,16 @@ vi.mock("@tauri-apps/api/webview", () => ({
 }));
 vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: vi.fn() }));
 
-it.each(["sidebar", "settings-pending", "settings-idle", "automatic", "reconnect-sidebar", "reconnect-settings"])(
-  "%s verification dismisses the shield while staying in Settings, before the channel is ready",
+it.each(["sidebar", "corner-pill", "automatic", "reconnect-sidebar"])(
+  "%s passive verification dismisses the shield while staying in Settings without a proactive Settings row",
   async entry => {
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const originalInnerWidth = window.innerWidth;
+    if (entry === "corner-pill") {
+      Object.defineProperty(window, "innerWidth", { value: 720, configurable: true, writable: true });
+    } else {
+      Object.defineProperty(window, "innerWidth", { value: 1280, configurable: true, writable: true });
+    }
     let finish!: (ready: boolean) => void;
     const pending = new Promise<boolean>(resolve => { finish = resolve; });
     invoke.mockReset().mockImplementation(async (cmd: string) => {
@@ -42,7 +48,7 @@ it.each(["sidebar", "settings-pending", "settings-idle", "automatic", "reconnect
     const button = (label: string) => [...node.querySelectorAll("button")].find(el => el.textContent?.includes(label));
     const shield = () => node.querySelector<HTMLButtonElement>('[data-testid="siderail-shield-verify"]');
     const reconnect = () => node.querySelector<HTMLButtonElement>('[data-testid="siderail-reconnect"]');
-    const delayed = entry.startsWith("reconnect-");
+    const delayed = entry === "reconnect-sidebar";
     const automatic = entry === "automatic" || delayed;
     async function event(name: string, payload: unknown) {
       const listener = listeners.get("lindo://" + name);
@@ -53,14 +59,21 @@ it.each(["sidebar", "settings-pending", "settings-idle", "automatic", "reconnect
       await act(async () => root.render(React.createElement(App)));
       expect(button("我的")).toBeDefined();
       await act(async () => button("我的")!.click());
-      if (entry !== "settings-idle") {
-        await event("cf-attention-needed", true);
-        expect(button("站点安全验证")?.textContent).toContain("待验证");
-        expect(shield()).toBeTruthy();
+      // Settings must never render proactive manual "站点安全验证" row in idle state
+      expect(button("站点安全验证")).toBeUndefined();
+
+      await event("cf-attention-needed", true);
+      // Settings still omits proactive manual row even when attention is needed; passive entrypoints take over
+      expect(button("站点安全验证")).toBeUndefined();
+      expect(shield()).toBeTruthy();
+      if (entry === "corner-pill") {
+        expect(button("连接需安全确认 · 去验证")).toBeDefined();
       }
       if (!automatic) {
-        await act(async () => (entry === "sidebar" ? shield() : button("站点安全验证"))!.click());
-        expect(invoke).toHaveBeenCalledWith("site_verify", expect.objectContaining({ forceRefresh: entry === "settings-idle" }));
+        const trigger = entry === "sidebar" ? shield() : button("连接需安全确认 · 去验证");
+        expect(trigger).toBeTruthy();
+        await act(async () => trigger!.click());
+        expect(invoke).toHaveBeenCalledWith("site_verify", expect.objectContaining({ manual: true, forceRefresh: false }));
       }
       if (automatic) {
         await event("verify-pill", { round: 7, stage: "checking", visible: true });
@@ -69,19 +82,16 @@ it.each(["sidebar", "settings-pending", "settings-idle", "automatic", "reconnect
       await event("verify-pill", { round: 7, stage: "recovering", visible: false });
       await event("cf-attention-needed", true);
       expect(shield()).toBeNull();
-      expect(button("站点安全验证")?.textContent).toContain("网页验证已通过，正在读取论坛数据");
-      expect(button("站点安全验证")?.disabled).toBe(true);
-      await act(async () => button("站点安全验证")!.click());
+      expect(button("站点安全验证")).toBeUndefined();
       expect(invoke.mock.calls.filter(([cmd]) => cmd === "site_verify")).toHaveLength(automatic ? 0 : 1);
       if (delayed) {
         await event("verify-pill", { round: 7, stage: "unavailable", visible: false });
         await event("cf-attention-needed", true);
         expect(shield()).toBeNull();
-        expect(button("站点安全验证")?.textContent).toContain("重试连接");
+        expect(button("站点安全验证")).toBeUndefined();
         expect(reconnect()?.getAttribute("aria-label")).toBe("重试论坛连接");
         expect(invoke.mock.calls.filter(([cmd]) => cmd === "site_verify")).toHaveLength(0);
-        const retry = entry === "reconnect-sidebar" ? reconnect() : button("站点安全验证");
-        await act(async () => { retry!.click(); retry!.click(); });
+        await act(async () => { reconnect()!.click(); reconnect()!.click(); });
         expect(invoke.mock.calls.filter(([cmd]) => cmd === "site_verify")).toHaveLength(1);
         expect(invoke).toHaveBeenCalledWith("site_verify", expect.objectContaining({ manual: true, forceRefresh: false }));
         await event("verify-pill", { round: 7, stage: "recovering", visible: false });
@@ -91,13 +101,13 @@ it.each(["sidebar", "settings-pending", "settings-idle", "automatic", "reconnect
       await act(async () => finish(true));
       expect(shield()).toBeNull();
       expect(reconnect()).toBeNull();
-      expect(button("站点安全验证")?.textContent).toContain("刚刚已验证");
-      expect(button("站点安全验证")?.disabled).toBe(false);
+      expect(button("站点安全验证")).toBeUndefined();
       if (entry !== "automatic") {
-        const notice = delayed ? "论坛连接已恢复" : entry === "settings-idle" ? "安全验证已刷新" : "连接验证正常";
+        const notice = delayed ? "论坛连接已恢复" : "连接验证正常";
         expect(node.textContent).toContain(notice);
       }
     } finally {
+      Object.defineProperty(window, "innerWidth", { value: originalInnerWidth, configurable: true, writable: true });
       await act(async () => { finish(false); root.unmount(); });
       node.remove();
       vi.unstubAllGlobals();

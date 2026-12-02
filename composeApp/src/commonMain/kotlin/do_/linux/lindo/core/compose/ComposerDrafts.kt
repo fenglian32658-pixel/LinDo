@@ -172,6 +172,7 @@ class ComposerDraftSession(
     private val restoredDraft = initialExistsOnServer || LocalComposerDrafts.get(initial.owner, initial.key) != null
     private var keepLocalDraft = initial.hasContent
     private var knownCloudSequence = initial.sequence.takeIf { initialExistsOnServer }
+    private var knownEmptyServerSequence: Int? = null
     private var knownCloudFloor = initial.replyToPostNumber
     private var openingLookup: CompletableDeferred<Unit>? = null
     private var checkedCloudAtOpen = false
@@ -272,10 +273,11 @@ class ComposerDraftSession(
         if (remoteDraft == null) {
             existsOnServer = false
             knownCloudSequence = null
-            savedSequence = remote.sequence
-            LocalComposerDrafts.recordSequence(current.owner, current.key, remote.sequence)
+            knownEmptyServerSequence = remote.sequence
+            savedSequence = null
+            LocalComposerDrafts.forgetSequence(current.owner, current.key)
             if (keepLocalDraft && current.hasContent && (current.raw != untouchedBaselineRaw || userModifiedInSession)) {
-                current = current.copy(sequence = remote.sequence)
+                current = current.copy(sequence = null)
                 LocalComposerDrafts.save(current)
             }
             return null
@@ -340,7 +342,8 @@ class ComposerDraftSession(
         if (completed || !keepLocalDraft || !current.hasContent || isSynced()) return@serialWrite true
         val snapshot = current
         val sequence = LocalComposerDrafts.sequence(snapshot.owner, snapshot.key) ?: savedSequence
-            ?: LinuxDoRepository.fetchDraftSequence(snapshot.key).also { savedSequence = it }
+            ?: knownEmptyServerSequence
+            ?: LinuxDoRepository.fetchDraftSequence(snapshot.key).also { knownEmptyServerSequence = it }
         val wireAction = snapshot.cloudKind.wireAction
         val next = LinuxDoRepository.saveCloudDraft(
             draftKey = snapshot.key,
@@ -357,6 +360,7 @@ class ComposerDraftSession(
         ) ?: return@serialWrite false
         existsOnServer = true
         savedSequence = next
+        knownEmptyServerSequence = null
         rememberCloudVersion(next, snapshot)
         LocalComposerDrafts.recordSequence(snapshot.owner, snapshot.key, next)
         current = current.copy(sequence = next)
@@ -387,14 +391,21 @@ class ComposerDraftSession(
 
     suspend fun <T> publish(block: suspend () -> T?): T? = serialWrite {
         if (completed) return@serialWrite null
-        val cleanupSequence = LocalComposerDrafts.sequence(current.owner, current.key) ?: savedSequence
-            ?: if (existsOnServer) runCatching { LinuxDoRepository.fetchDraftSequence(current.key) }.getOrNull() else null
+        val recordedCloudSeq = LocalComposerDrafts.sequence(current.owner, current.key)
+        val hasKnownCloudDraft = existsOnServer || synced != null || recordedCloudSeq != null
+        val cleanupSequence = if (hasKnownCloudDraft) {
+            recordedCloudSeq ?: savedSequence
+                ?: runCatching { LinuxDoRepository.fetchDraftSequence(current.key) }.getOrNull()
+        } else {
+            null
+        }
         val result = block() ?: return@serialWrite null
         val targetOwner = current.owner
         val targetKey = current.key
-        val shouldDeleteCloud = existsOnServer || cleanupSequence != null || synced != null
+        val shouldDeleteCloud = hasKnownCloudDraft
         completed = true
         existsOnServer = false
+        knownEmptyServerSequence = null
         LocalComposerDrafts.remove(targetOwner, targetKey)
         LocalComposerDrafts.forgetSequence(targetOwner, targetKey)
         // Publishing is already successful; run cloud draft cleanup asynchronously on the repository's

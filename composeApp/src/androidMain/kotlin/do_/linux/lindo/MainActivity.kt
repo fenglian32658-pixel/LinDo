@@ -137,6 +137,13 @@ import org.json.JSONArray
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.cancel
 
+internal data class HandoffVerifyMetadata(
+    val preVerifyClearances: Set<String> = emptySet(),
+    val backupClearance: String? = null,
+    val backupWasChallenged: Boolean = false,
+    val backupRawCfSpecs: List<String> = emptyList()
+)
+
 private fun getAllCookieValues(rawCookieHeader: String?, targetName: String): List<String> {
     if (rawCookieHeader.isNullOrBlank()) return emptyList()
     val values = mutableListOf<String>()
@@ -276,14 +283,18 @@ class MainActivity : ComponentActivity() {
         @Volatile
         private var handoffVerifyTransportSig: String = ""
         @Volatile
-        private var handoffInitialClearances: Set<String> = emptySet()
+        private var handoffVerifyMetadata: HandoffVerifyMetadata = HandoffVerifyMetadata()
         @Volatile
-        private var lastTakenHandoffClearances: Set<String>? = null
+        private var lastTakenHandoffMetadata: HandoffVerifyMetadata? = null
         private val modalSessionNonceCounter = java.util.concurrent.atomic.AtomicLong(1L)
 
         /** 仅在 androidInstrumentedTest 中使用的内存级拦截钩子；生产环境恒为 null，绝不触碰系统网络或 VPN。 */
         @Volatile
         internal var webViewTestInterceptor: WebViewTestInterceptor? = null
+
+        /** 仅在测试中记录首轮挑战提交跳转后（`postChallengeNavCount >= 1`）完成前遮罩意外提前跌落的次数。 */
+        @Volatile
+        internal var postChallengeMaskDropCountForTest: Int = 0
 
         internal fun nextModalSessionNonce(): Long = modalSessionNonceCounter.getAndIncrement()
         internal fun currentModalSessionNonceForTest(): Long = modalSessionNonceCounter.get() - 1L
@@ -294,8 +305,8 @@ class MainActivity : ComponentActivity() {
         internal fun currentApiWebViewGenerationForTest(): Long = activeInstance?.apiWebViewGeneration ?: 0L
 
         internal fun discardHandoffVerifyWebView() {
-            handoffInitialClearances = emptySet()
-            lastTakenHandoffClearances = null
+            handoffVerifyMetadata = HandoffVerifyMetadata()
+            lastTakenHandoffMetadata = null
             val prev = handoffVerifyWebView ?: return
             handoffVerifyWebView = null
             handoffVerifyTransportSig = ""
@@ -308,7 +319,13 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        internal fun stashHandoffVerifyWebView(wv: WebView, preVerifyClearances: Set<String> = emptySet()) {
+        internal fun stashHandoffVerifyWebView(
+            wv: WebView,
+            preVerifyClearances: Set<String> = emptySet(),
+            backupClearance: String? = null,
+            backupWasChallenged: Boolean = false,
+            backupRawCfSpecs: List<String> = emptyList()
+        ) {
             val prev = handoffVerifyWebView
             if (prev != null && prev !== wv) {
                 runCatching { releaseNativeWebView(prev) }
@@ -317,13 +334,18 @@ class MainActivity : ComponentActivity() {
             handoffVerifyWebView = wv
             handoffVerifyWebViewAtMs = System.currentTimeMillis()
             handoffVerifyTransportSig = activeInstance?.activeTransportSignature.orEmpty()
-            handoffInitialClearances = preVerifyClearances
+            handoffVerifyMetadata = HandoffVerifyMetadata(
+                preVerifyClearances = preVerifyClearances,
+                backupClearance = backupClearance,
+                backupWasChallenged = backupWasChallenged,
+                backupRawCfSpecs = backupRawCfSpecs
+            )
             // 8s 安全 TTL：若前台弹窗因用户切走/取消未接管，自动回收防止 WebView 泄漏或复用过期挑战态
             android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
                 if (handoffVerifyWebView === wv && System.currentTimeMillis() - handoffVerifyWebViewAtMs >= 7_500L) {
                     handoffVerifyWebView = null
                     handoffVerifyTransportSig = ""
-                    handoffInitialClearances = emptySet()
+                    handoffVerifyMetadata = HandoffVerifyMetadata()
                     runCatching { releaseNativeWebView(wv) }
                 }
             }, 8_000L)
@@ -332,25 +354,25 @@ class MainActivity : ComponentActivity() {
         internal fun takeHandoffVerifyWebView(): WebView? {
             val wv = handoffVerifyWebView ?: return null
             val savedSig = handoffVerifyTransportSig
-            val savedClearances = handoffInitialClearances
+            val savedMeta = handoffVerifyMetadata
             handoffVerifyWebView = null
             handoffVerifyTransportSig = ""
-            handoffInitialClearances = emptySet()
+            handoffVerifyMetadata = HandoffVerifyMetadata()
             val curSig = activeInstance?.activeTransportSignature.orEmpty()
             val sigChanged = savedSig.isNotEmpty() && curSig.isNotEmpty() && savedSig != curSig
             if (System.currentTimeMillis() - handoffVerifyWebViewAtMs > 8_000L || sigChanged) {
-                lastTakenHandoffClearances = null
+                lastTakenHandoffMetadata = null
                 runCatching { releaseNativeWebView(wv) }
                 return null
             }
-            lastTakenHandoffClearances = savedClearances
+            lastTakenHandoffMetadata = savedMeta
             (wv.parent as? ViewGroup)?.removeView(wv)
             return wv
         }
 
-        internal fun consumeLastTakenHandoffClearances(): Set<String>? {
-            val saved = lastTakenHandoffClearances
-            lastTakenHandoffClearances = null
+        internal fun consumeLastTakenHandoffMetadata(): HandoffVerifyMetadata? {
+            val saved = lastTakenHandoffMetadata
+            lastTakenHandoffMetadata = null
             return saved
         }
 
@@ -649,6 +671,9 @@ class MainActivity : ComponentActivity() {
                 }
                 do_.linux.lindo.core.network.DiscourseSessionBootstrap.recordOutcome(outcome, currentT)
                 if (outcome.ok) {
+                    if (!outcome.pluginUrl.isNullOrBlank()) {
+                        runCatching { prefs.edit().putString("discourse_fp_plugin_url", outcome.pluginUrl).apply() }
+                    }
                     outcome.csrf?.takeIf { it.isNotBlank() }?.let { LinuxDoRepository.updateCsrfToken(it) }
                     val syncedCookies = runOnCookieIo {
                         val cm = MainActivity.currentWebViewCookieManager()
@@ -720,6 +745,8 @@ class MainActivity : ComponentActivity() {
         )
     }
     private var silentVerifyHost: android.widget.FrameLayout? = null
+    private var connectProbeHost: android.widget.FrameLayout? = null
+    private val connectProbeWebViewMutex = kotlinx.coroutines.sync.Mutex()
     @Volatile
     internal var apiWebViewBootstrapChallenged: Boolean = false
     private var pendingQrImageCallback: ((Result<String>) -> Unit)? = null
@@ -1147,16 +1174,17 @@ class MainActivity : ComponentActivity() {
                 do_.linux.lindo.core.network.NetworkPolicyEngine.timeoutBlackholeDetector.noteHealthyResponse()
                 if (!isTiming) {
                     do_.linux.lindo.core.network.NetworkPolicyEngine.apiTokenBucket.onSuccess2xx()
+                    do_.linux.lindo.core.network.NetworkPolicyEngine.cf429Classifier.noteHealthy2xx()
                 }
                 if (loggedOutHeader.equals("true", ignoreCase = true) && UserApiKeyAuthManager.isAuthorized()) {
                     LinuxDoRepository.scheduleAuthVerificationIfNeeded()
                 }
             }
 
-            // 403 / 429 / 503 只要带真实 `cf-mitigated: challenge` 信号一律如实打标，
-            // 绝不因本地持有旧票据而剥离挑战前缀或伪造短冷却 429。
-            val tagAsChallenge = isChallengeMitigated && status in setOf(403, 429, 503)
-            if (isPendingActive && status == 429 && !isChallengeMitigated && !isTiming) {
+            // 403 / 429 / 503 只要带真实 `cf-mitigated: challenge` 信号且非源站 JSON 响应体一律如实打标，
+            // 同时对所有 429（含 Cloudflare 速率挑战型 429）触发 AIMD 令牌桶降速并记录 Retry-After。
+            val tagAsChallenge = isChallengeMitigated && status in setOf(403, 429, 503) && !body.trimStart().startsWith("{")
+            if (isPendingActive && status == 429 && !isTiming) {
                 do_.linux.lindo.core.network.NetworkPolicyEngine.apiTokenBucket.onTrue429()
                 val cleanRetryAfter = retryAfter.trim()
                 if (cleanRetryAfter.isNotEmpty()) {
@@ -1420,6 +1448,8 @@ class MainActivity : ComponentActivity() {
         }
         do_.linux.lindo.core.compose.LocalComposerDrafts.restore(prefs.getString("composer_drafts", null))
         do_.linux.lindo.core.compose.LocalComposerDrafts.onPersist = { encoded -> prefs.edit().putString("composer_drafts", encoded).apply() }
+        do_.linux.lindo.core.connect.ConnectReportCache.restore(prefs.getString("connect_report_cache", null))
+        do_.linux.lindo.core.connect.ConnectReportCache.onPersist = { encoded -> prefs.edit().putString("connect_report_cache", encoded).apply() }
 
         // Initialize BoringSSL ECH + DoH + physical-socket gateway before booting the shared WebView.
         do_.linux.lindo.ech.EchGatewayManager.initialize(applicationContext) {
@@ -1516,11 +1546,11 @@ class MainActivity : ComponentActivity() {
             do_.linux.lindo.core.network.NetworkPolicyEngine.verifyCoordinator.clearCooldownForManualVerify()
             LinuxDoRepository.clearChallengeCooldown()
             if (do_.linux.lindo.core.network.NetworkPolicyEngine.verifyCoordinator.isActive()) {
-                // 静默轮次进行中：下一个探测周期（≤200ms）把同一 WebView 交棒给面板并自动展开
+                // 静默轮次进行中：标记请求升舱，同时启动 verifyInteractiveChallengeSession 合流兜底，
+                // 杜绝静默轮次刚退出探测循环尚未 finishFlight 时点击被静默吞掉！
                 silentPanelRequested = true
-            } else {
-                activityScope.launch { verifyInteractiveChallengeSession() }
             }
+            activityScope.launch { verifyInteractiveChallengeSession() }
         }
         UserApiKeyAuthManager.onPrepareFreshAuthExchange = {
             withContext(Dispatchers.Main) {
@@ -1630,23 +1660,29 @@ class MainActivity : ComponentActivity() {
                     CfClearanceAuthority.challenged?.trim()?.takeIf { it.isNotEmpty() }?.let { add(it) }
                 }
             }
-            val handoffOverrideClearances = remember(initialUrl, modalSessionNonce) {
-                mutableStateOf<Set<String>?>(null)
+            val handoffOverrideMeta = remember(initialUrl, modalSessionNonce) {
+                mutableStateOf<HandoffVerifyMetadata?>(null)
             }
             val modalProbedFailedClearances = remember(initialUrl, modalSessionNonce) {
                 java.util.Collections.synchronizedSet(LinkedHashSet<String>())
             }
-            val purgedStaleClearances = remember(initialUrl, modalSessionNonce, isVerifyUrl, initialModalClearances) {
-                if (!isVerifyUrl) emptySet()
-                else initialModalClearances
-            }
+            fun currentEffectiveModalInitialClearances(): Set<String> =
+                handoffOverrideMeta.value?.preVerifyClearances ?: initialModalClearances
+            fun currentEffectiveOpenedClearance(): String? =
+                handoffOverrideMeta.value?.backupClearance ?: openedClearance
+            fun currentEffectiveOpenedWasChallenged(): Boolean =
+                handoffOverrideMeta.value?.backupWasChallenged ?: openedClearanceWasChallenged
+            fun currentEffectiveOpenedRawCfSpecs(): List<String> =
+                handoffOverrideMeta.value?.backupRawCfSpecs?.takeIf { it.isNotEmpty() } ?: openedRawCfSpecs
+            fun currentPurgedStaleClearances(): Set<String> =
+                if (isVerifyUrl && oneShotForceRefresh) currentEffectiveModalInitialClearances() else emptySet()
             fun resetPostVerifyGuardsAndRefreshOriginAsync(
                 cm: CookieManager,
                 effectiveCookies: String,
                 canPromoteVerified: Boolean,
                 csrfUpdatedInModal: Boolean = false
             ) {
-                if (effectiveCookies.isNotBlank()) {
+                if (effectiveCookies.isNotBlank() && (hasCookieNamed(effectiveCookies, "cf_clearance") || oneShotForceRefresh)) {
                     CookieSentinel.syncFromAuthoritativeBrowserCookieString(effectiveCookies, verified = canPromoteVerified)
                 }
                 LinuxDoRepository.clearChallengeCooldown()
@@ -1658,39 +1694,73 @@ class MainActivity : ComponentActivity() {
                 }
                 PlatformSessionRecovery.forumConnection.reset()
                 apiWebViewBootstrapChallenged = false
-                if (!csrfUpdatedInModal) {
-                    LinuxDoRepository.updateCsrfToken(null)
-                }
-                val freshCsrfJs = if (csrfUpdatedInModal) {
-                    val freshCsrf = LinuxDoRepository.getCachedCsrfToken().orEmpty()
-                    if (freshCsrf.isNotBlank()) JSONObject.quote(freshCsrf) else "null"
+                // `/challenge` 返回源站 404 时不含 HTML meta csrf，但同一 `_t` 会话下既有缓存 CSRF 仍然有效；
+                // 严禁在 `!csrfUpdatedInModal` 时把有效 CSRF 置 null（避免紧随其后的发帖/回复重放额外多发一次 GET /session/csrf.json）。
+                val preservedCsrf = LinuxDoRepository.getCachedCsrfToken().orEmpty()
+                val syncCsrfSnippet = if (preservedCsrf.isNotBlank()) {
+                    val quoted = JSONObject.quote(preservedCsrf)
+                    if (csrfUpdatedInModal) {
+                        "window.__lindoCsrf = $quoted;"
+                    } else {
+                        "if (!window.__lindoCsrf) { window.__lindoCsrf = $quoted; }"
+                    }
                 } else {
-                    "null"
+                    ""
                 }
                 runOnUiThread {
                     apiWebView?.evaluateJavascript(
-                        "window.__lindoCsrf = $freshCsrfJs; window.__lindoCsrfPromise = null; window.__lindoCsrfCooldownUntil = 0;",
+                        "$syncCsrfSnippet window.__lindoCsrfPromise = null; window.__lindoCsrfCooldownUntil = 0;",
                         null
                     )
                 }
+                val priorSyncJob = lastVerifyCookieSyncJob
                 lastVerifyCookieSyncJob = activityScope.launch(cookieIoDispatcher) {
+                    priorSyncJob?.join()
                     runCatching { cm.flush() }
                     val latest = runCatching { ensureAuthCookiesInWebKit(cm) }.getOrDefault("")
                     if (latest.isNotBlank()) {
-                        val cleaned = if (purgedStaleClearances.isNotEmpty()) {
+                        val baseline = currentEffectiveModalInitialClearances()
+                        val observedNow = getAllCookieValues(latest, "cf_clearance")
+                        val rotatedInSync = do_.linux.lindo.core.network.CfClearanceAuthority.selectRotatedVerifyCandidate(
+                            observedClearances = observedNow,
+                            initialClearances = baseline,
+                            purgedStaleClearances = currentPurgedStaleClearances(),
+                            probedFailedClearances = modalProbedFailedClearances.toSet()
+                        )
+                        val hasRotated = rotatedInSync != null
+                        val stripSet = when {
+                            currentPurgedStaleClearances().isNotEmpty() -> currentPurgedStaleClearances()
+                            hasRotated -> baseline
+                            else -> emptySet()
+                        }
+                        val cleaned = if (stripSet.isNotEmpty()) {
                             do_.linux.lindo.core.network.ManualForceRefreshPolicy.stripRejectedStaleClearance(
                                 rawCookies = latest,
-                                purgedStaleClearances = purgedStaleClearances
+                                purgedStaleClearances = stripSet
                             )
                         } else latest
                         if (cleaned.isNotBlank()) {
-                            CookieSentinel.syncFromAuthoritativeBrowserCookieString(cleaned, verified = canPromoteVerified)
+                            val purgedAfterSync = currentPurgedStaleClearances()
+                            val promoteAfterSync = canPromoteVerified ||
+                                getAllCookieValues(cleaned, "cf_clearance").any { cf ->
+                                    !CfClearanceAuthority.isChallenged(cf) &&
+                                        cf !in purgedAfterSync &&
+                                        cf !in modalProbedFailedClearances
+                                }
+                            CookieSentinel.syncFromAuthoritativeBrowserCookieString(cleaned, verified = promoteAfterSync)
+                            if (rotatedInSync != null) {
+                                CfClearanceAuthority.noteVerifyRotated(rotatedInSync)
+                            }
                         }
                     }
                     persistSessionToDisk()
                 }
-                if (!apiMainDocumentCommitted || !apiWebViewOriginHealthy) {
-                    activityScope.launch { refreshApiWebViewOriginAfterVerify() }
+                // 仅当常驻 apiWebView 尚未就绪或掉源、且无活跃 VerifyCoordinator 接力协程（避免与收尾串联流程并发重载腰斩请求）时才恢复同源上下文；
+                // 常驻桥接已健康时绝不执行 forceReload（避免触发 onPageStarted -> doc_nav / doc_nav_aborted 腰斩 _rt Bootstrap 与写重放）。
+                if (!do_.linux.lindo.core.network.NetworkPolicyEngine.verifyCoordinator.isActive() &&
+                    (!apiMainDocumentCommitted || !apiWebViewOriginHealthy)
+                ) {
+                    activityScope.launch { refreshApiWebViewOriginAfterVerify(forceReload = false) }
                 }
             }
             AndroidWebLoginModal(
@@ -1701,8 +1771,8 @@ class MainActivity : ComponentActivity() {
                 openedRawCfSpecs = openedRawCfSpecs,
                 openedAllClearances = openedAllClearances,
                 forceRefresh = oneShotForceRefresh,
-                onHandoffInitialClearancesResolved = { preHandoff ->
-                    handoffOverrideClearances.value = preHandoff
+                onHandoffMetadataResolved = { meta ->
+                    handoffOverrideMeta.value = meta
                 },
                 onRecordProbedFailedClearance = { badCf ->
                     modalProbedFailedClearances.add(badCf)
@@ -1713,24 +1783,41 @@ class MainActivity : ComponentActivity() {
                     if (isVerifyUrl) {
                         val cm = MainActivity.currentWebViewCookieManager()
                         val latestCookies = runCatching { cm.getCookie("https://linux.do").orEmpty() }.getOrDefault("")
-                        val effectiveCookies = if (purgedStaleClearances.isNotEmpty()) {
+                        val purgedStaleSet = currentPurgedStaleClearances()
+                        val baselineInitial = currentEffectiveModalInitialClearances()
+                        val rawObservedCfs = getAllCookieValues(latestCookies, "cf_clearance")
+                        val rotatedDuringModal = do_.linux.lindo.core.network.ManualForceRefreshPolicy.shouldCompleteVerifyOnUserDismiss(
+                            observedClearances = rawObservedCfs,
+                            initialClearances = baselineInitial,
+                            purgedStaleClearances = purgedStaleSet,
+                            probedFailedClearances = modalProbedFailedClearances.toSet()
+                        )
+                        val stripSet = when {
+                            purgedStaleSet.isNotEmpty() -> purgedStaleSet
+                            rotatedDuringModal -> baselineInitial
+                            else -> emptySet()
+                        }
+                        val effectiveCookies = if (stripSet.isNotEmpty()) {
                             do_.linux.lindo.core.network.ManualForceRefreshPolicy.stripRejectedStaleClearance(
                                 rawCookies = latestCookies,
-                                purgedStaleClearances = purgedStaleClearances
+                                purgedStaleClearances = stripSet
                             )
                         } else {
                             latestCookies
                         }
-                        val observedCfs = getAllCookieValues(effectiveCookies, "cf_clearance")
-                        val baselineInitial = handoffOverrideClearances.value ?: initialModalClearances
-                        val rotatedDuringModal = do_.linux.lindo.core.network.ManualForceRefreshPolicy.shouldCompleteVerifyOnUserDismiss(
-                            observedClearances = observedCfs,
-                            initialClearances = baselineInitial,
-                            purgedStaleClearances = purgedStaleClearances,
-                            probedFailedClearances = modalProbedFailedClearances.toSet()
-                        )
                         if (rotatedDuringModal) {
+                            do_.linux.lindo.core.network.CfClearanceAuthority.selectRotatedVerifyCandidate(
+                                observedClearances = rawObservedCfs,
+                                initialClearances = baselineInitial,
+                                purgedStaleClearances = purgedStaleSet,
+                                probedFailedClearances = modalProbedFailedClearances.toSet()
+                            )?.let { do_.linux.lindo.core.network.CfClearanceAuthority.noteVerifyRotated(it) }
                             resetPostVerifyGuardsAndRefreshOriginAsync(cm, effectiveCookies, canPromoteVerified = true)
+                            if (!do_.linux.lindo.core.network.NetworkPolicyEngine.verifyCoordinator.isActive() &&
+                                UserApiKeyAuthManager.isAuthorized()
+                            ) {
+                                triggerSessionBootstrapAsync(reason = "cf_recover_dismiss_rotated", force = true)
+                            }
                             LinDoDiagnosticLogger.info(
                                 DiagnosticCategory.AUTH,
                                 "SiteVerify",
@@ -1740,14 +1827,18 @@ class MainActivity : ComponentActivity() {
                             onLoginSuccess()
                             return@dismissed
                         }
-                        // 仅当验证前备份的 cf_clearance 未被实测挑战证伪时才原样恢复，严禁把已知死票据伪造成非 HttpOnly 副本塞回 WebKit！
-                        if (!openedClearanceWasChallenged && !openedClearance.isNullOrBlank()) {
+                        // 仅当进入验证前备份的 cf_clearance 未被真实 403 挑战证伪时才原样恢复（保留原始 Partitioned 属性并同步确认健康），
+                        // 严禁把已被服务端 403 拒绝的死票据洗白塞回 WebKit！
+                        val effBackupCf = currentEffectiveOpenedClearance()
+                        val effBackupChallenged = currentEffectiveOpenedWasChallenged()
+                        val effBackupSpecs = currentEffectiveOpenedRawCfSpecs()
+                        if (!oneShotForceRefresh && !effBackupChallenged && !effBackupCf.isNullOrBlank()) {
                             activityScope.launch {
                                 restoreBackupCfClearanceInWebKit(
                                     cookieManager = cm,
-                                    backupCf = openedClearance,
-                                    backupWasChallenged = openedClearanceWasChallenged,
-                                    rawCookieSpecs = openedRawCfSpecs
+                                    backupCf = effBackupCf,
+                                    backupWasChallenged = false,
+                                    rawCookieSpecs = effBackupSpecs
                                 )
                             }
                         }
@@ -1761,18 +1852,19 @@ class MainActivity : ComponentActivity() {
                     runCatching {
                         val cm = MainActivity.currentWebViewCookieManager()
                         val latestCookies = cm.getCookie("https://linux.do").orEmpty()
-                        val effectiveCookies = if (purgedStaleClearances.isNotEmpty()) {
+                        val purgedStaleSet = currentPurgedStaleClearances()
+                        val effectiveCookies = if (purgedStaleSet.isNotEmpty()) {
                             do_.linux.lindo.core.network.ManualForceRefreshPolicy.stripRejectedStaleClearance(
                                 rawCookies = latestCookies,
-                                purgedStaleClearances = purgedStaleClearances
+                                purgedStaleClearances = purgedStaleSet
                             )
                         } else {
                             latestCookies
                         }
                         val latestClearance = getCookieValue(effectiveCookies, "cf_clearance")
                         val rotated = !latestClearance.isNullOrBlank() &&
-                            latestClearance !in initialModalClearances &&
-                            latestClearance !in purgedStaleClearances &&
+                            latestClearance !in currentEffectiveModalInitialClearances() &&
+                            latestClearance !in purgedStaleSet &&
                             !CfClearanceAuthority.isChallenged(latestClearance)
                         if (effectiveCookies.isNotBlank()) {
                             CookieSentinel.syncFromAuthoritativeBrowserCookieString(effectiveCookies, verified = rotated)
@@ -1798,10 +1890,24 @@ class MainActivity : ComponentActivity() {
                     NetworkRecoveryPolicy.androidVerifying = false
                     val cm = MainActivity.currentWebViewCookieManager()
                     val latestCookies = runCatching { cm.getCookie("https://linux.do").orEmpty() }.getOrDefault("")
-                    val effectiveCookies = if (purgedStaleClearances.isNotEmpty()) {
+                    val purgedStaleSet = currentPurgedStaleClearances()
+                    val baselineInitial = currentEffectiveModalInitialClearances()
+                    val rawObservedAfterSuccess = getAllCookieValues(latestCookies, "cf_clearance")
+                    val hasRotatedAfterSuccess = do_.linux.lindo.core.network.CfClearanceAuthority.selectRotatedVerifyCandidate(
+                        observedClearances = rawObservedAfterSuccess,
+                        initialClearances = baselineInitial,
+                        purgedStaleClearances = purgedStaleSet,
+                        probedFailedClearances = modalProbedFailedClearances.toSet()
+                    ) != null
+                    val stripSet = when {
+                        purgedStaleSet.isNotEmpty() -> purgedStaleSet
+                        hasRotatedAfterSuccess -> baselineInitial
+                        else -> emptySet()
+                    }
+                    val effectiveCookies = if (stripSet.isNotEmpty()) {
                         do_.linux.lindo.core.network.ManualForceRefreshPolicy.stripRejectedStaleClearance(
                             rawCookies = latestCookies,
-                            purgedStaleClearances = purgedStaleClearances
+                            purgedStaleClearances = stripSet
                         )
                     } else {
                         latestCookies
@@ -1809,7 +1915,7 @@ class MainActivity : ComponentActivity() {
                     val observedAfterSuccess = getAllCookieValues(effectiveCookies, "cf_clearance")
                     val canPromoteVerified = !isVerifyUrl || observedAfterSuccess.any {
                         !CfClearanceAuthority.isChallenged(it) &&
-                            it !in purgedStaleClearances &&
+                            it !in purgedStaleSet &&
                             it !in modalProbedFailedClearances
                     }
                     if (isVerifyUrl) {
@@ -1820,6 +1926,11 @@ class MainActivity : ComponentActivity() {
                             canPromoteVerified = canPromoteVerified,
                             csrfUpdatedInModal = hasFreshModalCsrf
                         )
+                        if (!do_.linux.lindo.core.network.NetworkPolicyEngine.verifyCoordinator.isActive() &&
+                            UserApiKeyAuthManager.isAuthorized()
+                        ) {
+                            triggerSessionBootstrapAsync(reason = "cf_recover_manual", force = true)
+                        }
                         passedWebSession = modalSessionNonce
                         onLoginSuccess()
                     } else {
@@ -1856,6 +1967,9 @@ class MainActivity : ComponentActivity() {
         }
         UserApiKeyAuthManager.webViewBinaryFetcher = { targetUrl ->
             AccountSessionGate.read { fetchBinaryViaWebViewBridge(targetUrl) }
+        }
+        UserApiKeyAuthManager.webViewConnectHtmlFetcher = { allowInteractiveEscalation ->
+            AccountSessionGate.read { fetchConnectPageHtmlViaWebView(allowInteractiveEscalation) }
         }
         PlatformMediaPicker.launchPicker = { mimeType, onPicked ->
             pendingMediaPickCallback = onPicked
@@ -2170,8 +2284,16 @@ class MainActivity : ComponentActivity() {
         if (wv !== apiWebView) return
         if (isFinishing || isDestroyed) return
         val decorGroup = window?.decorView as? ViewGroup ?: return
-        val host = apiWebViewHost?.takeIf { it.parent === decorGroup } ?: android.widget.FrameLayout(this).apply {
-            alpha = 0f
+        val dm = resources.displayMetrics
+        val viewportW = dm.widthPixels.coerceAtLeast(360)
+        val viewportH = dm.heightPixels.coerceAtLeast(640)
+        val host = apiWebViewHost?.takeIf { it.parent === decorGroup } ?: object : android.widget.FrameLayout(this) {
+            override fun dispatchTouchEvent(ev: android.view.MotionEvent?): Boolean = false
+        }.apply {
+            // 与 ensureSilentVerifyHost 对齐使用 0.01f（避免 Android HWUI 对 alpha = 0f 执行剔除节流导致 FingerprintJS/定时器异常）
+            alpha = 0.01f
+            clipChildren = true
+            clipToPadding = true
             isClickable = false
             isFocusable = false
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
@@ -2182,7 +2304,7 @@ class MainActivity : ComponentActivity() {
         if (wv.parent !== host) {
             (wv.parent as? ViewGroup)?.removeView(wv)
             host.removeAllViews()
-            host.addView(wv, android.widget.FrameLayout.LayoutParams(1, 1))
+            host.addView(wv, android.widget.FrameLayout.LayoutParams(viewportW, viewportH))
         }
     }
 
@@ -2739,11 +2861,14 @@ class MainActivity : ComponentActivity() {
             apiWebView = wv
             apiWebViewGeneration += 1L
             attachApiWebViewInTinyHost(wv)
+            val dm = resources.displayMetrics
+            val viewportW = dm.widthPixels.coerceAtLeast(360)
+            val viewportH = dm.heightPixels.coerceAtLeast(640)
             wv.measure(
-                View.MeasureSpec.makeMeasureSpec(1, View.MeasureSpec.EXACTLY),
-                View.MeasureSpec.makeMeasureSpec(1, View.MeasureSpec.EXACTLY)
+                View.MeasureSpec.makeMeasureSpec(viewportW, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(viewportH, View.MeasureSpec.EXACTLY)
             )
-            wv.layout(0, 0, 1, 1)
+            wv.layout(0, 0, viewportW, viewportH)
             if (UserPresenceService.isForeground) {
                 wv.onResume()
                 wv.resumeTimers()
@@ -2803,7 +2928,9 @@ class MainActivity : ComponentActivity() {
             if (!forceReload && documentReady()) return@withLock true
             val drainDeadline = System.currentTimeMillis() + 1_200L
             while (System.currentTimeMillis() < drainDeadline &&
-                (pendingHttpCallbacks.isNotEmpty() || pendingBinaryCallbacks.isNotEmpty())
+                (pendingHttpCallbacks.isNotEmpty() ||
+                    pendingBinaryCallbacks.isNotEmpty() ||
+                    pendingBootstrapCallbacks.isNotEmpty())
             ) {
                 delay(50L)
             }
@@ -2908,6 +3035,253 @@ class MainActivity : ComponentActivity() {
         return host
     }
 
+    private fun ensureConnectProbeHost(): ViewGroup? {
+        val decorGroup = window?.decorView as? ViewGroup ?: return null
+        connectProbeHost?.takeIf { it.parent === decorGroup }?.let { return it }
+        val host = object : android.widget.FrameLayout(this@MainActivity) {
+            override fun dispatchTouchEvent(ev: android.view.MotionEvent?): Boolean = false
+        }.apply {
+            alpha = 0.01f
+            clipChildren = true
+            clipToPadding = true
+            isClickable = false
+            isFocusable = false
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            layoutParams = ViewGroup.LayoutParams(1, 1)
+        }
+        decorGroup.addView(host)
+        connectProbeHost = host
+        return host
+    }
+
+    /**
+     * 通过独立 `1x1` 硬件加速顶层 WebView 导航读取 `https://connect.linux.do/` 真实 DOM：
+     * - 跨子域 `connect.linux.do` -> `linux.do/session/sso_provider` -> `connect.linux.do` 必须走顶层文档导航才能携带 `SameSite=Lax` 会话并绕开跨域 `fetch` 的 CORP/CORS 阻断；
+     * - 遇到非交互 Turnstile 挑战时静默等待最多 8s 自动放行，仅当确认需人工点击且 `allowInteractiveEscalation == true` 时复用统一安全验证窗。
+     */
+    private suspend fun fetchConnectPageHtmlViaWebView(
+        allowInteractiveEscalation: Boolean
+    ): String? {
+        if (isFinishing || isDestroyed || !UserApiKeyAuthManager.isAuthorized()) return null
+        return connectProbeWebViewMutex.withLock {
+            if (isFinishing || isDestroyed || !UserApiKeyAuthManager.isAuthorized()) return@withLock null
+            val firstOutcome = runSingleConnectProbePass()
+            if (!firstOutcome.first.isNullOrBlank()) {
+                return@withLock firstOutcome.first
+            }
+            if (firstOutcome.second && allowInteractiveEscalation && !isFinishing && !isDestroyed) {
+                val passed = verifyInteractiveChallengeSession()
+                if (passed && !isFinishing && !isDestroyed && UserApiKeyAuthManager.isAuthorized()) {
+                    return@withLock runSingleConnectProbePass().first
+                }
+            }
+            null
+        }
+    }
+
+    private suspend fun runSingleConnectProbePass(): Pair<String?, Boolean> {
+        if (isFinishing || isDestroyed) return null to false
+        runOnCookieIo {
+            val cm = MainActivity.currentWebViewCookieManager()
+            ensureAuthCookiesInWebKit(cm)
+            runCatching { cm.flush() }
+        }
+        val wakeSignal = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
+        val mainFrameFailed = java.util.concurrent.atomic.AtomicBoolean(false)
+        val jsInteractiveBegin = java.util.concurrent.atomic.AtomicBoolean(false)
+        val cfInteractiveListenerJs = """
+            (function(){
+              if(window.__lindoConnectCfHooked)return;
+              window.__lindoConnectCfHooked=true;
+              window.addEventListener('message',function(e){
+                try{
+                  var d=e&&e.data;
+                  if(typeof d==='string'){
+                    var t=d.trim();
+                    if(t==='interactiveBegin'||t==='interactive-begin'||t==='interactiveTimeout'){
+                      console.log('__lindo_connect_cf_interactive__');return;
+                    }
+                    if(t.charAt(0)==='{'){d=JSON.parse(t);}
+                  }
+                  if(d&&d.source==='cloudflare-challenge'&&(d.event==='interactiveBegin'||d.event==='interactiveTimeout')){
+                    console.log('__lindo_connect_cf_interactive__');
+                  }
+                }catch(_){}
+              },false);
+            })();
+        """.trimIndent()
+
+        var probeWv: WebView? = null
+        var extractedHtml: String? = null
+        var needsInteractiveVerify = false
+        try {
+            val created = withContext(Dispatchers.Main) {
+                if (isFinishing || isDestroyed) return@withContext false
+                val host = ensureConnectProbeHost() ?: return@withContext false
+                val cm = currentWebViewCookieManager()
+                val dm = resources.displayMetrics
+                val viewportW = minOf((dm.widthPixels - (32f * dm.density).toInt()).coerceAtLeast(320), (480f * dm.density).toInt()).coerceAtLeast(320)
+                val viewportH = minOf((dm.heightPixels * 0.65f).toInt().coerceAtLeast(420), (520f * dm.density).toInt()).coerceAtLeast(420)
+                val preferredUa = apiWebView?.settings?.userAgentString?.takeIf { it.isNotBlank() }
+                    ?: UserApiKeyAuthManager.customUserAgent?.takeIf { it.isNotBlank() }
+                val wv = WebView(this@MainActivity).apply {
+                    bindWebViewToActiveProfile(this)
+                    isFocusable = false
+                    settings.apply {
+                        javaScriptEnabled = true
+                        domStorageEnabled = true
+                        databaseEnabled = true
+                        useWideViewPort = false
+                        loadWithOverviewMode = false
+                        mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                        if (!preferredUa.isNullOrBlank()) {
+                            userAgentString = preferredUa
+                        }
+                    }
+                    cm.setAcceptCookie(true)
+                    cm.setAcceptThirdPartyCookies(this, true)
+                    if (androidx.webkit.WebViewFeature.isFeatureSupported(androidx.webkit.WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                        runCatching {
+                            androidx.webkit.WebViewCompat.addDocumentStartJavaScript(
+                                this,
+                                cfInteractiveListenerJs,
+                                setOf("https://connect.linux.do", "https://linux.do", "https://challenges.cloudflare.com")
+                            )
+                        }
+                    }
+                    webChromeClient = object : WebChromeClient() {
+                        override fun onConsoleMessage(consoleMessage: android.webkit.ConsoleMessage?): Boolean {
+                            if (consoleMessage?.message() == "__lindo_connect_cf_interactive__") {
+                                jsInteractiveBegin.set(true)
+                                wakeSignal.trySend(Unit)
+                                return true
+                            }
+                            return super.onConsoleMessage(consoleMessage)
+                        }
+                    }
+                    webViewClient = object : WebViewClient() {
+                        override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                            mainFrameFailed.set(true)
+                            wakeSignal.trySend(Unit)
+                            if (probeWv === view) probeWv = null
+                            releaseNativeWebView(view, rendererGone = true)
+                            return true
+                        }
+                        override fun onPageCommitVisible(view: WebView?, url: String?) {
+                            super.onPageCommitVisible(view, url)
+                            wakeSignal.trySend(Unit)
+                        }
+                        override fun onPageFinished(view: WebView?, url: String?) {
+                            super.onPageFinished(view, url)
+                            wakeSignal.trySend(Unit)
+                        }
+                        override fun onReceivedError(
+                            view: WebView?,
+                            request: WebResourceRequest?,
+                            error: android.webkit.WebResourceError?
+                        ) {
+                            super.onReceivedError(view, request, error)
+                            if (request?.isForMainFrame == true) {
+                                mainFrameFailed.set(true)
+                                wakeSignal.trySend(Unit)
+                            }
+                        }
+                        override fun onReceivedSslError(
+                            view: WebView?,
+                            handler: android.webkit.SslErrorHandler?,
+                            error: android.net.http.SslError?
+                        ) {
+                            val hostName = error?.url?.let { runCatching { Uri.parse(it).host }.getOrNull() }
+                            if (do_.linux.lindo.ech.EchGatewayManager.verifyWebViewSslError(error, hostName)) {
+                                handler?.proceed()
+                            } else {
+                                handler?.cancel()
+                            }
+                        }
+                    }
+                }
+                probeWv = wv
+                host.removeAllViews()
+                host.addView(wv, android.widget.FrameLayout.LayoutParams(viewportW, viewportH))
+                wv.onResume()
+                wv.resumeTimers()
+                wv.loadUrl("https://connect.linux.do/")
+                true
+            }
+            if (!created) return null to false
+
+            val startMs = System.currentTimeMillis()
+            val deadlineMs = startMs + 12_500L
+            var clickedLogin = false
+            var clickedApprove = false
+            var challengeFirstSeenMs = 0L
+
+            while (System.currentTimeMillis() < deadlineMs && !mainFrameFailed.get() && !isFinishing && !isDestroyed) {
+                withTimeoutOrNull(250L) { wakeSignal.receive() }
+                val activeWv = probeWv ?: break
+                val script = do_.linux.lindo.core.connect.ConnectDomProbeContract.buildConnectProbeScript(
+                    allowClickLogin = !clickedLogin,
+                    allowClickApprove = !clickedApprove
+                )
+                val rawEval = withContext(Dispatchers.Main) {
+                    if (probeWv !== activeWv || isFinishing || isDestroyed) return@withContext null
+                    val deferred = CompletableDeferred<String?>()
+                    activeWv.evaluateJavascript(script) { res -> deferred.complete(res) }
+                    withTimeoutOrNull(1_500L) { deferred.await() }
+                }
+                val jsonText = decodeJsStringResult(rawEval)
+                val obj = jsonText?.let { runCatching { JSONObject(it) }.getOrNull() } ?: continue
+                if (obj.optBoolean("autoClickedLogin", false)) {
+                    clickedLogin = true
+                }
+                if (obj.optBoolean("autoClickedApprove", false)) {
+                    clickedApprove = true
+                }
+                if (obj.optBoolean("hasMarkers", false)) {
+                    val html = obj.optString("html", "")
+                    if (html.isNotBlank()) {
+                        extractedHtml = html
+                        break
+                    }
+                }
+                if (obj.optBoolean("stuckForumLogin", false)) {
+                    break
+                }
+                if (obj.optBoolean("isChallenge", false)) {
+                    val now = System.currentTimeMillis()
+                    if (challengeFirstSeenMs == 0L) challengeFirstSeenMs = now
+                    if (jsInteractiveBegin.get() || (now - challengeFirstSeenMs) >= do_.linux.lindo.core.network.SilentVerifyPolicy.FOREGROUND_BUDGET_MS) {
+                        needsInteractiveVerify = true
+                        break
+                    }
+                } else {
+                    challengeFirstSeenMs = 0L
+                }
+            }
+
+            if (!extractedHtml.isNullOrBlank()) {
+                runOnCookieIo {
+                    val cm = MainActivity.currentWebViewCookieManager()
+                    runCatching { cm.flush() }
+                    val latest = cm.getCookie("https://linux.do").orEmpty()
+                    if (latest.isNotBlank()) {
+                        CookieSentinel.syncFromAuthoritativeBrowserCookieString(latest)
+                    }
+                }
+            }
+        } finally {
+            val wvToClean = probeWv
+            probeWv = null
+            if (wvToClean != null) {
+                withContext(kotlinx.coroutines.NonCancellable + Dispatchers.Main) {
+                    runCatching { releaseNativeWebView(wvToClean) }
+                }
+            }
+            wakeSignal.close()
+        }
+        return extractedHtml to needsInteractiveVerify
+    }
+
     private fun launchBrowserAuthCustomTab(url: String) {
         val targetUri = Uri.parse(url)
         val launched = runCatching {
@@ -2954,12 +3328,14 @@ class MainActivity : ComponentActivity() {
      * - 若静默轮次已在跑，把该轮升舱并合流等待结果，杜绝重复开窗；
      * - 否则以 `MANUAL` 绕过冷却单飞弹出内置验证窗并等待结果。
      */
-    private suspend fun verifyInteractiveChallengeSession(): Boolean {
+    private suspend fun verifyInteractiveChallengeSession(allowFollowerRetry: Boolean = true): Boolean {
         if (isFinishing || isDestroyed) return false
-        if (PlatformSessionRecovery.forumConnection.stage != ForumConnectionStage.Idle) return false
+        if (PlatformSessionRecovery.forumConnection.stage == ForumConnectionStage.Checking) return false
+        PlatformSessionRecovery.forumConnection.clearIfNotChecking()
         do_.linux.lindo.core.network.NetworkPolicyEngine.clearUserDismissedVerify()
         val callerDeadline = kotlin.coroutines.coroutineContext[do_.linux.lindo.core.network.ActiveCallDeadlineContext]?.deadline
         val coordinator = do_.linux.lindo.core.network.NetworkPolicyEngine.verifyCoordinator
+        val modalBeforeJoin = MainActivity.currentModalSessionNonceForTest()
         coordinator.clearCooldownForManualVerify()
         if (coordinator.isActive()) {
             silentPanelRequested = true
@@ -2976,8 +3352,13 @@ class MainActivity : ComponentActivity() {
                     val followerPassed = decision.deferred.await().passed
                     if (followerPassed) {
                         awaitVerifyCompletionCookieSync()
+                        true
+                    } else if (allowFollowerRetry && MainActivity.currentModalSessionNonceForTest() == modalBeforeJoin) {
+                        // 刚合流的后台静默轮次在升舱前已退出/失败且未曾打开交互面板：立即重新作为 MANUAL Leader 弹出面板，杜绝点击无反应！
+                        verifyInteractiveChallengeSession(allowFollowerRetry = false)
+                    } else {
+                        false
                     }
-                    followerPassed
                 }
                 is do_.linux.lindo.core.network.VerifyJoin.RecentPass -> true
                 is do_.linux.lindo.core.network.VerifyJoin.BlockedByCooldown -> false
@@ -2994,7 +3375,22 @@ class MainActivity : ComponentActivity() {
                         throw ce
                     } finally {
                         if (passed) {
-                            awaitVerifyCompletionCookieSync()
+                            withContext(kotlinx.coroutines.NonCancellable) {
+                                awaitVerifyCompletionCookieSync()
+                                do_.linux.lindo.core.network.NetworkPolicyEngine.clearVerifyAttentionAndSnooze()
+                                do_.linux.lindo.core.network.NetworkPolicyEngine.cf429Classifier.reset()
+                                do_.linux.lindo.core.network.NetworkPolicyEngine.backgroundChallengeTracker.reset()
+                                LinuxDoRepository.clearChallengeCooldown()
+                                PlatformSessionRecovery.forumConnection.reset()
+                                refreshApiWebViewOriginAfterVerify(forceReload = false)
+                                if (UserApiKeyAuthManager.isAuthorized()) {
+                                    ensureDiscourseSessionBootstrap(
+                                        reason = "cf_recover_manual",
+                                        force = true,
+                                        maxWaitMs = 8_500L
+                                    )
+                                }
+                            }
                         }
                         coordinator.finishFlight(
                             round = decision.round,
@@ -3004,11 +3400,6 @@ class MainActivity : ComponentActivity() {
                         )
                     }
                     if (passed) {
-                        do_.linux.lindo.core.network.NetworkPolicyEngine.clearVerifyAttentionAndSnooze()
-                        do_.linux.lindo.core.network.NetworkPolicyEngine.cf429Classifier.reset()
-                        do_.linux.lindo.core.network.NetworkPolicyEngine.backgroundChallengeTracker.reset()
-                        LinuxDoRepository.clearChallengeCooldown()
-                        triggerSessionBootstrapAsync(reason = "cf_recover", force = true)
                         LinuxDoRepository.drainPendingNotificationReadsAsync()
                     }
                     passed
@@ -3029,6 +3420,7 @@ class MainActivity : ComponentActivity() {
      */
     private suspend fun silentRevalidateChallenge(
         previousClearance: String? = null,
+        previousClearanceChallengedByCaller: Boolean = false,
         trigger: do_.linux.lindo.core.network.SilentVerifyTrigger = do_.linux.lindo.core.network.SilentVerifyTrigger.FOREGROUND,
         reason: String = "foreground_challenge",
         isForegroundWrite: Boolean = false,
@@ -3064,7 +3456,15 @@ class MainActivity : ComponentActivity() {
                 )
             ) {
                 is do_.linux.lindo.core.network.VerifyJoin.Leader -> decision.round
-                is do_.linux.lindo.core.network.VerifyJoin.BlockedByCooldown -> return false
+                is do_.linux.lindo.core.network.VerifyJoin.BlockedByCooldown -> {
+                    if (decision.ineffective || previousClearanceChallengedByCaller) {
+                        do_.linux.lindo.core.network.NetworkPolicyEngine.updateVerifyAttentionNeeded(true)
+                        withContext(Dispatchers.Main) {
+                            do_.linux.lindo.ui.PlatformSessionRecovery.verifyPillVisible = true
+                        }
+                    }
+                    return false
+                }
                 is do_.linux.lindo.core.network.VerifyJoin.RecentPass -> return true
                 is do_.linux.lindo.core.network.VerifyJoin.Follower -> {
                     verificationTarget.offer(decision.round, UserApiKeyAuthManager.sessionGeneration, originalRead)
@@ -3078,6 +3478,9 @@ class MainActivity : ComponentActivity() {
                 }
             }
             val startAt = System.currentTimeMillis()
+            if (previousClearanceChallengedByCaller) {
+                CfClearanceAuthority.noteChallenged(previousClearance)
+            }
             verificationTarget.offer(activeRound, UserApiKeyAuthManager.sessionGeneration, originalRead)
             silentForegroundJoinedAtMs.compareAndSet(0L, startAt)
             if (isForegroundWrite) silentForegroundWriteJoined.set(true)
@@ -3107,9 +3510,10 @@ class MainActivity : ComponentActivity() {
             var freshCfDetectedAtMs = 0L
             var typingHoldStartedAtMs = 0L
             var backupClearanceValue: String? = previousClearance?.trim()?.takeIf { it.isNotEmpty() }
-            var backupWasChallenged: Boolean = !backupClearanceValue.isNullOrBlank() &&
-                CfClearanceAuthority.isChallenged(backupClearanceValue)
+            var backupWasChallenged: Boolean = previousClearanceChallengedByCaller ||
+                (!backupClearanceValue.isNullOrBlank() && CfClearanceAuthority.isChallenged(backupClearanceValue))
             var backupRawCfSpecs: List<String> = emptyList()
+            var silentFallbackMainSiteTried = false
             val initialSilentClearances = java.util.Collections.synchronizedSet(LinkedHashSet<String>()).apply {
                 previousClearance?.trim()?.takeIf { it.isNotEmpty() }?.let { add(it) }
                 CookieSentinel.resolveWinningCookies(targetHost = "linux.do")["cf_clearance"]?.value
@@ -3361,6 +3765,11 @@ class MainActivity : ComponentActivity() {
                             return@withContext do_.linux.lindo.core.network.SilentProbeSignal.GONE
                         }
 
+                        if (parsed?.optBoolean("origin404") == true) {
+                            originLanded.set(true)
+                            originLandedAtMs.compareAndSet(0L, now)
+                        }
+
                         if (originLanded.get()) {
                             val csrfFromProbe = parsed?.optString("csrf").orEmpty().ifBlank {
                                 decodeJsStringResult(
@@ -3370,15 +3779,42 @@ class MainActivity : ComponentActivity() {
                                     )
                                 ).orEmpty().trim()
                             }
-                            if (csrfFromProbe.isNotBlank()) {
+                            if (cfRotatedNow) {
+                                if (csrfFromProbe.isNotBlank()) {
+                                    LinuxDoRepository.updateCsrfToken(csrfFromProbe)
+                                }
+                                return@withContext do_.linux.lindo.core.network.SilentProbeSignal.PASSED
+                            }
+                            val onChallengePath = wv.url.orEmpty().contains("/challenge", ignoreCase = true)
+                            if (!onChallengePath && csrfFromProbe.isNotBlank()) {
                                 LinuxDoRepository.updateCsrfToken(csrfFromProbe)
                                 return@withContext do_.linux.lindo.core.network.SilentProbeSignal.PASSED
                             }
+                            // 当 `/challenge` 返回 404 且无新 cf_clearance（或保留旧未拉黑票据但需确认源站放行）时，
+                            // 必须通过同源 `/session/csrf.json` XHR 验证源站确实放行，严禁零票盲目判 PASSED！
+                            val csrfXhrObj = decodeJsStringResult(evalJs(wv, do_.linux.lindo.core.network.forceRefreshCsrfProbeScript()))
+                                ?.let { runCatching { JSONObject(it) }.getOrNull() }
                             val landedAt = originLandedAtMs.get()
-                            if (landedAt > 0L && (now - landedAt) < 400L && parsed?.optBoolean("waiting") == true) {
+                            if (csrfXhrObj == null || csrfXhrObj.optBoolean("pending", false)) {
+                                if (landedAt > 0L && (now - landedAt) < 4_500L) {
+                                    return@withContext do_.linux.lindo.core.network.SilentProbeSignal.PENDING
+                                }
+                                return@withContext do_.linux.lindo.core.network.SilentProbeSignal.GONE
+                            }
+                            if (csrfXhrObj.optBoolean("ok", false) && !csrfXhrObj.optBoolean("challenged", false)) {
+                                csrfXhrObj.optString("csrf").takeIf { it.isNotBlank() }?.let { LinuxDoRepository.updateCsrfToken(it) }
+                                return@withContext do_.linux.lindo.core.network.SilentProbeSignal.PASSED
+                            }
+                            if (!silentFallbackMainSiteTried) {
+                                silentFallbackMainSiteTried = true
+                                originLanded.set(false)
+                                originLandedAtMs.set(0L)
+                                if (tempWv === wv && !mainFrameFailed.get()) {
+                                    wv.loadUrl("https://linux.do/")
+                                }
                                 return@withContext do_.linux.lindo.core.network.SilentProbeSignal.PENDING
                             }
-                            return@withContext do_.linux.lindo.core.network.SilentProbeSignal.PASSED
+                            return@withContext do_.linux.lindo.core.network.SilentProbeSignal.GONE
                         }
 
                         if (parsed?.optBoolean("ok") == true) {
@@ -3480,7 +3916,13 @@ class MainActivity : ComponentActivity() {
                                         !mainFrameFailed.get() &&
                                         wv.url?.startsWith("https://linux.do") == true
                                     if (canHandoff) {
-                                        stashHandoffVerifyWebView(wv, initialSilentClearances.toSet())
+                                        stashHandoffVerifyWebView(
+                                            wv = wv,
+                                            preVerifyClearances = initialSilentClearances.toSet(),
+                                            backupClearance = backupClearanceValue,
+                                            backupWasChallenged = backupWasChallenged,
+                                            backupRawCfSpecs = backupRawCfSpecs
+                                        )
                                     } else {
                                         runCatching { releaseNativeWebView(wv) }
                                     }
@@ -3528,23 +3970,54 @@ class MainActivity : ComponentActivity() {
                     awaitVerifyCompletionCookieSync()
                     succeeded = true
                 } else if (outcome == "passed") {
-                    val latest = runOnCookieIo {
+                    var latest = runOnCookieIo {
                         val cm = MainActivity.currentWebViewCookieManager()
                         runCatching { cm.flush() }
                         cm.getCookie("https://linux.do").orEmpty()
                     }
-                    val allFinalCfs = getAllCookieValues(latest, "cf_clearance")
-                    val freshCf = allFinalCfs.firstOrNull { it !in initialSilentClearances } ?: allFinalCfs.lastOrNull()
-                    val cleanLatest = do_.linux.lindo.core.network.ManualForceRefreshPolicy.stripRejectedStaleClearance(
-                        rawCookies = latest,
-                        purgedStaleClearances = initialSilentClearances.toSet()
-                    )
-                    val hasNewClearance = !freshCf.isNullOrBlank() && freshCf !in initialSilentClearances
+                    var allFinalCfs = getAllCookieValues(latest, "cf_clearance")
+                    val freshCf = allFinalCfs.firstOrNull { it !in initialSilentClearances }
+                    val hasNewClearance = !freshCf.isNullOrBlank()
+                    var restoredUnchallengedBackup = false
+                    // 仅当进入验证前备份的 cf_clearance 未被真实 403 挑战证伪、且 `/challenge` 在源站直接返回 404 时才原样恢复（保留 Partitioned 属性）；
+                    // 若旧票据已被服务端 403 拒绝（backupWasChallenged == true），严禁将其塞回 WebKit 引发写请求死循环！
+                    if (!hasNewClearance &&
+                        allFinalCfs.isEmpty() &&
+                        !backupClearanceValue.isNullOrBlank() &&
+                        !backupWasChallenged &&
+                        !CfClearanceAuthority.isChallenged(backupClearanceValue)
+                    ) {
+                        restoreBackupCfClearanceInWebKit(
+                            cookieManager = MainActivity.currentWebViewCookieManager(),
+                            backupCf = backupClearanceValue,
+                            backupWasChallenged = false,
+                            rawCookieSpecs = backupRawCfSpecs
+                        )
+                        restoredUnchallengedBackup = true
+                        latest = runOnCookieIo {
+                            MainActivity.currentWebViewCookieManager().getCookie("https://linux.do").orEmpty()
+                        }
+                        allFinalCfs = getAllCookieValues(latest, "cf_clearance")
+                    }
+                    val cleanLatest = if (hasNewClearance) {
+                        do_.linux.lindo.core.network.ManualForceRefreshPolicy.stripRejectedStaleClearance(
+                            rawCookies = latest,
+                            purgedStaleClearances = initialSilentClearances.toSet()
+                        )
+                    } else {
+                        latest
+                    }
                     if (cleanLatest.isNotBlank()) {
-                        CookieSentinel.syncFromAuthoritativeBrowserCookieString(cleanLatest, verified = hasNewClearance)
+                        CookieSentinel.syncFromAuthoritativeBrowserCookieString(
+                            cleanLatest,
+                            verified = hasNewClearance || restoredUnchallengedBackup
+                        )
+                    }
+                    if (hasNewClearance && !freshCf.isNullOrBlank()) {
+                        CfClearanceAuthority.noteVerifyRotated(freshCf)
                     }
                     succeeded = true
-                    silentVerifyEffective = hasNewClearance
+                    silentVerifyEffective = hasNewClearance || restoredUnchallengedBackup
                     outcome = if (hasNewClearance) "passed:rotated" else "passed:clean_origin_verified"
                 }
                 if (succeeded) {
@@ -3556,9 +4029,7 @@ class MainActivity : ComponentActivity() {
                     do_.linux.lindo.core.network.NetworkPolicyEngine.backgroundChallengeTracker.reset()
                     LinuxDoRepository.clearChallengeCooldown()
                     PlatformSessionRecovery.forumConnection.reset()
-                    if (!apiMainDocumentCommitted || !apiWebViewOriginHealthy) {
-                        refreshApiWebViewOriginAfterVerify()
-                    }
+                    refreshApiWebViewOriginAfterVerify(forceReload = false)
                     if (UserApiKeyAuthManager.isAuthorized()) {
                         val mustAwaitBootstrapBeforeReplay = isForegroundWrite || silentForegroundWriteJoined.get()
                         if (mustAwaitBootstrapBeforeReplay) {
@@ -3571,11 +4042,11 @@ class MainActivity : ComponentActivity() {
                         do_.linux.lindo.ui.PlatformSessionRecovery.verifyPillVisible = false
                     }
                 } else if (backupClearanceValue != null && !backupWasChallenged) {
-                    // 仅当验证前票据未被挑战证伪时才原样恢复，严禁把已知失效票据回写进 WebKit
+                    // 仅当验证前票据未被真实 403 挑战证伪时才原样恢复回 WebKit
                     restoreBackupCfClearanceInWebKit(
                         cookieManager = MainActivity.currentWebViewCookieManager(),
                         backupCf = backupClearanceValue,
-                        backupWasChallenged = backupWasChallenged,
+                        backupWasChallenged = false,
                         rawCookieSpecs = backupRawCfSpecs
                     )
                 }
@@ -3588,7 +4059,7 @@ class MainActivity : ComponentActivity() {
                             restoreBackupCfClearanceInWebKit(
                                 cookieManager = MainActivity.currentWebViewCookieManager(),
                                 backupCf = backupClearanceValue,
-                                backupWasChallenged = backupWasChallenged,
+                                backupWasChallenged = false,
                                 rawCookieSpecs = backupRawCfSpecs
                             )
                         }
@@ -3603,7 +4074,7 @@ class MainActivity : ComponentActivity() {
                         restoreBackupCfClearanceInWebKit(
                             cookieManager = MainActivity.currentWebViewCookieManager(),
                             backupCf = backupClearanceValue,
-                            backupWasChallenged = backupWasChallenged,
+                            backupWasChallenged = false,
                             rawCookieSpecs = backupRawCfSpecs
                         )
                     }
@@ -3657,7 +4128,8 @@ class MainActivity : ComponentActivity() {
         headers: Map<String, String>,
         allowSilentChallengeRetry: Boolean = true,
         allowOriginLostRetry: Boolean = true,
-        allowRebuildRetry: Boolean = true
+        allowRebuildRetry: Boolean = true,
+        allow429BurstRetry: Boolean = true
     ): Pair<Int, String>? {
         val isRead = method.equals("GET", true) || method.equals("HEAD", true)
         val isBackground = headers.entries.any {
@@ -3743,7 +4215,14 @@ class MainActivity : ComponentActivity() {
         ) {
             callerDeadline?.pause()
             try {
-                ensureDiscourseSessionBootstrap(reason = "pre_write_missing_rt", force = false, maxWaitMs = 7_500L)
+                val forcePreWriteBootstrap = CfClearanceAuthority.hasHealthyIncumbent() ||
+                    do_.linux.lindo.core.network.DiscourseSessionBootstrap.lastAttemptAtMs <= 0L ||
+                    (System.currentTimeMillis() - do_.linux.lindo.core.network.DiscourseSessionBootstrap.lastAttemptAtMs) >= 15_000L
+                ensureDiscourseSessionBootstrap(
+                    reason = "pre_write_missing_rt",
+                    force = forcePreWriteBootstrap,
+                    maxWaitMs = 7_500L
+                )
             } finally {
                 callerDeadline?.resume()
             }
@@ -4043,16 +4522,53 @@ class MainActivity : ComponentActivity() {
         // 2) 验证通过后原请求只重放一次（`allowSilentChallengeRetry = false` 结构性防死循环）；
         // 3) 重放仍命中挑战 → 进入 60s `INEFFECTIVE_COOLDOWN_MS`，如实返回响应（操作类提示「验证未生效，请稍后重试」）。
         if (allowSilentChallengeRetry && !isBackground && isChallengeResponse(bridgeResult)) {
-            val staleCf = CookieSentinel.resolveWinningCookies(targetHost = "linux.do")["cf_clearance"]?.value
-            CfClearanceAuthority.noteChallenged(staleCf)
             val cleanPath = LinDoDiagnosticLogger.sanitizeUrl(url)
                 .removePrefix("https://linux.do")
                 .substringBefore('?')
                 .ifBlank { "/" }
+            if (bridgeResult?.first == 429 &&
+                allow429BurstRetry &&
+                !coordinator.isInCooldown() &&
+                !NetworkRecoveryPolicy.verifying
+            ) {
+                val hasHealthyIncumbent = CfClearanceAuthority.hasHealthyIncumbent()
+                when (val cf429Decision = do_.linux.lindo.core.network.NetworkPolicyEngine.cf429Classifier.classify(hasHealthyIncumbent)) {
+                    is do_.linux.lindo.core.network.Cf429Decision.ShortCooldown -> {
+                        val retryHeaderWaitMs = rawRetryAfter?.takeIf { it.isNotBlank() }?.let {
+                            do_.linux.lindo.core.network.NetworkPolicyEngine.parseRetryAfterMillis(retryAfterHeader = it)
+                        }?.coerceIn(1_000L, 5_000L) ?: 0L
+                        val waitMs = maxOf(cf429Decision.cooldownMs, retryHeaderWaitMs)
+                        LinDoDiagnosticLogger.info(
+                            DiagnosticCategory.NETWORK,
+                            "Cf429Guard",
+                            "First burst 429 challenge with healthy cf_clearance (${method.uppercase()} $cleanPath); backing off ${waitMs}ms without purging clearance"
+                        )
+                        callerDeadline?.pause()
+                        try {
+                            delay(waitMs)
+                        } finally {
+                            callerDeadline?.resume()
+                        }
+                        return executeHttpViaWebViewBridge(
+                            url = url,
+                            method = method,
+                            formParams = formParams,
+                            headers = headers,
+                            allowSilentChallengeRetry = allowSilentChallengeRetry,
+                            allowOriginLostRetry = allowOriginLostRetry,
+                            allowRebuildRetry = allowRebuildRetry,
+                            allow429BurstRetry = false
+                        )
+                    }
+                    do_.linux.lindo.core.network.Cf429Decision.EscalateVerify -> Unit
+                }
+            }
+            val staleCf = CookieSentinel.resolveWinningCookies(targetHost = "linux.do")["cf_clearance"]?.value
             val triggerReason = (if (isRead) "foreground_read:" else "foreground_write:") + "${method.uppercase()} $cleanPath"
             val originalRead = AndroidForumRead.fromRequest(url, method, headers)
             if (silentRevalidateChallenge(
                     previousClearance = staleCf,
+                    previousClearanceChallengedByCaller = true,
                     trigger = do_.linux.lindo.core.network.SilentVerifyTrigger.FOREGROUND,
                     reason = triggerReason,
                     isForegroundWrite = !isRead,
@@ -4067,16 +4583,27 @@ class MainActivity : ComponentActivity() {
                     formParams = formParams,
                     headers = headers,
                     allowSilentChallengeRetry = false,
-                    allowOriginLostRetry = allowOriginLostRetry
+                    allowOriginLostRetry = allowOriginLostRetry,
+                    allow429BurstRetry = false
                 )
                 if (isChallengeResponse(replayResult)) {
                     val postReplayCf = CookieSentinel.resolveWinningCookies(targetHost = "linux.do")["cf_clearance"]?.value
-                    CfClearanceAuthority.noteChallenged(postReplayCf)
+                    val freshlyRotatedInThisRound = !postReplayCf.isNullOrBlank() && postReplayCf != staleCf
+                    // 仅当重放仍携带旧票据（未发生轮换）时才标记 challenged；
+                    // 若本轮 Turnstile 刚刚签发了全新 cf_clearance 却因单接口局部 WAF/速率规则仍返回 403/429，
+                    // 仅由 VerifyCoordinator 启动 60s 防循环冷却，绝不拉黑刚签发的新 cf_clearance（避免后续同步把新票据从 CookieSentinel 抹除）！
+                    if (!freshlyRotatedInThisRound) {
+                        CfClearanceAuthority.noteChallenged(postReplayCf)
+                    }
                     val coolMs = coordinator.recordIneffectiveClearance(passedRound)
+                    do_.linux.lindo.core.network.NetworkPolicyEngine.updateVerifyAttentionNeeded(true)
+                    withContext(Dispatchers.Main) {
+                        do_.linux.lindo.ui.PlatformSessionRecovery.verifyPillVisible = true
+                    }
                     LinDoDiagnosticLogger.warn(
                         DiagnosticCategory.AUTH,
                         "SiteVerify",
-                        "Origin /challenge passed but retry still challenged (${method.uppercase()} $cleanPath -> ${replayResult?.first}), entering ${coolMs / 1000}s cooldown"
+                        "Origin /challenge passed but retry still challenged (${method.uppercase()} $cleanPath -> ${replayResult?.first}, rotatedCf=$freshlyRotatedInThisRound), entering ${coolMs / 1000}s cooldown"
                     )
                 }
                 return replayResult
@@ -4380,8 +4907,15 @@ class MainActivity : ComponentActivity() {
         val replay = uploadOnce(fileName, mimeType, rawBytes)
         if (isChallengeResponse(replay)) {
             val postReplayCf = CookieSentinel.resolveWinningCookies(targetHost = "linux.do")["cf_clearance"]?.value
-            CfClearanceAuthority.noteChallenged(postReplayCf)
+            val freshlyRotatedInThisRound = !postReplayCf.isNullOrBlank() && postReplayCf != staleCf
+            if (!freshlyRotatedInThisRound) {
+                CfClearanceAuthority.noteChallenged(postReplayCf)
+            }
             val coolMs = coordinator.recordIneffectiveClearance(round)
+            do_.linux.lindo.core.network.NetworkPolicyEngine.updateVerifyAttentionNeeded(true)
+            withContext(Dispatchers.Main) {
+                do_.linux.lindo.ui.PlatformSessionRecovery.verifyPillVisible = true
+            }
             LinDoDiagnosticLogger.warn(
                 DiagnosticCategory.AUTH,
                 "SiteVerify",
@@ -4804,6 +5338,9 @@ class MainActivity : ComponentActivity() {
             UserApiKeyAuthManager.uiSplitFraction = prefs.getFloat("ui_split_fraction", 0.5f).coerceIn(0.28f, 0.62f)
             UserApiKeyAuthManager.uiWideSplitEnabled = prefs.getBoolean("ui_wide_split", true)
             LinuxDoRepository.restoreReadTopics(prefs.getString("read_topic_posts", null))
+            do_.linux.lindo.core.network.DiscourseSessionBootstrap.restoreCachedPluginUrl(
+                prefs.getString("discourse_fp_plugin_url", null)
+            )
 
             val savedApiKey = prefs.getString("api_key", null)
             val username = prefs.getString("username", null)
@@ -5148,20 +5685,22 @@ class MainActivity : ComponentActivity() {
         if (backupWasChallenged || CfClearanceAuthority.isChallenged(clean)) return
         withContext(cookieIoDispatcher) {
             val current = runCatching { getCookieValue(cookieManager.getCookie("https://linux.do").orEmpty(), "cf_clearance") }.getOrNull()
-            if (!current.isNullOrBlank()) return@withContext
-            val matchingSpec = rawCookieSpecs.lastOrNull { raw ->
-                val pair = raw.substringBefore(';').trim()
-                pair.substringBefore('=').trim() == "cf_clearance" &&
-                    pair.substringAfter('=', "").trim() == clean
-            } ?: "cf_clearance=$clean; Domain=.linux.do; Path=/; Secure; HttpOnly; SameSite=None"
-            withTimeoutOrNull(1_500L) {
-                suspendCancellableCoroutine<Unit> { cont ->
-                    cookieManager.setCookie("https://linux.do", matchingSpec) {
-                        if (cont.isActive) cont.resume(Unit)
+            if (current.isNullOrBlank()) {
+                val matchingSpec = rawCookieSpecs.lastOrNull { raw ->
+                    val pair = raw.substringBefore(';').trim()
+                    pair.substringBefore('=').trim() == "cf_clearance" &&
+                        pair.substringAfter('=', "").trim() == clean
+                } ?: "cf_clearance=$clean; Domain=.linux.do; Path=/; Secure; HttpOnly; SameSite=None; Partitioned"
+                withTimeoutOrNull(1_500L) {
+                    suspendCancellableCoroutine<Unit> { cont ->
+                        cookieManager.setCookie("https://linux.do", matchingSpec) {
+                            if (cont.isActive) cont.resume(Unit)
+                        }
                     }
                 }
+                runCatching { cookieManager.flush() }
             }
-            runCatching { cookieManager.flush() }
+            CfClearanceAuthority.confirmHealthy(clean)
             CookieSentinel.ingestRawCookieString("cf_clearance=$clean", domain = "linux.do", hostOnly = false)
         }
     }
@@ -5402,6 +5941,7 @@ class MainActivity : ComponentActivity() {
             AppAppearance.onPersist = null
             AppAppearance.onApplyIconAppearance = null
             do_.linux.lindo.core.compose.LocalComposerDrafts.onPersist = null
+            do_.linux.lindo.core.connect.ConnectReportCache.onPersist = null
             UserApiKeyAuthManager.onPersistPendingKey = null
             UserApiKeyAuthManager.openExternalUrlLauncher = null
             UserApiKeyAuthManager.openAuthTabLauncher = null
@@ -5419,6 +5959,7 @@ class MainActivity : ComponentActivity() {
             UserApiKeyAuthManager.webViewHttpExecutor = null
             UserApiKeyAuthManager.webViewJsonFetcher = null
             UserApiKeyAuthManager.webViewBinaryFetcher = null
+            UserApiKeyAuthManager.webViewConnectHtmlFetcher = null
             PlatformMediaPicker.launchPicker = null
             PlatformMediaPicker.webViewBinaryUploadExecutor = null
             PlatformMediaPicker.webViewUploadExecutor = null
@@ -5441,6 +5982,10 @@ class MainActivity : ComponentActivity() {
             (host.parent as? ViewGroup)?.removeView(host)
         }
         silentVerifyHost = null
+        connectProbeHost?.let { host ->
+            (host.parent as? ViewGroup)?.removeView(host)
+        }
+        connectProbeHost = null
         iconManager.flushPendingOnBackground(isChangingConfigurations)
         super.onDestroy()
     }
@@ -5793,7 +6338,7 @@ private fun AndroidWebLoginModal(
     openedAllClearances: Set<String> = emptySet(),
     forceRefresh: Boolean = false,
     sessionNonce: Long = 0L,
-    onHandoffInitialClearancesResolved: ((Set<String>) -> Unit)? = null,
+    onHandoffMetadataResolved: ((HandoffVerifyMetadata) -> Unit)? = null,
     onRecordProbedFailedClearance: ((String) -> Unit)? = null
 ) {
     val purpose = remember(initialUrl, sessionNonce) { do_.linux.lindo.core.network.webPagePurpose(initialUrl) }
@@ -5815,34 +6360,62 @@ private fun AndroidWebLoginModal(
             CfClearanceAuthority.challenged?.trim()?.takeIf { it.isNotEmpty() }?.let { add(it) }
         }
     }
-    var handoffInitialClearances by remember(initialUrl, sessionNonce) { mutableStateOf<Set<String>?>(null) }
+    var handoffMeta by remember(initialUrl, sessionNonce) { mutableStateOf<HandoffVerifyMetadata?>(null) }
     val probedFailedClearances = remember(initialUrl, sessionNonce) { LinkedHashSet<String>() }
-    val purgedStaleClearances = remember(initialUrl, sessionNonce, isVerificationFlow, baseInitialClearances) {
-        if (!isVerificationFlow) emptySet()
-        else baseInitialClearances
+    fun currentEffectiveInitialClearances(): Set<String> = handoffMeta?.preVerifyClearances ?: baseInitialClearances
+    fun currentEffectiveOpenedClearance(): String? = handoffMeta?.backupClearance ?: openedClearance
+    fun currentEffectiveOpenedWasChallenged(): Boolean {
+        val effCf = currentEffectiveOpenedClearance()
+        val rawChallenged = handoffMeta?.backupWasChallenged ?: openedClearanceWasChallenged
+        return !effCf.isNullOrBlank() && (rawChallenged || CfClearanceAuthority.isChallenged(effCf) || effectiveForceRefresh)
     }
-    fun currentEffectiveInitialClearances(): Set<String> = handoffInitialClearances ?: baseInitialClearances
+    fun currentEffectiveOpenedRawCfSpecs(): List<String> =
+        handoffMeta?.backupRawCfSpecs?.takeIf { it.isNotEmpty() } ?: openedRawCfSpecs
+    val purgedStaleClearances = remember(
+        initialUrl,
+        sessionNonce,
+        isVerificationFlow,
+        effectiveForceRefresh,
+        handoffMeta,
+        baseInitialClearances
+    ) {
+        if (!isVerificationFlow || !effectiveForceRefresh) emptySet()
+        else (handoffMeta?.preVerifyClearances ?: baseInitialClearances)
+    }
     fun sanitizeCookiesForSync(raw: String): String {
-        if (!isVerificationFlow || purgedStaleClearances.isEmpty()) return raw
+        if (!isVerificationFlow) return raw
+        val baseline = currentEffectiveInitialClearances()
+        val observed = getAllCookieValues(raw, "cf_clearance")
+        val hasRotated = CfClearanceAuthority.selectRotatedVerifyCandidate(
+            observedClearances = observed,
+            initialClearances = baseline,
+            purgedStaleClearances = purgedStaleClearances,
+            probedFailedClearances = probedFailedClearances
+        ) != null
+        val stripSet = when {
+            purgedStaleClearances.isNotEmpty() -> purgedStaleClearances
+            hasRotated -> baseline
+            else -> emptySet()
+        }
+        if (stripSet.isEmpty()) return raw
         return do_.linux.lindo.core.network.ManualForceRefreshPolicy.stripRejectedStaleClearance(
             rawCookies = raw,
-            purgedStaleClearances = purgedStaleClearances
+            purgedStaleClearances = stripSet
         )
     }
     fun resolveFreshClearanceForForceRefresh(raw: String): String? {
         val allCf = getAllCookieValues(raw, "cf_clearance")
         return allCf.firstOrNull { it !in purgedStaleClearances } ?: allCf.firstOrNull()
     }
-    val openedWasChallenged = remember(initialUrl, sessionNonce, openedClearance, effectiveForceRefresh) {
-        !openedClearance.isNullOrBlank() && (CfClearanceAuthority.isChallenged(openedClearance) || effectiveForceRefresh)
-    }
     var forceRefreshCsrfStatus by remember(initialUrl, sessionNonce) { mutableStateOf<Int?>(null) }
     var forceRefreshCsrfChallenged by remember(initialUrl, sessionNonce) { mutableStateOf(false) }
     var forceRefreshCsrfValue by remember(initialUrl, sessionNonce) { mutableStateOf<String?>(null) }
     var forceRefreshCsrfProbeStartedAtMs by remember(initialUrl, sessionNonce) { mutableStateOf(0L) }
     var rotatedCfProbeStartedAtMs by remember(initialUrl, sessionNonce) { mutableStateOf(0L) }
+    var rotatedCfConfirmInFlight by remember(initialUrl, sessionNonce) { mutableStateOf(false) }
     var rotatedCfFirstSeenAtMs by remember(initialUrl, sessionNonce) { mutableStateOf(0L) }
     var rotatedCfSettleScheduled by remember(initialUrl, sessionNonce) { mutableStateOf(false) }
+    var lastPostChallengeNavAtMs by remember(initialUrl, sessionNonce) { mutableStateOf(0L) }
     val modalScope = remember {
         CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     }
@@ -5861,6 +6434,9 @@ private fun AndroidWebLoginModal(
     var showVerifyChannelRepairHint by remember(initialUrl, sessionNonce) { mutableStateOf(false) }
     var verificationNavigatingAway by remember(initialUrl, sessionNonce) { mutableStateOf(false) }
     var challengeOrigin404Reached by remember(initialUrl, sessionNonce) { mutableStateOf(false) }
+    var origin404CsrfCheckBusyAtMs by remember(initialUrl, sessionNonce) { mutableStateOf(0L) }
+    var postChallengeDocReadyAtMs by remember(initialUrl, sessionNonce) { mutableStateOf(0L) }
+    var keptRecentRotatedClearanceOnOpen by remember(initialUrl, sessionNonce) { mutableStateOf(false) }
     var staleClearancePurgedInModal by remember(initialUrl, sessionNonce) { mutableStateOf(false) }
     var fallbackMainSiteTried by remember(initialUrl, sessionNonce) { mutableStateOf(false) }
     var pageProgress by remember(initialUrl, sessionNonce) { mutableStateOf(0) }
@@ -5878,6 +6454,29 @@ private fun AndroidWebLoginModal(
     var rendererGone by remember { mutableStateOf(false) }
     var pendingUrl by remember { mutableStateOf<String?>(null) }
     var initialLoadDispatched by remember(initialUrl, sessionNonce) { mutableStateOf(false) }
+
+    fun isHoldingPostChallengeConfirmMask(nowMs: Long = System.currentTimeMillis()): Boolean {
+        if (!isVerificationFlow || completed || pageLoadError != null || postChallengeNavCount < 1) return false
+        val latestRaw = runCatching {
+            MainActivity.currentWebViewCookieManager().getCookie("https://linux.do").orEmpty()
+        }.getOrDefault("")
+        val hasCandidate = CfClearanceAuthority.selectRotatedVerifyCandidate(
+            observedClearances = getAllCookieValues(latestRaw, "cf_clearance"),
+            initialClearances = currentEffectiveInitialClearances(),
+            purgedStaleClearances = purgedStaleClearances,
+            probedFailedClearances = probedFailedClearances
+        ) != null
+        val elapsedMs = if (lastPostChallengeNavAtMs > 0L) (nowMs - lastPostChallengeNavAtMs).coerceAtLeast(0L) else 0L
+        val docReadyElapsedMs = if (postChallengeDocReadyAtMs > 0L) (nowMs - postChallengeDocReadyAtMs).coerceAtLeast(0L) else 0L
+        return do_.linux.lindo.core.network.ManualForceRefreshPolicy.shouldHoldPostChallengeConfirmMask(
+            postChallengeNavCount = postChallengeNavCount,
+            elapsedSincePostChallengeNavMs = elapsedMs,
+            hasUnfailedRotatedCandidate = hasCandidate,
+            isRotatedProbeInFlight = rotatedCfConfirmInFlight,
+            documentReady = loginDocumentReady,
+            elapsedSinceDocReadyMs = docReadyElapsedMs
+        )
+    }
     val isDark = LocalLinDoDarkTheme.current
     val modalKeyboardController = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
     val modalFocusManager = androidx.compose.ui.platform.LocalFocusManager.current
@@ -5906,9 +6505,13 @@ private fun AndroidWebLoginModal(
         verificationPageSettledVisible = false
         challengeSeenInModal = false
         postChallengeNavCount = 0
+        lastPostChallengeNavAtMs = 0L
+        postChallengeDocReadyAtMs = 0L
+        keptRecentRotatedClearanceOnOpen = false
         showVerifyChannelRepairHint = false
         verificationNavigatingAway = false
         challengeOrigin404Reached = false
+        origin404CsrfCheckBusyAtMs = 0L
         fallbackMainSiteTried = false
         // Invariant 2: NEVER reset staleClearancePurgedInModal to false on manual ↻ reload,
         // preventing repeated purging of a freshly issued cf_clearance / __cf_bm in the same modal!
@@ -5917,6 +6520,7 @@ private fun AndroidWebLoginModal(
         forceRefreshCsrfValue = null
         forceRefreshCsrfProbeStartedAtMs = 0L
         rotatedCfProbeStartedAtMs = 0L
+        rotatedCfConfirmInFlight = false
         rotatedCfFirstSeenAtMs = 0L
         verificationProbeStartedAtMs = 0L
         initialLoadDispatched = false
@@ -5936,6 +6540,10 @@ private fun AndroidWebLoginModal(
         verificationPageSettledVisible = false
         verificationNavigatingAway = false
         challengeOrigin404Reached = false
+        origin404CsrfCheckBusyAtMs = 0L
+        lastPostChallengeNavAtMs = 0L
+        postChallengeDocReadyAtMs = 0L
+        rotatedCfConfirmInFlight = false
         forceRefreshCsrfStatus = null
         forceRefreshCsrfChallenged = false
         forceRefreshCsrfValue = null
@@ -5983,13 +6591,11 @@ private fun AndroidWebLoginModal(
     ) {
         if (completed) return
         interactiveChallengeActive = false
+        rotatedCfConfirmInFlight = false
         do_.linux.lindo.core.network.NetworkPolicyEngine.clearCsrfCooldown()
         freshCsrf?.takeIf { it.isNotBlank() }?.let { csrf ->
             csrfSyncedInModal = true
             LinuxDoRepository.updateCsrfToken(csrf)
-        }
-        if (!csrfSyncedInModal) {
-            LinuxDoRepository.updateCsrfToken(null)
         }
         completed = true
         val cm = MainActivity.currentWebViewCookieManager()
@@ -6002,19 +6608,21 @@ private fun AndroidWebLoginModal(
             purgedStaleClearances = purgedStaleClearances,
             probedFailedClearances = probedFailedClearances
         )
+        val effOpenedClearance = currentEffectiveOpenedClearance()
+        val effOpenedWasChallenged = currentEffectiveOpenedWasChallenged()
+        val effOpenedRawCfSpecs = currentEffectiveOpenedRawCfSpecs()
         var latestCf = rotatedAfterVerify ?: getCookieValue(effectiveAfterVerify, "cf_clearance")
-        var restoredHealthyBackup = false
-        if (latestCf.isNullOrBlank() &&
+        val restoredHealthyBackup = !effectiveForceRefresh &&
+            latestCf.isNullOrBlank() &&
             challengeOrigin404Reached &&
             !challengeSeenInModal &&
-            !openedClearance.isNullOrBlank() &&
-            !openedClearanceWasChallenged &&
-            !CfClearanceAuthority.isChallenged(openedClearance)
-        ) {
-            restoredHealthyBackup = true
-            latestCf = openedClearance
-            CookieSentinel.ingestRawCookieString("cf_clearance=$openedClearance", domain = "linux.do", hostOnly = false)
-            CfClearanceAuthority.confirmHealthy(openedClearance)
+            !effOpenedClearance.isNullOrBlank() &&
+            !effOpenedWasChallenged &&
+            !CfClearanceAuthority.isChallenged(effOpenedClearance)
+        if (restoredHealthyBackup) {
+            latestCf = effOpenedClearance
+            CfClearanceAuthority.confirmHealthy(effOpenedClearance)
+            CookieSentinel.ingestRawCookieString("cf_clearance=$effOpenedClearance", domain = "linux.do", hostOnly = false)
         }
         val ticketOutcome = if (rotatedAfterVerify != null) {
             do_.linux.lindo.core.network.VerifyTicketOutcome.ROTATED
@@ -6023,8 +6631,8 @@ private fun AndroidWebLoginModal(
         } else {
             CfClearanceAuthority.evaluateVerifyOutcome(
                 freshClearance = latestCf,
-                previousClearance = openedClearance,
-                previousWasChallenged = openedWasChallenged
+                previousClearance = effOpenedClearance,
+                previousWasChallenged = effOpenedWasChallenged
             )
         }
         val isUnchangedPurgedStale = !restoredHealthyBackup &&
@@ -6035,12 +6643,15 @@ private fun AndroidWebLoginModal(
             latestCf !in probedFailedClearances &&
             (ticketOutcome == do_.linux.lindo.core.network.VerifyTicketOutcome.ROTATED ||
                 ticketOutcome == do_.linux.lindo.core.network.VerifyTicketOutcome.EXISTING_VALID)
-        if (effectiveAfterVerify.isNotBlank()) {
+        if (effectiveAfterVerify.isNotBlank() && !restoredHealthyBackup) {
             CookieSentinel.syncFromAuthoritativeBrowserCookieString(effectiveAfterVerify, verified = canPromoteAsVerified)
         }
-        if (restoredHealthyBackup && !openedClearance.isNullOrBlank()) {
-            CookieSentinel.ingestRawCookieString("cf_clearance=$openedClearance", domain = "linux.do", hostOnly = false)
-            CfClearanceAuthority.confirmHealthy(openedClearance)
+        if (rotatedAfterVerify != null) {
+            CfClearanceAuthority.noteVerifyRotated(rotatedAfterVerify)
+        }
+        if (restoredHealthyBackup && !effOpenedClearance.isNullOrBlank()) {
+            CfClearanceAuthority.confirmHealthy(effOpenedClearance)
+            CookieSentinel.ingestRawCookieString("cf_clearance=$effOpenedClearance", domain = "linux.do", hostOnly = false)
         }
         userJson?.let { u ->
             val uname = u.optString("username").trim()
@@ -6063,7 +6674,7 @@ private fun AndroidWebLoginModal(
         val hasCfAfterVerify = !latestCf.isNullOrBlank()
         val verifyEffective = rotatedAfterVerify != null ||
             restoredHealthyBackup ||
-            (!latestCf.isNullOrBlank() && latestCf !in purgedStaleClearances)
+            (!latestCf.isNullOrBlank() && latestCf !in purgedStaleClearances && !CfClearanceAuthority.isChallenged(latestCf))
         LinDoDiagnosticLogger.info(
             DiagnosticCategory.AUTH,
             "SiteVerify",
@@ -6071,12 +6682,12 @@ private fun AndroidWebLoginModal(
         )
         MainActivity.activeInstance?.let { inst ->
             inst.lastVerifyCookieSyncJob = inst.activityScope.launch(MainActivity.cookieIoDispatcher) {
-                if (restoredHealthyBackup && !openedClearance.isNullOrBlank()) {
+                if (restoredHealthyBackup && !effOpenedClearance.isNullOrBlank()) {
                     inst.restoreBackupCfClearanceInWebKit(
                         cookieManager = cm,
-                        backupCf = openedClearance,
-                        backupWasChallenged = openedClearanceWasChallenged,
-                        rawCookieSpecs = openedRawCfSpecs
+                        backupCf = effOpenedClearance,
+                        backupWasChallenged = false,
+                        rawCookieSpecs = effOpenedRawCfSpecs
                     )
                 }
                 runCatching { cm.flush() }
@@ -6147,15 +6758,38 @@ private fun AndroidWebLoginModal(
             if (latestSynced.isNotBlank()) {
                 CookieSentinel.syncFromAuthoritativeBrowserCookieString(latestSynced)
             }
-        }
-
-        // 绝不将中间态 Cookie 出现或续期作为直接完成信号（避免提前 stopLoading 腰斩 `/challenge?__cf_chl_f_tk=...` 最后一步提交重定向）；
-        // 优先等待 `/challenge` 主框架抵达无挑战源站 404 / `ok == true`；
-        // 当 Turnstile 已完成挑战提交重定向（`postChallengeNavCount >= 1`）或新票据已稳定停留 >= 2.2s 却因 `/challenge` 强制 WAF 规则再次回刷挑战页时，
-        // 通过同源 `/session/csrf.json` XHR 验证新 `cf_clearance` 已获源站放行后立即收尾，阻断无限刷盾循环。
-        if (isVerificationFlow && challengeOrigin404Reached && !completed) {
-            completeSiteVerification()
-            return
+            if (webView.url?.startsWith("https://connect.linux.do") == true) {
+                val activeUsername = UserApiKeyAuthManager.currentUser?.username?.trim().orEmpty()
+                if (activeUsername.isNotEmpty()) {
+                    val probeScript = do_.linux.lindo.core.connect.ConnectDomProbeContract.buildConnectProbeScript(
+                        allowClickLogin = false,
+                        allowClickApprove = false
+                    )
+                    webView.evaluateJavascript(probeScript) { rawConnect ->
+                        val connectObj = decodeJsStringResult(rawConnect)?.let { runCatching { JSONObject(it) }.getOrNull() }
+                        if (connectObj?.optBoolean("hasMarkers", false) == true) {
+                            val connectHtml = connectObj.optString("html", "")
+                            if (connectHtml.isNotBlank()) {
+                                val baseline = UserApiKeyAuthManager.fullProfileCache?.let { p ->
+                                    do_.linux.lindo.core.connect.ConnectProfileBaselineSummary(
+                                        trustLevel = p.trustLevel,
+                                        daysVisited = p.daysVisited,
+                                        topicsEntered = p.topicsEntered,
+                                        postsReadCount = p.postsReadCount,
+                                        postCount = p.postCount,
+                                        likesGiven = p.likesGiven,
+                                        likesReceived = p.likesReceived,
+                                        timeReadSeconds = p.timeReadSeconds
+                                    )
+                                }
+                                do_.linux.lindo.core.connect.ConnectStatsParser.parseConnectHtml(connectHtml, baseline)?.let { parsed ->
+                                    do_.linux.lindo.core.connect.ConnectReportCache.put(activeUsername, parsed)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         val nowVerifyProbeMs = System.currentTimeMillis()
@@ -6168,10 +6802,66 @@ private fun AndroidWebLoginModal(
                 probedFailedClearances = probedFailedClearances
             )
         } else null
+
+        // 绝不将中间态 Cookie 出现或续期作为直接完成信号（避免提前 stopLoading 腰斩 `/challenge?__cf_chl_f_tk=...` 最后一步提交重定向）；
+        // 当 `/challenge` 主框架抵达源站 404 时：
+        // - 若已拿到新轮换的 `cf_clearance` 或存在未被挑战的健康备份，立即完成；
+        // - 若当前零票据（`rotatedCandidateNow == null`），必须通过同源 `/session/csrf.json` XHR 验证源站真实放行后再完成，
+        //   若 `/session/csrf.json` 仍返回 403/挑战则回退主站一次触发真实挑战框，杜绝裸 404 零票假通过！
+        if (isVerificationFlow && challengeOrigin404Reached && !completed) {
+            val canRestoreUnchallengedBackup = !effectiveForceRefresh &&
+                !keptRecentRotatedClearanceOnOpen &&
+                !challengeSeenInModal &&
+                !currentEffectiveOpenedClearance().isNullOrBlank() &&
+                !currentEffectiveOpenedWasChallenged()
+            if (rotatedCandidateNow != null || canRestoreUnchallengedBackup) {
+                completeSiteVerification()
+                return
+            }
+            if (origin404CsrfCheckBusyAtMs == 0L || (nowVerifyProbeMs - origin404CsrfCheckBusyAtMs) >= 1_200L) {
+                origin404CsrfCheckBusyAtMs = nowVerifyProbeMs
+                val checkEpoch = loginNavigationEpoch
+                webView.evaluateJavascript(do_.linux.lindo.core.network.forceRefreshCsrfProbeScript()) { rawProbe ->
+                    if (checkEpoch != loginNavigationEpoch || webView !== webViewRef || completed) return@evaluateJavascript
+                    origin404CsrfCheckBusyAtMs = 0L
+                    val probeObj = decodeJsStringResult(rawProbe)?.let { runCatching { JSONObject(it) }.getOrNull() }
+                    if (probeObj == null || probeObj.optBoolean("pending", false)) {
+                        return@evaluateJavascript
+                    }
+                    if (probeObj.optBoolean("ok", false) && !probeObj.optBoolean("challenged", false)) {
+                        completeSiteVerification(freshCsrf = probeObj.optString("csrf"))
+                    } else if (keptRecentRotatedClearanceOnOpen) {
+                        keptRecentRotatedClearanceOnOpen = false
+                        staleClearancePurgedInModal = true
+                        CfClearanceAuthority.noteChallenged(currentEffectiveOpenedClearance())
+                        challengeOrigin404Reached = false
+                        origin404CsrfCheckBusyAtMs = 0L
+                        forceRefreshCsrfStatus = null
+                        forceRefreshCsrfChallenged = false
+                        forceRefreshCsrfValue = null
+                        forceRefreshCsrfProbeStartedAtMs = 0L
+                        modalScope.launch {
+                            runCatching {
+                                MainActivity.activeInstance?.purgeCfCookiesInWebKit(MainActivity.currentWebViewCookieManager())
+                            }
+                            if (!completed && webViewRef === webView) {
+                                webView.loadUrl(networkInitialUrl)
+                            }
+                        }
+                    } else if (!tryFallbackToMainSiteOnce(webView, purgeStaleFirst = false)) {
+                        verificationNavigatingAway = false
+                        pageLoadError = "安全验证未生效，请点击右上角刷新重试"
+                    }
+                }
+            }
+            return
+        }
+
         if (rotatedCandidateNow != null) {
             if (rotatedCfFirstSeenAtMs == 0L) rotatedCfFirstSeenAtMs = nowVerifyProbeMs
         } else {
             rotatedCfFirstSeenAtMs = 0L
+            rotatedCfConfirmInFlight = false
         }
         val readyToConfirmRotatedCf = isVerificationFlow &&
             rotatedCandidateNow != null &&
@@ -6182,15 +6872,18 @@ private fun AndroidWebLoginModal(
         ) {
             val candidateToProbe = rotatedCandidateNow!!
             rotatedCfProbeStartedAtMs = nowVerifyProbeMs
+            rotatedCfConfirmInFlight = true
             val xhrEpoch = loginNavigationEpoch
             webView.evaluateJavascript(do_.linux.lindo.core.network.rotatedClearanceXhrProbeScript(candidateToProbe)) { rawXhr ->
                 if (xhrEpoch != loginNavigationEpoch || webView !== webViewRef || completed) return@evaluateJavascript
                 val xhrObj = decodeJsStringResult(rawXhr)?.let { runCatching { JSONObject(it) }.getOrNull() }
                 if (xhrObj == null || xhrObj.optBoolean("pending", false)) {
                     rotatedCfProbeStartedAtMs = 0L
+                    rotatedCfConfirmInFlight = xhrObj?.optBoolean("pending", false) == true
                     return@evaluateJavascript
                 }
                 rotatedCfProbeStartedAtMs = 0L
+                rotatedCfConfirmInFlight = false
                 val xhrOutcome = do_.linux.lindo.core.network.ManualForceRefreshPolicy.evaluateRotatedXhrProbe(
                     status = xhrObj.optInt("status", 0),
                     challenged = xhrObj.optBoolean("challenged", false)
@@ -6236,15 +6929,7 @@ private fun AndroidWebLoginModal(
                         challengeSeenInModal = true
                     }
                     if (isChallengeNow) {
-                        val latestRawNow = runCatching { cookieManager.getCookie("https://linux.do").orEmpty() }.getOrDefault("")
-                        val stillConfirmingRotatedAfterNav = postChallengeNavCount >= 1 &&
-                            CfClearanceAuthority.selectRotatedVerifyCandidate(
-                                observedClearances = getAllCookieValues(latestRawNow, "cf_clearance"),
-                                initialClearances = currentEffectiveInitialClearances(),
-                                purgedStaleClearances = purgedStaleClearances,
-                                probedFailedClearances = probedFailedClearances
-                            ) != null
-                        if (!stillConfirmingRotatedAfterNav) {
+                        if (!isHoldingPostChallengeConfirmMask()) {
                             verificationNavigatingAway = false
                         }
                         webView.evaluateJavascript(buildVerificationCompactFrameJs(isDark), null)
@@ -6263,10 +6948,37 @@ private fun AndroidWebLoginModal(
                         verificationPageSettledVisible ||
                         showVerifyChannelRepairHint
                     if (result?.optBoolean("ok") == true) {
-                        completeSiteVerification(
-                            freshCsrf = result.optString("csrf"),
-                            userJson = result.optJSONObject("user")
-                        )
+                        val isProbeOrigin404 = challengeOrigin404Reached || result.optBoolean("origin404", false)
+                        if (isProbeOrigin404) {
+                            challengeOrigin404Reached = true
+                            val rawNow = runCatching { cookieManager.getCookie("https://linux.do").orEmpty() }.getOrDefault("")
+                            val rotatedInCallback = CfClearanceAuthority.selectRotatedVerifyCandidate(
+                                observedClearances = getAllCookieValues(rawNow, "cf_clearance"),
+                                initialClearances = currentEffectiveInitialClearances(),
+                                purgedStaleClearances = purgedStaleClearances,
+                                probedFailedClearances = probedFailedClearances
+                            )
+                            val canRestoreBackupNow = !effectiveForceRefresh &&
+                                !keptRecentRotatedClearanceOnOpen &&
+                                !challengeSeenInModal &&
+                                !currentEffectiveOpenedClearance().isNullOrBlank() &&
+                                !currentEffectiveOpenedWasChallenged()
+                            if (rotatedInCallback != null || canRestoreBackupNow) {
+                                completeSiteVerification(
+                                    freshCsrf = result.optString("csrf"),
+                                    userJson = result.optJSONObject("user")
+                                )
+                            } else {
+                                // 零票或保留新票命中 /challenge 404：严禁跳过 /session/csrf.json XHR 盲目判 Passed，交由 challengeOrigin404Reached 分支实测确认！
+                                verificationNavigatingAway = true
+                                tryExtractSessionAndComplete(webView)
+                            }
+                        } else {
+                            completeSiteVerification(
+                                freshCsrf = result.optString("csrf"),
+                                userJson = result.optJSONObject("user")
+                            )
+                        }
                     }
                 }
             }
@@ -6420,11 +7132,19 @@ private fun AndroidWebLoginModal(
                         tryExtractSessionAndComplete(wv)
                     }
                 } else {
-                    // 首次打开 `/challenge` 前一律先删除旧 `cf_clearance`（同一窗口手动点 ↻ 不重复删）
+                    // 首次打开 `/challenge` 前：若几秒内刚刚旋转拿到未拉黑新票据（如用户点「去验证」），先原样保留并在 404 时经 `/session/csrf.json` XHR 实测确认（被拒则自动单次清除重拉）；
+                    // 其余场景一律先删除旧 `cf_clearance`（同一窗口手动点 ↻ 不重复删）。
                     if (isVerificationFlow && !staleClearancePurgedInModal) {
-                        staleClearancePurgedInModal = true
-                        runCatching {
-                            MainActivity.activeInstance?.purgeCfCookiesInWebKit(MainActivity.currentWebViewCookieManager())
+                        val preserveRecentRotated = !effectiveForceRefresh &&
+                            !currentEffectiveOpenedWasChallenged() &&
+                            CfClearanceAuthority.isFreshlyRotatedWithin(currentEffectiveOpenedClearance(), maxAgeMs = 30_000L)
+                        if (preserveRecentRotated) {
+                            keptRecentRotatedClearanceOnOpen = true
+                        } else {
+                            staleClearancePurgedInModal = true
+                            runCatching {
+                                MainActivity.activeInstance?.purgeCfCookiesInWebKit(MainActivity.currentWebViewCookieManager())
+                            }
                         }
                     }
                     if (!completed && webViewRef === wv) {
@@ -6447,13 +7167,15 @@ private fun AndroidWebLoginModal(
     }
 
     // Once a verification document has committed/finished without 404,
-    // never keep an opaque spinner hiding the WebView for 12s; reveal within 800ms and run a one-shot clean-origin CSRF check.
+    // never keep an opaque spinner hiding the WebView for 12s; reveal within 800ms ONLY when not confirming a post-Turnstile rotated cf_clearance.
     LaunchedEffect(isVerificationFlow, loginNavigationEpoch, loginDocumentReady, completed, challengeOrigin404Reached) {
         if (isVerificationFlow && loginDocumentReady && !completed && !challengeOrigin404Reached) {
             delay(800L)
             if (!completed && !challengeOrigin404Reached) {
                 verificationPageSettledVisible = true
-                verificationNavigatingAway = false
+                if (!isHoldingPostChallengeConfirmMask()) {
+                    verificationNavigatingAway = false
+                }
                 interactiveChallengeActive = true
                 val targetWv = webViewRef
                 if (targetWv != null && !challengeSeenInModal && forceRefreshCsrfProbeStartedAtMs == 0L) {
@@ -6485,11 +7207,15 @@ private fun AndroidWebLoginModal(
         }
     }
 
-    // Prevent verificationNavigatingAway from permanently masking a non-completing post-Turnstile page.
+    // Prevent verificationNavigatingAway from permanently masking a non-completing post-Turnstile page,
+    // while strictly holding the mask until rotated cf_clearance XHR confirmation finishes (or hits its 4.5s cap).
     LaunchedEffect(isVerificationFlow, verificationNavigatingAway, loginNavigationEpoch, loginDocumentReady, completed) {
         if (isVerificationFlow && verificationNavigatingAway && loginDocumentReady && !completed) {
             delay(1_200L)
-            if (!completed) {
+            while (!completed && verificationNavigatingAway && isHoldingPostChallengeConfirmMask()) {
+                delay(250L)
+            }
+            if (!completed && !isHoldingPostChallengeConfirmMask() && !challengeOrigin404Reached) {
                 verificationNavigatingAway = false
             }
         }
@@ -6695,9 +7421,9 @@ private fun AndroidWebLoginModal(
                         // Explicit forceRefresh from Settings MUST NOT reuse a pre-purge handoff WebView
                         val handedOff = if (isVerificationFlow && !effectiveForceRefresh) MainActivity.takeHandoffVerifyWebView() else null
                         if (handedOff != null) {
-                            MainActivity.consumeLastTakenHandoffClearances()?.let { preHandoff ->
-                                handoffInitialClearances = preHandoff
-                                onHandoffInitialClearancesResolved?.invoke(preHandoff)
+                            MainActivity.consumeLastTakenHandoffMetadata()?.let { meta ->
+                                handoffMeta = meta
+                                onHandoffMetadataResolved?.invoke(meta)
                             }
                             usedHandoffWebView = true
                             challengeSeenInModal = true
@@ -6757,7 +7483,9 @@ private fun AndroidWebLoginModal(
                                         if (msg == "__lindo_cf_widget_dom__" || msg == "__lindo_cf_interactive_begin__") {
                                             challengeSeenInModal = true
                                             challengeWidgetMounted = true
-                                            verificationNavigatingAway = false
+                                            if (!isHoldingPostChallengeConfirmMask()) {
+                                                verificationNavigatingAway = false
+                                            }
                                             showVerifyChannelRepairHint = false
                                             interactiveChallengeActive = true
                                             return true
@@ -6899,14 +7627,18 @@ private fun AndroidWebLoginModal(
                                         verificationProbeStartedAtMs = 0L
                                         confirmingLogin = false
                                         challengeOrigin404Reached = false
+                                        origin404CsrfCheckBusyAtMs = 0L
+                                        postChallengeDocReadyAtMs = 0L
                                         forceRefreshCsrfStatus = null
                                         forceRefreshCsrfChallenged = false
                                         forceRefreshCsrfValue = null
                                         forceRefreshCsrfProbeStartedAtMs = 0L
                                         rotatedCfProbeStartedAtMs = 0L
+                                        rotatedCfConfirmInFlight = false
                                         if (isVerificationFlow) {
                                             if (challengeSeenInModal || interactiveChallengeActive) {
                                                 postChallengeNavCount++
+                                                lastPostChallengeNavAtMs = System.currentTimeMillis()
                                                 verificationNavigatingAway = true
                                             }
                                             interactiveChallengeActive = false
@@ -6945,24 +7677,55 @@ private fun AndroidWebLoginModal(
                                                     it.value.contains("challenge", ignoreCase = true)
                                             } != false
                                         ) {
-                                            // 加载 `/challenge` 前已清除旧票据，
-                                            // 主框架收到非挑战 404 即证明当前入口已穿过 Cloudflare，立即同步 Cookie 并收起完成！
                                             challengeOrigin404Reached = true
                                             interactiveChallengeActive = false
-                                            completeSiteVerification()
+                                            val rawNow = runCatching { cookieManager.getCookie("https://linux.do").orEmpty() }.getOrDefault("")
+                                            val rotatedNow = CfClearanceAuthority.selectRotatedVerifyCandidate(
+                                                observedClearances = getAllCookieValues(rawNow, "cf_clearance"),
+                                                initialClearances = currentEffectiveInitialClearances(),
+                                                purgedStaleClearances = purgedStaleClearances,
+                                                probedFailedClearances = probedFailedClearances
+                                            )
+                                            val canRestoreUnchallengedBackup = !effectiveForceRefresh &&
+                                                !keptRecentRotatedClearanceOnOpen &&
+                                                !challengeSeenInModal &&
+                                                !currentEffectiveOpenedClearance().isNullOrBlank() &&
+                                                !currentEffectiveOpenedWasChallenged()
+                                            if (rotatedNow != null || canRestoreUnchallengedBackup) {
+                                                completeSiteVerification()
+                                            } else {
+                                                // 零票或保留新票命中 404 时保持恢复遮罩，等待 onPageCommitVisible / onPageFinished 执行同源 `/session/csrf.json` XHR 实测确认
+                                                verificationNavigatingAway = true
+                                            }
                                         }
                                     }
                                 }
 
                                 override fun onPageCommitVisible(view: WebView?, url: String?) {
                                     super.onPageCommitVisible(view, url)
-                                    if (view === webViewRef) loginDocumentReady = true
+                                    if (view === webViewRef) {
+                                        loginDocumentReady = true
+                                        if (isVerificationFlow) {
+                                            if (postChallengeNavCount >= 1 && postChallengeDocReadyAtMs == 0L) {
+                                                postChallengeDocReadyAtMs = System.currentTimeMillis()
+                                            }
+                                            view?.evaluateJavascript(buildVerificationCompactFrameJs(isDark), null)
+                                        }
+                                    }
                                     tryExtractSessionAndComplete(view)
                                 }
 
                                 override fun onPageFinished(view: WebView?, url: String?) {
                                     super.onPageFinished(view, url)
-                                    if (view === webViewRef && url == view?.url) loginDocumentReady = true
+                                    if (view === webViewRef && url == view?.url) {
+                                        loginDocumentReady = true
+                                        if (isVerificationFlow) {
+                                            if (postChallengeNavCount >= 1 && postChallengeDocReadyAtMs == 0L) {
+                                                postChallengeDocReadyAtMs = System.currentTimeMillis()
+                                            }
+                                            view?.evaluateJavascript(buildVerificationCompactFrameJs(isDark), null)
+                                        }
+                                    }
                                     tryExtractSessionAndComplete(view, isPageFinished = true)
                                 }
                             }
@@ -6983,10 +7746,26 @@ private fun AndroidWebLoginModal(
                     }
                 )
                 }
+                val showRecoveryConfirmMaskNow = isVerificationFlow && (completed || verificationNavigatingAway) && pageLoadError == null
+                var sawPostChallengeConfirmMaskInModal by remember(initialUrl, sessionNonce) { mutableStateOf(false) }
+                androidx.compose.runtime.SideEffect {
+                    if (postChallengeNavCount >= 1 && showRecoveryConfirmMaskNow) {
+                        sawPostChallengeConfirmMaskInModal = true
+                    } else if (sawPostChallengeConfirmMaskInModal && postChallengeNavCount >= 1 && !completed && pageLoadError == null && !showRecoveryConfirmMaskNow) {
+                        MainActivity.postChallengeMaskDropCountForTest++
+                    }
+                }
                 if ((confirmingLogin || (isVerificationFlow && (completed || verificationNavigatingAway || (!interactiveChallengeActive && !verificationPageSettledVisible && !showVerifyChannelRepairHint)))) && pageLoadError == null) {
-                    Box(Modifier.fillMaxSize().background(barBg).pointerInput(Unit) {
-                        awaitPointerEventScope { while (true) awaitPointerEvent().changes.forEach { it.consume() } }
-                    }, contentAlignment = Alignment.Center) {
+                    Box(
+                        Modifier
+                            .fillMaxSize()
+                            .let { mod -> if (showRecoveryConfirmMaskNow) mod.testTag("verify_modal_recovery_mask") else mod }
+                            .background(barBg)
+                            .pointerInput(Unit) {
+                                awaitPointerEventScope { while (true) awaitPointerEvent().changes.forEach { it.consume() } }
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
                         LinDoLoadingIndicator(
                             label = when {
                                 isVerificationFlow && (completed || verificationNavigatingAway) -> "安全确认已完成，正在恢复…"

@@ -99,7 +99,7 @@ internal fun webVerificationProbeScript(): String = """
         } catch (_) {}
     }
     if (isOrigin404 || (pathname.indexOf('/challenge') === 0 && document.readyState === 'complete' && metaCsrf)) {
-        return result({ ok: true, originReached: true, csrf: csrfVal, user: readBootedDiscourseUser() });
+        return result({ ok: true, originReached: true, origin404: true, csrf: csrfVal, user: readBootedDiscourseUser() });
     }
     var docCt = ((document.contentType || '') + '').toLowerCase();
     var trimmedBody = (bodyText || '').trim();
@@ -149,7 +149,7 @@ internal fun webVerificationProbeScript(): String = """
  */
 internal fun forceRefreshCsrfProbeScript(): String = """
 (function() {
-    if (location.origin !== 'https://linux.do' || document.readyState === 'loading') return JSON.stringify({pending:true});
+    if (typeof location === 'undefined' || !location || location.origin !== 'https://linux.do') return JSON.stringify({pending:true});
     if (window.__lindoForceRefreshCsrfResult) return JSON.stringify(window.__lindoForceRefreshCsrfResult);
     if (window.__lindoForceRefreshCsrfRunning) return JSON.stringify({pending:true});
     window.__lindoForceRefreshCsrfRunning = true;
@@ -177,7 +177,10 @@ internal fun forceRefreshCsrfProbeScript(): String = """
                 window.__lindoForceRefreshCsrfResult = { status: r.status, challenged: false, ok: true, csrf: csrf };
                 return;
             }
-            window.__lindoForceRefreshCsrfResult = { status: r.status, challenged: false, ok: false };
+            var errBody = await r.text().catch(function() { return ''; });
+            var htmlChallenged = r.status === 403 || r.status === 503 ||
+                /<title>\s*(Just a moment|请稍候|Attention Required|Security Check)/i.test(errBody);
+            window.__lindoForceRefreshCsrfResult = { status: r.status, challenged: htmlChallenged, ok: false };
         } catch (_) {
             window.__lindoForceRefreshCsrfResult = { status: 0, challenged: false, ok: false };
         } finally {
@@ -218,7 +221,7 @@ internal fun rotatedClearanceXhrProbeScript(candidateKey: String): String {
 private val ROTATED_CLEARANCE_XHR_PROBE_TEMPLATE: String = """
 (function() {
     var key = __LINDO_CANDIDATE_KEY__;
-    if (typeof location === 'undefined' || !location || location.origin !== 'https://linux.do' || document.readyState === 'loading') {
+    if (typeof location === 'undefined' || !location || location.origin !== 'https://linux.do') {
         return JSON.stringify({ key: key, pending: true });
     }
     var nowMs = (typeof Date !== 'undefined' && Date.now) ? Date.now() : 0;
@@ -255,6 +258,10 @@ private val ROTATED_CLEARANCE_XHR_PROBE_TEMPLATE: String = """
             if (ok) {
                 var data = await r.json().catch(function() { return null; });
                 csrf = (data && typeof data.csrf === 'string') ? data.csrf : '';
+            } else if (!challenged) {
+                var errBody = await r.text().catch(function() { return ''; });
+                challenged = r.status === 403 || r.status === 503 ||
+                    /<title>\s*(Just a moment|请稍候|Attention Required|Security Check)/i.test(errBody);
             }
             window.__lindoRotatedCfProbe = {
                 key: key,

@@ -12,8 +12,11 @@ import {
 import { buildAuthorFeedbackPayload, LINDO_AUTHOR_USERNAME } from "../components/SecondaryScreens";
 import {
   buildDiscourseSearchQuery,
+  clearCachedConnectReport,
+  getCachedConnectReport,
   parseConnectHtml,
   parseSuggestedTopicsFromTopicDetail,
+  saveCachedConnectReport,
 } from "../lib/api";
 
 describe("markdownPreview — full GFM + Discourse + Obsidian syntax", () => {
@@ -340,5 +343,67 @@ describe("ReaderEnhancements helpers & search query builder", () => {
     const ban = report?.metrics.find((m) => m.label === "被封禁");
     expect(ban?.kind).toBe("status");
     expect(ban?.currentValue).toBe(0);
+  });
+
+  it("rejects unauthenticated login cards, parses .tl3-veto-item & Lv.1 empty-state, and isolates per-user cache", () => {
+    const loginHtml = `
+      <div class="card">
+        <h2 class="card-title">LINUX DO Connect</h2>
+        <p>请使用社区账号登录查看保级进度</p>
+        <a href="/login">登录</a>
+      </div>
+    `;
+    expect(parseConnectHtml(loginHtml, "alice")).toBeNull();
+
+    const vetoHtml = `
+      <div class="card">
+        <h2 class="card-title">信任级别 3 的要求</h2>
+        <span class="badge badge-danger">未达到</span>
+        <div class="tl3-ring">
+          <div class="tl3-ring-circle met" style="--val:58;--max:50;"><span class="tl3-ring-current">58</span></div>
+          <div class="tl3-ring-label">访问天数</div>
+        </div>
+        <div class="tl3-veto-item">
+          <div class="tl3-veto-front"><span class="tl3-veto-label">被禁言</span><span class="tl3-veto-desc">过去 6 个月</span><span class="tl3-veto-value">0</span></div>
+          <div class="tl3-veto-back"><span class="tl3-veto-label">被禁言</span><span class="tl3-veto-desc">过去 6 个月</span><span class="tl3-veto-value">9</span></div>
+        </div>
+        <div class="tl3-veto-item unmet">
+          <div class="tl3-veto-front"><span class="tl3-veto-label">被封禁</span><span class="tl3-veto-desc">过去 6 个月</span><span class="tl3-veto-value">0</span></div>
+          <div class="tl3-veto-back"><span class="tl3-veto-label">被封禁</span><span class="tl3-veto-desc">过去 6 个月</span><span class="tl3-veto-value">1</span></div>
+        </div>
+      </div>
+    `;
+    const vetoParsed = parseConnectHtml(vetoHtml, "alice");
+    expect(vetoParsed?.isLiveConnectData).toBe(true);
+    expect(vetoParsed?.metrics.find((m) => m.label === "被禁言")?.currentValue).toBe(0);
+    expect(vetoParsed?.metrics.find((m) => m.label === "被封禁")?.currentValue).toBe(1);
+    expect(vetoParsed?.metrics.find((m) => m.label === "被封禁")?.isMet).toBe(false);
+
+    const emptyHtml = `
+      <div class="card empty-state">
+        <h2 class="card-title">信任级别 3 的要求</h2>
+        <p>当前 1 级，达到 2 级可查看 3 级进度详情。</p>
+      </div>
+    `;
+    const lv1Parsed = parseConnectHtml(emptyHtml, "newbie", {
+      trustLevel: 1,
+      daysVisited: 15,
+      topicsEntered: 22,
+      postsReadCount: 110,
+      postCount: 4,
+      likesGiven: 2,
+      likesReceived: 1,
+      timeReadSeconds: 3600,
+    });
+    expect(lv1Parsed?.isLiveConnectData).toBe(true);
+    expect(lv1Parsed?.statusBadgeText).toBe("Lv.1 → Lv.2 晋升进度");
+    expect(lv1Parsed?.isQualified).toBe(true);
+
+    clearCachedConnectReport();
+    saveCachedConnectReport("Alice", vetoParsed!);
+    expect(getCachedConnectReport("alice")?.metrics[0]?.currentValue).toBe(58);
+    expect(getCachedConnectReport("bob")).toBeNull();
+    clearCachedConnectReport("alice");
+    expect(getCachedConnectReport("alice")).toBeNull();
   });
 });

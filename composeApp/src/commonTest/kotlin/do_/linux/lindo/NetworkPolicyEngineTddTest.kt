@@ -1,5 +1,6 @@
 package do_.linux.lindo
 
+import do_.linux.lindo.core.compose.toCloudItem
 import do_.linux.lindo.core.network.AdaptiveTokenBucket
 import do_.linux.lindo.core.network.AttemptBudget
 import do_.linux.lindo.core.network.Cf429AdaptiveClassifier
@@ -19,6 +20,7 @@ import do_.linux.lindo.core.network.SilentVerifyTrigger
 import do_.linux.lindo.core.network.CF_MITIGATED_CHALLENGE_PREFIX
 import do_.linux.lindo.core.network.CookieSentinel
 import do_.linux.lindo.core.network.LinuxDoRepository
+import do_.linux.lindo.core.network.ManualForceRefreshPolicy
 import do_.linux.lindo.core.network.UserApiKeyAuthManager
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
@@ -789,6 +791,428 @@ class NetworkPolicyEngineTddTest {
             )
             assertTrue(bridgeJs.contains("cache: isRead ? 'no-store' : 'default'"))
         } finally {
+            NetworkPolicyEngine.resetForTesting()
+            CfClearanceAuthority.reset()
+            CookieSentinel.clearAll()
+        }
+    }
+
+    @Test
+    fun writeReplyVerifyLoopAndClearancePreservationRegression() = runBlocking {
+        NetworkPolicyEngine.resetForTesting()
+        CfClearanceAuthority.reset()
+        CookieSentinel.clearAll()
+        val prevExec = UserApiKeyAuthManager.webViewHttpExecutor
+        val prevPlatformHandles = UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit
+        try {
+            // 1. Cached plugin URL persistence & fast-path probe BEFORE `discoverPluginUrls()` (zero `GET /` HTML burst)
+            do_.linux.lindo.core.network.DiscourseSessionBootstrap.restoreCachedPluginUrl("https://evil.example/not_plugin.js")
+            assertEquals(null, do_.linux.lindo.core.network.DiscourseSessionBootstrap.lastMatchedPluginUrl)
+            val validPluginUrl = "https://linux.do/assets/plugins/discourse-fingerprint-999.digested.js"
+            do_.linux.lindo.core.network.DiscourseSessionBootstrap.restoreCachedPluginUrl(validPluginUrl)
+            assertEquals(validPluginUrl, do_.linux.lindo.core.network.DiscourseSessionBootstrap.lastMatchedPluginUrl)
+
+            val script = do_.linux.lindo.core.network.DiscourseSessionBootstrap.buildBootstrapScript(
+                reqId = "boot_fast_1",
+                freshPlugin = false
+            )
+            val cachedProbeIdx = script.indexOf("const cachedHit = await probePluginUrl(lastPluginUrl, false, null);")
+            val discoverCallIdx = script.indexOf("const candidates = await discoverPluginUrls();")
+            assertTrue(cachedProbeIdx > 0 && discoverCallIdx > cachedProbeIdx, "Cached plugin probe must execute BEFORE discoverPluginUrls()")
+            assertTrue(script.contains("Math.min(3, remaining.length)"), "Cold discovery concurrency must cap at 3")
+
+            // When _rt is healthy (< 5m) and failureStreak == 0, force=true skips redundant re-POST;
+            // when failureStreak > 0 (previous cold_start hit 403), force=true immediately re-runs!
+            do_.linux.lindo.core.network.DiscourseSessionBootstrap.recordOutcome(
+                outcome = do_.linux.lindo.core.network.SessionBootstrapOutcome(ok = true, status = 200, pluginUrl = validPluginUrl),
+                currentToken = "tok_reply",
+                nowMs = 10_000L
+            )
+            assertFalse(
+                do_.linux.lindo.core.network.DiscourseSessionBootstrap.shouldRun(
+                    nowMs = 90_000L,
+                    isAuthorized = true,
+                    currentToken = "tok_reply",
+                    hasRtCookie = true,
+                    force = true
+                ),
+                "Fresh healthy _rt (< 5m) with zero failures must not burst-refresh before write replay"
+            )
+            do_.linux.lindo.core.network.DiscourseSessionBootstrap.recordOutcome(
+                outcome = do_.linux.lindo.core.network.SessionBootstrapOutcome(ok = false, status = 403, cfBlocked = true, phase = "exception"),
+                currentToken = "tok_reply",
+                nowMs = 95_000L
+            )
+            assertTrue(
+                do_.linux.lindo.core.network.DiscourseSessionBootstrap.shouldRun(
+                    nowMs = 96_000L,
+                    isAuthorized = true,
+                    currentToken = "tok_reply",
+                    hasRtCookie = true,
+                    force = true
+                ),
+                "After a 403 bootstrap failure, force=true post-verify recovery MUST run immediately"
+            )
+
+            // 2. sanitizeJsHeaders strips all sec-* (including Sec-CH-UA*), proxy-*, and browser-managed headers
+            val sanitized = do_.linux.lindo.core.network.AndroidWebViewBridgeContract.sanitizeJsHeaders(
+                rawHeaders = mapOf(
+                    "Accept" to "application/json",
+                    "X-Requested-With" to "XMLHttpRequest",
+                    "Discourse-Present" to "true",
+                    "Discourse-Logged-In" to "true",
+                    "Origin" to "https://linux.do",
+                    "Referer" to "https://linux.do/t/123",
+                    "Sec-Fetch-Dest" to "empty",
+                    "Sec-Fetch-Mode" to "cors",
+                    "Sec-Fetch-Site" to "same-origin",
+                    "Sec-CH-UA" to "\"Android WebView\";v=\"135\"",
+                    "Sec-CH-UA-Mobile" to "?1",
+                    "Sec-CH-UA-Platform" to "\"Android\"",
+                    "Upgrade-Insecure-Requests" to "1",
+                    "Cookie" to "_t=x",
+                    "User-Agent" to "Mozilla/5.0"
+                ),
+                hasBrowserSessionCookie = true
+            )
+            assertEquals(
+                setOf("Accept", "X-Requested-With", "Discourse-Present", "Discourse-Logged-In"),
+                sanitized.keys
+            )
+
+            // 3. Lenient read GET 200 OK MUST NOT falsely mark unverified/stale cf_clearance healthy when bootstrap/writes are failing
+            CfClearanceAuthority.reset()
+            CookieSentinel.ingestRawCookieString("_t=tok_reply; cf_clearance=ip_stale_cf", domain = "linux.do")
+            UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit = true
+            UserApiKeyAuthManager.webViewHttpExecutor = { _, _, _, _ ->
+                200 to """{"topic_list":{"topics":[]}}"""
+            }
+            // failureStreak > 0 from line above (403 cfBlocked = true)
+            LinuxDoRepository.fetchTopics(page = 0)
+            assertFalse(
+                CfClearanceAuthority.hasHealthyIncumbent(),
+                "Lenient GET /latest.json 200 OK must NOT whitewash stale cf_clearance while SessionBootstrap is failing with 403"
+            )
+        } finally {
+            UserApiKeyAuthManager.webViewHttpExecutor = prevExec
+            UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit = prevPlatformHandles
+            NetworkPolicyEngine.resetForTesting()
+            CfClearanceAuthority.reset()
+            CookieSentinel.clearAll()
+        }
+    }
+
+    @Test
+    fun postChallengeMaskHold_cf429HealthyProtection_fastReplyZeroDraftDelete_and_androidBgChallengeRegression() = runBlocking {
+        NetworkPolicyEngine.resetForTesting()
+        CfClearanceAuthority.reset()
+        CookieSentinel.clearAll()
+        do_.linux.lindo.core.compose.LocalComposerDrafts.clearAll()
+        val prevExec = UserApiKeyAuthManager.webViewHttpExecutor
+        val prevPlatformHandles = UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit
+        val prevBrowserOnly = UserApiKeyAuthManager.requireBrowserTransportOnly
+        try {
+            // 1. Post-Turnstile confirmation mask hold (`shouldHoldPostChallengeConfirmMask`) prevents <50ms / 240ms / 800ms / 1200ms double-shield exposure
+            assertFalse(
+                ManualForceRefreshPolicy.shouldHoldPostChallengeConfirmMask(
+                    postChallengeNavCount = 0,
+                    elapsedSincePostChallengeNavMs = 20L,
+                    hasUnfailedRotatedCandidate = true,
+                    isRotatedProbeInFlight = true
+                ),
+                "Initial challenge load (navs == 0) must never hold post-submit confirmation mask"
+            )
+            assertTrue(
+                ManualForceRefreshPolicy.shouldHoldPostChallengeConfirmMask(
+                    postChallengeNavCount = 1,
+                    elapsedSincePostChallengeNavMs = 35L,
+                    hasUnfailedRotatedCandidate = false,
+                    isRotatedProbeInFlight = false
+                ),
+                "<650ms settle grace after Turnstile submit must hold mask against <50ms console DOM & 240ms poll"
+            )
+            assertTrue(
+                ManualForceRefreshPolicy.shouldHoldPostChallengeConfirmMask(
+                    postChallengeNavCount = 1,
+                    elapsedSincePostChallengeNavMs = 1_300L,
+                    hasUnfailedRotatedCandidate = true,
+                    isRotatedProbeInFlight = false
+                ),
+                "800ms / 1200ms timers must keep mask while unfailed rotated cf_clearance awaits /session/csrf.json XHR"
+            )
+            assertTrue(
+                ManualForceRefreshPolicy.shouldHoldPostChallengeConfirmMask(
+                    postChallengeNavCount = 1,
+                    elapsedSincePostChallengeNavMs = 2_100L,
+                    hasUnfailedRotatedCandidate = false,
+                    isRotatedProbeInFlight = true
+                ),
+                "In-flight /session/csrf.json XHR confirmation must hold mask until result arrives"
+            )
+            assertFalse(
+                ManualForceRefreshPolicy.shouldHoldPostChallengeConfirmMask(
+                    postChallengeNavCount = 1,
+                    elapsedSincePostChallengeNavMs = 800L,
+                    hasUnfailedRotatedCandidate = false,
+                    isRotatedProbeInFlight = false
+                ),
+                "When no rotated cf_clearance was minted and settle grace elapsed, mask must lift so user can retry"
+            )
+            assertFalse(
+                ManualForceRefreshPolicy.shouldHoldPostChallengeConfirmMask(
+                    postChallengeNavCount = 1,
+                    elapsedSincePostChallengeNavMs = 4_600L,
+                    hasUnfailedRotatedCandidate = true,
+                    isRotatedProbeInFlight = true
+                ),
+                "4.5s hard cap guarantees mask never stalls permanently if XHR hangs"
+            )
+            assertTrue(
+                ManualForceRefreshPolicy.shouldHoldPostChallengeConfirmMask(
+                    postChallengeNavCount = 1,
+                    elapsedSincePostChallengeNavMs = 1_100L,
+                    hasUnfailedRotatedCandidate = false,
+                    isRotatedProbeInFlight = false,
+                    documentReady = false,
+                    elapsedSinceDocReadyMs = 0L
+                ),
+                "Slow VPN post-submit redirect still awaiting onPageCommitVisible must keep holding mask"
+            )
+            assertTrue(
+                ManualForceRefreshPolicy.shouldHoldPostChallengeConfirmMask(
+                    postChallengeNavCount = 1,
+                    elapsedSincePostChallengeNavMs = 1_140L,
+                    hasUnfailedRotatedCandidate = false,
+                    isRotatedProbeInFlight = false,
+                    documentReady = true,
+                    elapsedSinceDocReadyMs = 40L
+                ),
+                "Immediate <50ms console DOM event after slow VPN commit must still get 650ms post-commit settle grace"
+            )
+
+            // 1b. Freshly rotated verification ticket protection for reactive "去验证" (<= 30s) without whitewashing challenged tickets
+            CfClearanceAuthority.selectWinner(listOf("cf_cold_seed"), verified = true, nowMs = 10_000L)
+            assertFalse(
+                CfClearanceAuthority.isFreshlyRotatedWithin("cf_cold_seed", maxAgeMs = 30_000L, nowMs = 12_000L),
+                "Cold-boot cookie seeding must NOT count as a live verification rotation"
+            )
+            CfClearanceAuthority.noteVerifyRotated("cf_live_rot", nowMs = 20_000L)
+            assertTrue(
+                CfClearanceAuthority.isFreshlyRotatedWithin("cf_live_rot", maxAgeMs = 30_000L, nowMs = 22_500L),
+                "Live verification rotation within 30s must be protected on reactive 去验证 open"
+            )
+            assertFalse(
+                CfClearanceAuthority.isFreshlyRotatedWithin("cf_live_rot", maxAgeMs = 30_000L, nowMs = 55_000L),
+                "Rotation protection expires after 30s"
+            )
+            CfClearanceAuthority.noteChallenged("cf_live_rot")
+            assertFalse(
+                CfClearanceAuthority.isFreshlyRotatedWithin("cf_live_rot", maxAgeMs = 30_000L, nowMs = 23_000L),
+                "Challenged ticket must immediately lose rotation protection"
+            )
+
+            // 2. Cf429AdaptiveClassifier protects freshly verified healthy cf_clearance at +54s and resets on 2xx
+            CookieSentinel.syncFromAuthoritativeBrowserCookieString(
+                "_t=tok_user; cf_clearance=cf_verified_1017",
+                verified = true
+            )
+            assertTrue(CfClearanceAuthority.hasHealthyIncumbent())
+            val hitAt54s = NetworkPolicyEngine.cf429Classifier.classify(
+                hasHealthyIncumbent = CfClearanceAuthority.hasHealthyIncumbent(),
+                nowMs = 54_300L
+            )
+            assertTrue(hitAt54s is Cf429Decision.ShortCooldown, "First burst 429 with healthy cf_clearance must back off without purging clearance")
+            assertTrue(CfClearanceAuthority.hasHealthyIncumbent())
+            NetworkPolicyEngine.cf429Classifier.noteHealthy2xx()
+            val nextSingleBurst = NetworkPolicyEngine.cf429Classifier.classify(
+                hasHealthyIncumbent = CfClearanceAuthority.hasHealthyIncumbent(),
+                nowMs = 58_000L
+            )
+            assertTrue(nextSingleBurst is Cf429Decision.ShortCooldown, "2xx recovery must reset 429 burst streak")
+            val sustainedSecondHit = NetworkPolicyEngine.cf429Classifier.classify(
+                hasHealthyIncumbent = CfClearanceAuthority.hasHealthyIncumbent(),
+                nowMs = 60_000L
+            )
+            assertEquals(Cf429Decision.EscalateVerify, sustainedSecondHit, "2nd consecutive 429 within 12s window must escalate to verify")
+
+            // 3. Unchallenged backup restoration stays intact across subsequent verified=false syncs (zero self-deletion)
+            CfClearanceAuthority.clearIncumbent()
+            CfClearanceAuthority.confirmHealthy("cf_verified_1017", nowMs = 70_000L)
+            CookieSentinel.ingestRawCookieString("_t=tok_user; cf_clearance=cf_verified_1017", domain = "linux.do")
+            CookieSentinel.syncFromAuthoritativeBrowserCookieString(
+                "_t=tok_user; cf_clearance=cf_verified_1017",
+                verified = false
+            )
+            assertEquals(
+                "cf_verified_1017",
+                CookieSentinel.resolveWinningCookies(targetHost = "linux.do")["cf_clearance"]?.value,
+                "Restored unchallenged cf_clearance must not be self-deleted on subsequent CookieSentinel sync"
+            )
+
+            // 4. DiscourseSessionBootstrap skips passive cold_start when _rt is already present in CookieManager (zero 15m/rebuild 403 storm)
+            do_.linux.lindo.core.network.DiscourseSessionBootstrap.reset(clearPluginCache = false)
+            assertFalse(
+                do_.linux.lindo.core.network.DiscourseSessionBootstrap.shouldRun(
+                    nowMs = 100_000L,
+                    isAuthorized = true,
+                    currentToken = "tok_user",
+                    hasRtCookie = true,
+                    force = false
+                ),
+                "Cold start / WebView rebuild with _rt already present must skip passive bootstrap"
+            )
+            assertFalse(
+                do_.linux.lindo.core.network.DiscourseSessionBootstrap.shouldRun(
+                    nowMs = 100_000L + 2L * 3600_000L,
+                    isAuthorized = true,
+                    currentToken = "tok_user",
+                    hasRtCookie = true,
+                    force = false
+                ),
+                "Same-session _rt within 6h TTL must not trigger passive bootstrap"
+            )
+
+            // 5. Fast reply without cloud auto-save emits ZERO redundant `DELETE /drafts/topic_X.json?sequence=0`
+            UserApiKeyAuthManager.recordWebSessionLogin(
+                username = "reply_tester",
+                displayName = "Reply Tester",
+                avatarUrl = "",
+                trustLevel = 2,
+                userId = 99
+            )
+            UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit = true
+            UserApiKeyAuthManager.requireBrowserTransportOnly = true
+            val draftHttpLog = java.util.Collections.synchronizedList(mutableListOf<String>())
+            UserApiKeyAuthManager.webViewHttpExecutor = { url, method, form, _ ->
+                draftHttpLog += "${method.uppercase()} $url"
+                when {
+                    method.equals("GET", true) && url.contains("/drafts/topic_3282537.json") ->
+                        200 to """{"draft":null,"draft_sequence":0}"""
+                    method.equals("POST", true) && url.endsWith("/posts.json") ->
+                        200 to """{"id":9001,"topic_id":3282537,"post_number":5,"username":"reply_tester","cooked":"<p>ok</p>"}"""
+                    method.equals("POST", true) && url.endsWith("/drafts.json") -> {
+                        assertEquals("0", form?.get("sequence"))
+                        200 to """{"draft_sequence":1}"""
+                    }
+                    method.equals("DELETE", true) && url.contains("/drafts/") ->
+                        200 to """{"success":"OK"}"""
+                    else -> 200 to "{}"
+                }
+            }
+            val fastDraft = do_.linux.lindo.core.compose.ComposerDraft(
+                owner = "reply_tester",
+                key = "topic_3282537",
+                action = do_.linux.lindo.core.compose.ComposerAction.REPLY,
+                topicId = 3282537
+            )
+            val fastSession = do_.linux.lindo.core.compose.ComposerDraftSession(fastDraft)
+            assertEquals(null, fastSession.prepareWithRemote())
+            assertEquals(null, do_.linux.lindo.core.compose.LocalComposerDrafts.sequence("reply_tester", "topic_3282537"))
+            fastSession.update(fastDraft.copy(raw = "快速回复不落云端草稿"))
+            val pubOut = fastSession.publish {
+                LinuxDoRepository.createPost(topicId = 3282537, raw = "快速回复不落云端草稿", draftKey = "topic_3282537")
+            }
+            assertTrue(pubOut != null)
+            kotlinx.coroutines.delay(80L)
+            assertTrue(
+                draftHttpLog.none { it.startsWith("DELETE ") },
+                "Fast reply without server draft must NEVER fire redundant DELETE /drafts/?sequence=0: $draftHttpLog"
+            )
+
+            // Conversely, if sync() DID save to cloud using cached empty sequence 0, publish() cleans it up without extra pre-sync GET
+            draftHttpLog.clear()
+            val syncedSession = do_.linux.lindo.core.compose.ComposerDraftSession(fastDraft)
+            assertEquals(null, syncedSession.prepareWithRemote())
+            syncedSession.update(fastDraft.copy(raw = "已同步云端的草稿"))
+            assertTrue(syncedSession.sync())
+            assertEquals(
+                listOf("GET https://linux.do/drafts/topic_3282537.json", "POST https://linux.do/drafts.json"),
+                draftHttpLog.toList(),
+                "sync() after prepareWithRemote() must reuse knownEmptyServerSequence without duplicate GET"
+            )
+
+            // 5b. Typing while prepareWithRemote() is in flight and server returns draft=null must NOT stamp sequence=0 onto saved local draft
+            draftHttpLog.clear()
+            do_.linux.lindo.core.compose.LocalComposerDrafts.clearAll()
+            val raceSession = do_.linux.lindo.core.compose.ComposerDraftSession(fastDraft)
+            raceSession.update(fastDraft.copy(raw = "边加载边输入的回复"))
+            assertEquals(null, raceSession.prepareWithRemote())
+            assertEquals(null, raceSession.savedSequence)
+            val persistedLocal = do_.linux.lindo.core.compose.LocalComposerDrafts.get("reply_tester", "topic_3282537")
+            assertTrue(persistedLocal != null && persistedLocal.sequence == null)
+            assertFalse(persistedLocal!!.toCloudItem().sequenceKnown)
+            draftHttpLog.clear()
+            val reopenedSession = do_.linux.lindo.core.compose.ComposerDraftSession(persistedLocal)
+            assertFalse(reopenedSession.existsOnServer)
+            val reopenedPub = reopenedSession.publish {
+                LinuxDoRepository.createPost(topicId = 3282537, raw = persistedLocal.raw, draftKey = "topic_3282537")
+            }
+            assertTrue(reopenedPub != null)
+            kotlinx.coroutines.delay(80L)
+            assertTrue(
+                draftHttpLog.none { it.startsWith("DELETE ") },
+                "Reopened unsynced local draft must NEVER fire DELETE /drafts/?sequence=0: $draftHttpLog"
+            )
+
+            // 6. Android platformHandlesChallengeAndRateLimit=true still tracks background write challenges & pauses mark-read storm, plus createPostBoost Referer
+            val capturedBoostHeaders = mutableMapOf<String, String>()
+            var bgMarkReadHits = 0
+            UserApiKeyAuthManager.webViewHttpExecutor = { url, method, _, headers ->
+                when {
+                    url.contains("/boosts.json") -> {
+                        capturedBoostHeaders.putAll(headers)
+                        200 to """{"boost":{"id":77,"raw":"赞"}}"""
+                    }
+                    url.contains("/notifications/mark-read.json") && method.equals("PUT", true) -> {
+                        bgMarkReadHits += 1
+                        403 to "${CF_MITIGATED_CHALLENGE_PREFIX}<html><title>Just a moment...</title></html>"
+                    }
+                    else -> 200 to "{}"
+                }
+            }
+            val boostOk = LinuxDoRepository.createPostBoost(
+                postId = 25561252,
+                raw = "赞",
+                refererUrl = "https://linux.do/t/topic/3284000/5"
+            )
+            assertTrue(boostOk.ok)
+            assertEquals("https://linux.do/t/topic/3284000/5", capturedBoostHeaders["Referer"])
+
+            CookieSentinel.syncFromAuthoritativeBrowserCookieString("_t=tok_user; cf_clearance=cf_bg_stale", verified = true)
+            LinuxDoRepository.markSingleNotificationRead(501)
+            assertFalse(CfClearanceAuthority.isChallenged("cf_bg_stale"))
+            LinuxDoRepository.markSingleNotificationRead(502)
+            assertTrue(
+                CfClearanceAuthority.isChallenged("cf_bg_stale"),
+                "Android platformHandlesChallengeAndRateLimit=true must still falsify stale clearance on 2nd background write 403"
+            )
+            val hitsBeforeDrain = bgMarkReadHits
+            LinuxDoRepository.acknowledgeNotificationRead(503)
+            LinuxDoRepository.drainPendingNotificationReadsAsync()
+            kotlinx.coroutines.delay(80L)
+            assertEquals(
+                hitsBeforeDrain,
+                bgMarkReadHits,
+                "Pending notification mark-read drain must pause while background write challenge is unresolved"
+            )
+
+            // 7. forceRefreshCsrfProbeScript & rotatedClearanceXhrProbeScript flag 403/503 HTML challenge without blocking on document.readyState === 'loading', and bootstrap matches minified visitorId
+            val csrfProbeJs = do_.linux.lindo.core.network.forceRefreshCsrfProbeScript()
+            assertTrue(csrfProbeJs.contains("r.status === 403 || r.status === 503"))
+            assertFalse(csrfProbeJs.contains("readyState === 'loading'"))
+            val rotatedProbeJs = do_.linux.lindo.core.network.rotatedClearanceXhrProbeScript("cf_cand")
+            assertFalse(rotatedProbeJs.contains("readyState === 'loading'"))
+            assertTrue(rotatedProbeJs.contains("r.status === 403 || r.status === 503"))
+            val bootJs = do_.linux.lindo.core.network.DiscourseSessionBootstrap.buildBootstrapScript("req_test")
+            assertTrue(bootJs.contains("source.indexOf('visitorId') >= 0"))
+            assertTrue(bootJs.contains("const exportsObj = {};"))
+            assertTrue(bootJs.contains("const ret = factory(exportsObj);"))
+        } finally {
+            UserApiKeyAuthManager.webViewHttpExecutor = prevExec
+            UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit = prevPlatformHandles
+            UserApiKeyAuthManager.requireBrowserTransportOnly = prevBrowserOnly
+            UserApiKeyAuthManager.logout()
+            do_.linux.lindo.core.compose.LocalComposerDrafts.clearAll()
             NetworkPolicyEngine.resetForTesting()
             CfClearanceAuthority.reset()
             CookieSentinel.clearAll()

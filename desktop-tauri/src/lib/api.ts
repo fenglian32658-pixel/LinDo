@@ -518,11 +518,15 @@ export async function switchSavedAccount(username: string): Promise<boolean> {
 export async function logoutAccount(removeSaved = true): Promise<void> {
   clearTopicDetailCache();
   resetNotificationReadState();
+  if (removeSaved) {
+    clearCachedConnectReport();
+  }
   diagLog("INFO", "AUTH", "Logout", removeSaved ? "退出登录并移除本地凭据" : "退出当前会话（保留已保存账号）");
   return invoke("logout_account", { removeSaved });
 }
 
 export async function removeSavedAccountInRust(username: string): Promise<void> {
+  clearCachedConnectReport(username);
   return invoke("remove_saved_account", { username });
 }
 
@@ -570,6 +574,7 @@ export async function clearReadHistoryInRust(): Promise<void> {
 
 export async function clearLocalCachesInRust(): Promise<ClearLocalCachesResult> {
   clearTopicDetailCache();
+  clearCachedConnectReport();
   userAvatarMemoryCache.clear();
   knownBadgesCache.clear();
   followFeedCursors.clear();
@@ -2547,12 +2552,24 @@ export function classifyBoostSubmitFailure(err: unknown): {
 /**
  * Sends a Discourse Boost (`POST /discourse-boosts/posts/{id}/boosts.json` with `raw` parameter — aligned 1:1 with LinDoNetworkStack.kt).
  */
-export async function sendPostBoost(postId: number, content: string): Promise<PostBoostItem | null> {
+export async function sendPostBoost(
+  postId: number,
+  content: string,
+  opts?: { topicId?: number; refererUrl?: string }
+): Promise<PostBoostItem | null> {
   const trimmed = content.trim();
+  const rawRef = opts?.refererUrl?.trim();
+  const cleanReferer =
+    rawRef && rawRef.startsWith("https://linux.do/")
+      ? rawRef
+      : opts?.topicId && opts.topicId > 0
+        ? `https://linux.do/t/topic/${opts.topicId}`
+        : "https://linux.do/";
   const data = await mutateJsonOrThrow(
     `https://linux.do/discourse-boosts/posts/${postId}/boosts.json`,
     "POST",
-    { raw: trimmed }
+    { raw: trimmed },
+    { "X-LinDo-Referer": cleanReferer }
   );
   const b = data?.boost || data;
   if (!b?.id) return null;
@@ -4231,14 +4248,92 @@ function parseFirstIntInText(raw: string | null | undefined): number {
   return m ? Number(m[0]) || 0 : 0;
 }
 
+export interface ConnectBaselineSummary {
+  trustLevel: number;
+  daysVisited: number;
+  topicsEntered: number;
+  postsReadCount: number;
+  postCount: number;
+  likesGiven: number;
+  likesReceived: number;
+  timeReadSeconds: number;
+}
+
+const CONNECT_REPORT_CACHE_KEY = "lindo_connect_report_cache_v1";
+let inflightConnectReportPromise: {
+  usernameKey: string;
+  promise: Promise<ConnectTrustLevelReport>;
+} | null = null;
+
+function normalizeConnectUsernameKey(username?: string | null): string {
+  return (username || "").trim().replace(/^@/, "").toLowerCase();
+}
+
+export function getCachedConnectReport(username?: string | null): ConnectTrustLevelReport | null {
+  const key = normalizeConnectUsernameKey(username);
+  if (!key || typeof localStorage === "undefined") return null;
+  try {
+    const raw = localStorage.getItem(CONNECT_REPORT_CACHE_KEY);
+    if (!raw) return null;
+    const map = JSON.parse(raw) as Record<string, ConnectTrustLevelReport>;
+    const hit = map?.[key];
+    if (hit && hit.isLiveConnectData && Array.isArray(hit.metrics) && hit.metrics.length > 0) {
+      return hit;
+    }
+  } catch {
+    // ignore corrupted cache
+  }
+  return null;
+}
+
+export function saveCachedConnectReport(
+  username: string | undefined | null,
+  report: ConnectTrustLevelReport
+): void {
+  const key = normalizeConnectUsernameKey(username);
+  if (!key || !report.isLiveConnectData || !report.metrics?.length || typeof localStorage === "undefined") {
+    return;
+  }
+  try {
+    const raw = localStorage.getItem(CONNECT_REPORT_CACHE_KEY);
+    const map: Record<string, ConnectTrustLevelReport> = raw ? JSON.parse(raw) || {} : {};
+    map[key] = report;
+    localStorage.setItem(CONNECT_REPORT_CACHE_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function clearCachedConnectReport(username?: string | null): void {
+  if (typeof localStorage === "undefined") return;
+  try {
+    if (!username) {
+      localStorage.removeItem(CONNECT_REPORT_CACHE_KEY);
+      return;
+    }
+    const key = normalizeConnectUsernameKey(username);
+    const raw = localStorage.getItem(CONNECT_REPORT_CACHE_KEY);
+    if (!raw) return;
+    const map: Record<string, ConnectTrustLevelReport> = JSON.parse(raw) || {};
+    if (key in map) {
+      delete map[key];
+      localStorage.setItem(CONNECT_REPORT_CACHE_KEY, JSON.stringify(map));
+    }
+  } catch {
+    // ignore
+  }
+}
+
 export function parseConnectHtml(
   htmlContent: string,
-  fallbackUsername?: string
+  fallbackUsername?: string,
+  fallbackSummary?: ConnectBaselineSummary
 ): ConnectTrustLevelReport | null {
   if (
     !htmlContent ||
     (!htmlContent.includes("tl3-ring") &&
       !htmlContent.includes("tl3-bar-item") &&
+      !htmlContent.includes("empty-state") &&
       !htmlContent.includes("card-title") &&
       !/<table/i.test(htmlContent))
   ) {
@@ -4345,8 +4440,38 @@ export function parseConnectHtml(
     }
   });
 
-  // 4. 合规记录状态卡片（被禁言 / 被封禁 · 过去 6 个月）
+  // 4. 合规记录状态卡片（优先 `.tl3-veto-item` 正反面卡片，兜底 `.tl3-status-card` · 过去 6 个月）
+  doc.querySelectorAll(".tl3-veto-item").forEach((vetoEl) => {
+    const isMet = !vetoEl.classList.contains("unmet");
+    const face =
+      (isMet ? vetoEl.querySelector(".tl3-veto-front") : vetoEl.querySelector(".tl3-veto-back")) ||
+      vetoEl.querySelector(".tl3-veto-front") ||
+      vetoEl;
+    const rawLabel = (face?.querySelector(".tl3-veto-label")?.textContent || "").trim();
+    const normalizedLabel = rawLabel.includes("禁言")
+      ? "被禁言"
+      : rawLabel.includes("封禁")
+        ? "被封禁"
+        : rawLabel;
+    if (!normalizedLabel || metrics.some((m) => m.label === normalizedLabel)) return;
+    const sub = (face?.querySelector(".tl3-veto-desc")?.textContent || "").trim() || "过去 6 个月";
+    const valStr = (face?.querySelector(".tl3-veto-value")?.textContent || "").trim();
+    const count = parseFirstIntInText(valStr);
+    metrics.push({
+      label: normalizedLabel,
+      currentValue: count,
+      targetValue: 0,
+      displayCurrent: valStr || String(count),
+      displayTarget: "0",
+      isMet: isMet && count === 0,
+      progress: isMet && count === 0 ? 1 : 0,
+      kind: "status",
+      sublabel: sub,
+    });
+  });
+
   const parsePenaltyStatusCard = (targetLabel: "被禁言" | "被封禁") => {
+    if (metrics.some((m) => m.label === targetLabel)) return true;
     const candidates = Array.from(doc.querySelectorAll("div, span, strong, p, td")).filter(
       (el) => el.children.length === 0 && (el.textContent || "").trim() === targetLabel
     );
@@ -4432,6 +4557,62 @@ export function parseConnectHtml(
     });
   }
 
+  // 6. 解析已登录低等级用户 `div.card.empty-state`（Lv.0 / Lv.1 尚未进入 TL3 周期表），生成真实晋升进度条
+  if (metrics.length === 0) {
+    const emptyCard = doc.querySelector("div.card.empty-state, .empty-state");
+    const hasLoginTrigger = Boolean(
+      doc.querySelector(
+        'a[href*="/login"], a[href*="/oauth"], a[href*="/auth"], a[href*="/oidc"], form[action*="/login"]'
+      )
+    );
+    if (emptyCard && !hasLoginTrigger) {
+      const paragraphs = Array.from(emptyCard.querySelectorAll("p"))
+        .map((p) => (p.textContent || "").trim())
+        .filter(Boolean);
+      const allEmptyText = [title, ...paragraphs].join(" ");
+      const lvlMatch =
+        allEmptyText.match(/当前\s*(\d+)\s*级/) ||
+        allEmptyText.match(/当前信任(?:等级|级别)[:：]?\s*(\d+)/) ||
+        allEmptyText.match(/(\d+)\s*级用户/);
+      const parsedLevel = lvlMatch ? Number(lvlMatch[1]) : fallbackSummary?.trustLevel;
+      if (parsedLevel === 0 || parsedLevel === 1) {
+        const readMinutes = Math.floor((fallbackSummary?.timeReadSeconds ?? 0) / 60);
+        const mkReq = (label: string, cur: number, target: number, suffix = ""): ConnectMetricItem =>
+          makeItem(label, cur, target, `${cur}${suffix}`, `${target}${suffix}`, cur >= target, "bar");
+        const reqMetrics =
+          parsedLevel === 0
+            ? [
+                mkReq("浏览话题", fallbackSummary?.topicsEntered ?? 0, 5),
+                mkReq("已读帖子", fallbackSummary?.postsReadCount ?? 0, 30),
+                mkReq("阅读时间", readMinutes, 10, " 分钟"),
+              ]
+            : [
+                mkReq("访问天数", fallbackSummary?.daysVisited ?? 0, 15, " 天"),
+                mkReq("送出赞", fallbackSummary?.likesGiven ?? 0, 1),
+                mkReq("获赞", fallbackSummary?.likesReceived ?? 0, 1),
+                mkReq("发表回复", fallbackSummary?.postCount ?? 0, 3),
+                mkReq("浏览话题", fallbackSummary?.topicsEntered ?? 0, 20),
+                mkReq("已读帖子", fallbackSummary?.postsReadCount ?? 0, 100),
+                mkReq("阅读时间", readMinutes, 60, " 分钟"),
+              ];
+        const rawSub = paragraphs[0] || `当前 ${parsedLevel} 级，达到 2 级后解锁 100 天保级详情面板`;
+        const subWithUser =
+          cleanUser && !rawSub.includes("@") ? `@${cleanUser} · ${rawSub}` : rawSub;
+        const footer = paragraphs.slice(1).join(" ") || undefined;
+        return {
+          title,
+          subtitle: subWithUser,
+          statusBadgeText: `Lv.${parsedLevel} → Lv.${parsedLevel + 1} 晋升进度`,
+          isQualified: Boolean(fallbackSummary) && reqMetrics.every((m) => m.isMet),
+          timePeriodDays: 100,
+          metrics: reqMetrics,
+          isLiveConnectData: true,
+          footerSummary: footer,
+        };
+      }
+    }
+  }
+
   if (metrics.length === 0) return null;
 
   const lowerBadge = `${badgeClasses} ${badgeText}`.toLowerCase();
@@ -4514,64 +4695,111 @@ export async function fetchConnectTrustLevelReport(
   username: string,
   isDark = true
 ): Promise<ConnectTrustLevelReport> {
-  // 1. 通过内置 WebView 探针（遇到 CF 盾自动升级复用内部安全验证窗）读取 connect.linux.do 实时 100 天滚动数据
-  try {
-    const html = await invoke<string>("fetch_connect_page_html", { isDark });
-    if (html) {
-      const live = parseConnectHtml(html, username);
-      if (live) return live;
-    }
-  } catch {
-    // 若用户主动关闭验证弹窗或为 Lv1/Lv2 无保级面板，平滑降级到真实个人统计档案
+  const userKey = normalizeConnectUsernameKey(username);
+  if (inflightConnectReportPromise && inflightConnectReportPromise.usernameKey === userKey) {
+    return inflightConnectReportPromise.promise;
   }
 
-  // 2. 降级拉取 `/u/{username}.json` + `/u/{username}/summary.json` 真实个人活跃度数据
-  const encoded = encodeURIComponent(username);
-  const [uRoot, sumRoot] = await Promise.all([
-    getJsonOrThrow(`https://linux.do/u/${encoded}.json`),
-    getJsonOrThrow(`https://linux.do/u/${encoded}/summary.json`).catch(() => null),
-  ]);
-  const u = uRoot?.user || {};
-  const us = sumRoot?.user_summary || {};
-  const trustLevel = Number(u.trust_level ?? 1);
-  const daysVisited = Number(us.days_visited ?? 0);
-  const topicsEntered = Number(us.topics_entered ?? 0);
-  const postsRead = Number(us.posts_read_count ?? 0);
-  const topicCount = Number(us.topic_count ?? 0);
-  const postCount = Number(us.post_count ?? 0);
-  const likesGiven = Number(us.likes_given ?? 0);
-  const likesReceived = Number(us.likes_received ?? 0);
-  const readMinutes = Math.round(Number(us.time_read ?? 0) / 60);
+  const run = (async (): Promise<ConnectTrustLevelReport> => {
+    const encoded = encodeURIComponent(username);
+    let loadedProfile: { u: any; us: any } | null = null;
+    const loadProfileOnce = async () => {
+      if (!loadedProfile) {
+        const [uRoot, sumRoot] = await Promise.all([
+          getJsonOrThrow(`https://linux.do/u/${encoded}.json`),
+          getJsonOrThrow(`https://linux.do/u/${encoded}/summary.json`).catch(() => null),
+        ]);
+        loadedProfile = { u: uRoot?.user || {}, us: sumRoot?.user_summary || {} };
+      }
+      return loadedProfile;
+    };
 
-  const mk = (label: string, val: number, suffix = ""): ConnectMetricItem => ({
-    label,
-    currentValue: val,
-    targetValue: 0,
-    displayCurrent: `${val.toLocaleString()}${suffix}`,
-    displayTarget: "--",
-    isMet: false,
-    progress: 0,
-  });
+    // 1. 通过内置顶层 WebView 探针（自动跟随主站 SSO 与 OAuth 登录，遇交互挑战复用安全确认窗）读取 connect.linux.do 实时周期数据
+    try {
+      const html = await invoke<string>("fetch_connect_page_html", { isDark });
+      if (html) {
+        let baseline: ConnectBaselineSummary | undefined;
+        if (html.includes("empty-state")) {
+          const prof = await loadProfileOnce().catch(() => null);
+          if (prof) {
+            baseline = {
+              trustLevel: Number(prof.u.trust_level ?? 1),
+              daysVisited: Number(prof.us.days_visited ?? 0),
+              topicsEntered: Number(prof.us.topics_entered ?? 0),
+              postsReadCount: Number(prof.us.posts_read_count ?? 0),
+              postCount: Number(prof.us.post_count ?? 0),
+              likesGiven: Number(prof.us.likes_given ?? 0),
+              likesReceived: Number(prof.us.likes_received ?? 0),
+              timeReadSeconds: Number(prof.us.time_read ?? 0),
+            };
+          }
+        }
+        const live = parseConnectHtml(html, username, baseline);
+        if (live) {
+          saveCachedConnectReport(username, live);
+          return live;
+        }
+      }
+    } catch {
+      // 若暂态网络波动或用户主动取消验证，优先回退到该账号最近一次真实 Connect 周期缓存
+    }
 
-  return {
-    title: `Lv.${trustLevel} · @${u.username || username}`,
-    subtitle:
-      "当前展示社区累计真实活跃统计（若需开启 100 天保级滚动面板，可点击右上角前往网页版完成首次 Connect 授权）",
-    statusBadgeText: "累计活跃统计",
-    isQualified: trustLevel >= 3,
-    timePeriodDays: 0,
-    isLiveConnectData: false,
-    metrics: [
-      mk("累计访问天数", daysVisited, " 天"),
-      mk("累计浏览话题", topicsEntered),
-      mk("累计已读帖子", postsRead),
-      mk("累计创建话题", topicCount),
-      mk("累计发表回复", postCount),
-      mk("累计送出赞同", likesGiven),
-      mk("累计收到赞同", likesReceived),
-      mk("累计阅读时长", readMinutes, " 分钟"),
-    ],
-  };
+    const cachedLive = getCachedConnectReport(username);
+    if (cachedLive) {
+      return cachedLive;
+    }
+
+    // 2. 首次尚未取得 Connect 周期数据时的个人累计统计兜底
+    const { u, us } = await loadProfileOnce();
+    const trustLevel = Number(u.trust_level ?? 1);
+    const daysVisited = Number(us.days_visited ?? 0);
+    const topicsEntered = Number(us.topics_entered ?? 0);
+    const postsRead = Number(us.posts_read_count ?? 0);
+    const topicCount = Number(us.topic_count ?? 0);
+    const postCount = Number(us.post_count ?? 0);
+    const likesGiven = Number(us.likes_given ?? 0);
+    const likesReceived = Number(us.likes_received ?? 0);
+    const readMinutes = Math.round(Number(us.time_read ?? 0) / 60);
+
+    const mk = (label: string, val: number, suffix = ""): ConnectMetricItem => ({
+      label,
+      currentValue: val,
+      targetValue: 0,
+      displayCurrent: `${val.toLocaleString()}${suffix}`,
+      displayTarget: "--",
+      isMet: false,
+      progress: 0,
+    });
+
+    return {
+      title: `Lv.${trustLevel} · @${u.username || username}`,
+      subtitle:
+        "当前展示社区累计真实活跃统计（可点击右上角刷新或打开网页版 Connect 同步 100 天滚动周期数据）",
+      statusBadgeText: "累计活跃统计",
+      isQualified: trustLevel >= 3,
+      timePeriodDays: 0,
+      isLiveConnectData: false,
+      metrics: [
+        mk("累计访问天数", daysVisited, " 天"),
+        mk("累计浏览话题", topicsEntered),
+        mk("累计已读帖子", postsRead),
+        mk("累计创建话题", topicCount),
+        mk("累计发表回复", postCount),
+        mk("累计送出赞同", likesGiven),
+        mk("累计收到赞同", likesReceived),
+        mk("累计阅读时长", readMinutes, " 分钟"),
+      ],
+    };
+  })();
+
+  inflightConnectReportPromise = { usernameKey: userKey, promise: run };
+  try {
+    return await run;
+  } finally {
+    if (inflightConnectReportPromise?.promise === run) {
+      inflightConnectReportPromise = null;
+    }
+  }
 }
 
 function stripHtmlTags(s: string): string {

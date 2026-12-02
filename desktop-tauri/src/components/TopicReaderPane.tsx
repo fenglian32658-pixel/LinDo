@@ -2687,7 +2687,12 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                 if (!stats.canSubmit || boostSubmitting) return;
                 setBoostSubmitting(true);
                 try {
-                  const created = await sendPostBoost(post.id, rawText.trim());
+                  const boostTopicId = detail?.id ?? summary?.id;
+                  const created = await sendPostBoost(
+                    post.id,
+                    rawText.trim(),
+                    boostTopicId && boostTopicId > 0 ? { topicId: boostTopicId } : undefined
+                  );
                   if (created) {
                     onAppendPosts(
                       [

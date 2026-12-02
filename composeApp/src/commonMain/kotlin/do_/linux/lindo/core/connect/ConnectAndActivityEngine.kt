@@ -8,6 +8,9 @@ import androidx.compose.runtime.setValue
 import do_.linux.lindo.core.copy.LinDoCommonCopy
 import do_.linux.lindo.core.copy.LinDoNetworkCopy
 import do_.linux.lindo.core.runUiSafeStateWrite
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import kotlin.math.roundToInt
 
 /**
@@ -730,6 +733,7 @@ object ScreenTrackEngine {
 /**
  * `connect.linux.do` 单个指标项视觉分类（对齐 Desktop `ConnectMetricItem.kind`）
  */
+@Serializable
 enum class ConnectMetricKind {
     RING,
     BAR,
@@ -741,6 +745,7 @@ enum class ConnectMetricKind {
 /**
  * `connect.linux.do` 单个指标项模型
  */
+@Serializable
 data class ConnectMetricItem(
     val label: String,
     val currentValue: Int,
@@ -762,6 +767,7 @@ data class ConnectMetricItem(
 /**
  * `connect.linux.do` 信任等级与活跃度完整报告
  */
+@Serializable
 data class ConnectTrustLevelReport(
     val title: String,
     val subtitle: String,
@@ -782,14 +788,174 @@ data class ConnectTrustLevelReport(
 )
 
 /**
- * `connect.linux.do` 当前环形、条形、举报配额、合规记录及经典表格布局解析器。
+ * 当 `connect.linux.do` 返回 `<div class="card empty-state">`（Lv.0 / Lv.1 尚未进入 TL3 周期表）时，
+ * 用于拼装真实晋升门槛进度条的个人统计快照。
+ */
+data class ConnectProfileBaselineSummary(
+    val trustLevel: Int,
+    val daysVisited: Int,
+    val topicsEntered: Int,
+    val postsReadCount: Int,
+    val postCount: Int,
+    val likesGiven: Int,
+    val likesReceived: Int,
+    val timeReadSeconds: Int
+)
+
+/**
+ * 按账号隔离持久化的 Connect 周期数据缓存：
+ * - 仅缓存 `isLiveConnectData == true` 的真实 Connect 周期报告，绝不缓存 `/summary.json` 累计兜底数据；
+ * - 支持打开页面时 0ms 首屏秒开，后台单飞刷新完成后静默覆盖并持久化；
+ * - 按 `username.lowercase()` 严格隔离，登出移除账号时同步清理对应条目，杜绝跨账号串数据。
+ */
+object ConnectReportCache {
+    private val jsonCodec = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+    }
+    private val lock = Any()
+    private val reportsByUser = LinkedHashMap<String, ConnectTrustLevelReport>()
+
+    var onPersist: ((String) -> Unit)? = null
+
+    private fun normalizeKey(username: String?): String =
+        username?.trim()?.removePrefix("@")?.lowercase().orEmpty()
+
+    fun get(username: String?): ConnectTrustLevelReport? {
+        val key = normalizeKey(username)
+        if (key.isEmpty()) return null
+        return synchronized(lock) { reportsByUser[key] }
+    }
+
+    fun put(username: String?, report: ConnectTrustLevelReport) {
+        val key = normalizeKey(username)
+        if (key.isEmpty() || !report.isLiveConnectData || report.metrics.isEmpty()) return
+        val encoded = synchronized(lock) {
+            reportsByUser[key] = report
+            runCatching { jsonCodec.encodeToString(reportsByUser.toMap()) }.getOrNull()
+        }
+        if (encoded != null) {
+            runCatching { onPersist?.invoke(encoded) }
+        }
+    }
+
+    fun remove(username: String?) {
+        val key = normalizeKey(username)
+        if (key.isEmpty()) return
+        val encoded = synchronized(lock) {
+            if (reportsByUser.remove(key) == null) return
+            runCatching { jsonCodec.encodeToString(reportsByUser.toMap()) }.getOrNull()
+        }
+        if (encoded != null) {
+            runCatching { onPersist?.invoke(encoded) }
+        }
+    }
+
+    fun restore(rawJson: String?) {
+        val parsed = if (rawJson.isNullOrBlank()) {
+            emptyMap()
+        } else {
+            runCatching {
+                jsonCodec.decodeFromString<Map<String, ConnectTrustLevelReport>>(rawJson)
+            }.getOrDefault(emptyMap())
+        }
+        synchronized(lock) {
+            reportsByUser.clear()
+            for ((k, v) in parsed) {
+                val nk = normalizeKey(k)
+                if (nk.isNotEmpty() && v.isLiveConnectData && v.metrics.isNotEmpty()) {
+                    reportsByUser[nk] = v
+                }
+            }
+        }
+    }
+
+    fun clearAll(persistEmpty: Boolean = false) {
+        synchronized(lock) {
+            reportsByUser.clear()
+        }
+        if (persistEmpty) {
+            runCatching { onPersist?.invoke("{}") }
+        }
+    }
+}
+
+/**
+ * 顶层浏览器导航探测 `connect.linux.do` 页面状态的统一脚本契约：
+ * - 严禁把未登录引导页的 `.card-title` 误判为已就绪数据（必须命中 `.tl3-ring` / `.tl3-bar-item` / `.tl3-quota-card` / `.tl3-veto-item` / `.card.empty-state` / `table` 且不存在未登录跳转入口）；
+ * - 分别支持自动点击一次 `connect.linux.do` 登录入口与一次 `/oauth2/approve/` 授权确认链接，配合主站 `/session/sso_provider` 无感完成跨子域会话建立。
+ */
+object ConnectDomProbeContract {
+    fun buildConnectProbeScript(
+        allowClickLogin: Boolean,
+        allowClickApprove: Boolean
+    ): String {
+        val clickLoginLit = if (allowClickLogin) "true" else "false"
+        val clickApproveLit = if (allowClickApprove) "true" else "false"
+        return """
+            (() => {
+              const h = (location && location.hostname) || '';
+              const path = (location && location.pathname) || '';
+              const isChallenge = Boolean(document.querySelector('#challenge-running, #challenge-stage, #challenge-form, .cf-turnstile, #turnstile-wrapper, iframe[src*="challenges.cloudflare.com"]'))
+                || /^(Just a moment|请稍候|Attention Required|Security Check)/i.test(document.title || '');
+              const ready = document.readyState === 'complete';
+              const loginEl = h === 'connect.linux.do'
+                ? document.querySelector('a[href*="/login"], a[href*="/oauth"], a[href*="/auth"], a[href*="/oidc"]')
+                : null;
+              const loginForm = h === 'connect.linux.do'
+                ? document.querySelector('form[action*="/login"], form[action*="/oauth"], form[action*="/oidc"]')
+                : null;
+              const approveEl = (h === 'connect.linux.do' || h === 'linux.do' || h === 'www.linux.do')
+                ? document.querySelector('a[href*="/oauth2/approve/"]')
+                : null;
+              const hasDataNodes = h === 'connect.linux.do' && Boolean(
+                document.querySelector('.tl3-ring, .tl3-bar-item, .tl3-quota-card, .tl3-veto-item, .card.empty-state, table')
+              );
+              const hasMarkers = h === 'connect.linux.do' && !isChallenge && ready && hasDataNodes && !loginEl && !loginForm;
+              let autoClickedLogin = false;
+              let autoClickedApprove = false;
+              if ($clickApproveLit && !isChallenge && ready && approveEl) {
+                approveEl.click();
+                autoClickedApprove = true;
+              } else if ($clickLoginLit && h === 'connect.linux.do' && !isChallenge && !hasMarkers && ready) {
+                if (loginEl) {
+                  loginEl.click();
+                  autoClickedLogin = true;
+                } else if (loginForm && typeof loginForm.submit === 'function') {
+                  loginForm.submit();
+                  autoClickedLogin = true;
+                }
+              }
+              const stuckForumLogin = (h === 'linux.do' || h === 'www.linux.do') && !isChallenge && ready && path.indexOf('/login') === 0;
+              return JSON.stringify({
+                host: h,
+                path: path,
+                ready: ready,
+                isChallenge: isChallenge,
+                hasMarkers: hasMarkers,
+                autoClickedLogin: autoClickedLogin,
+                autoClickedApprove: autoClickedApprove,
+                stuckForumLogin: stuckForumLogin,
+                html: hasMarkers && document.documentElement ? document.documentElement.outerHTML : ''
+              });
+            })()
+        """.trimIndent()
+    }
+}
+
+/**
+ * `connect.linux.do` 当前环形、条形、举报配额、合规记录、低等级空状态晋升卡及经典表格布局解析器。
  */
 object ConnectStatsParser {
 
-    fun parseConnectHtml(htmlContent: String): ConnectTrustLevelReport? {
+    fun parseConnectHtml(
+        htmlContent: String,
+        fallbackSummary: ConnectProfileBaselineSummary? = null
+    ): ConnectTrustLevelReport? {
         if (
             !htmlContent.contains("tl3-ring") &&
             !htmlContent.contains("tl3-bar-item") &&
+            !htmlContent.contains("empty-state") &&
             !htmlContent.contains("card-title") &&
             !htmlContent.contains("<table", ignoreCase = true)
         ) {
@@ -908,8 +1074,36 @@ object ConnectStatsParser {
             }
         }
 
-        // 4. 解析现代布局中的 6 个月合规状态卡（被禁言 / 被封禁）
+        // 4. 解析现代布局中的 6 个月合规状态卡（优先 `.tl3-veto-item` 正反面卡片，兜底 `.tl3-status-card`）
         val parsedDoc = runCatching { org.jsoup.Jsoup.parse(htmlContent) }.getOrNull()
+        if (parsedDoc != null) {
+            for (vetoEl in parsedDoc.select(".tl3-veto-item")) {
+                val isMet = !vetoEl.hasClass("unmet")
+                val face = (if (isMet) vetoEl.selectFirst(".tl3-veto-front") else vetoEl.selectFirst(".tl3-veto-back"))
+                    ?: vetoEl.selectFirst(".tl3-veto-front")
+                    ?: vetoEl
+                val rawLabel = face.selectFirst(".tl3-veto-label")?.text()?.trim().orEmpty()
+                val normalizedLabel = when {
+                    rawLabel.contains("禁言") -> "被禁言"
+                    rawLabel.contains("封禁") -> "被封禁"
+                    else -> rawLabel
+                }
+                if (normalizedLabel.isBlank() || metrics.any { it.label == normalizedLabel }) continue
+                val sub = face.selectFirst(".tl3-veto-desc")?.text()?.trim()?.ifBlank { null } ?: "过去 6 个月"
+                val valText = face.selectFirst(".tl3-veto-value")?.text()?.trim().orEmpty()
+                val count = parseFirstInt(valText)
+                metrics += ConnectMetricItem(
+                    label = normalizedLabel,
+                    currentValue = count,
+                    targetValue = 0,
+                    displayCurrent = valText.ifBlank { count.toString() },
+                    displayTarget = "0",
+                    isMet = isMet && count == 0,
+                    kind = ConnectMetricKind.STATUS,
+                    sublabel = sub
+                )
+            }
+        }
         if (metrics.isNotEmpty() && parsedDoc != null) {
             for (statusLabel in listOf("被禁言", "被封禁")) {
                 if (!htmlContent.contains(statusLabel) || metrics.any { it.label == statusLabel }) continue
@@ -1010,6 +1204,17 @@ object ConnectStatsParser {
             }
         }
 
+        // 6. 解析已登录低等级用户的 `div.card.empty-state`（如 Lv.0 / Lv.1 尚未开启 TL3 100 天表），结合个人统计生成真实晋升门槛进度条
+        if (metrics.isEmpty() && parsedDoc != null) {
+            val emptyCard = parsedDoc.selectFirst("div.card.empty-state, .empty-state")
+            val hasLoginTrigger = parsedDoc.selectFirst(
+                """a[href*="/login"], a[href*="/oauth"], a[href*="/auth"], a[href*="/oidc"], form[action*="/login"]"""
+            ) != null
+            if (emptyCard != null && !hasLoginTrigger) {
+                buildEmptyStatePromotionReport(emptyCard, title, fallbackSummary)?.let { return it }
+            }
+        }
+
         if (metrics.isEmpty()) return null
 
         val plainPageText = parsedDoc?.text()?.trim() ?: cleanText(htmlContent)
@@ -1097,6 +1302,78 @@ object ConnectStatsParser {
             isQualified = false, timePeriodDays = 0, daysVisited = 0, topicsEntered = 0, postsRead = 0,
             topicsRepliedTo = 0, likesGiven = 0, likesReceived = 0, likesReceivedDays = 0, likesReceivedUsers = 0,
             metrics = emptyList(), isLiveConnectData = false
+        )
+    }
+
+    private fun buildEmptyStatePromotionReport(
+        emptyCard: org.jsoup.nodes.Element,
+        fallbackTitle: String,
+        summary: ConnectProfileBaselineSummary?
+    ): ConnectTrustLevelReport? {
+        val cardTitle = emptyCard.selectFirst("h2.card-title, .card-title")?.text()?.trim()?.ifBlank { null }
+            ?: fallbackTitle
+        val paragraphs = emptyCard.select("p").map { it.text().trim() }.filter { it.isNotEmpty() }
+        val combined = buildList {
+            add(cardTitle)
+            addAll(paragraphs)
+        }.joinToString(" ")
+        val parsedLevel = listOf(
+            Regex("""当前\s*(\d+)\s*级"""),
+            Regex("""当前信任(?:等级|级别)[:：]?\s*(\d+)"""),
+            Regex("""(\d+)\s*级用户""")
+        ).firstNotNullOfOrNull { rx ->
+            rx.find(combined)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        } ?: summary?.trustLevel ?: return null
+
+        val readMinutes = (summary?.timeReadSeconds ?: 0) / 60
+        fun reqBar(label: String, cur: Int, target: Int, suffix: String = ""): ConnectMetricItem =
+            ConnectMetricItem(
+                label = label,
+                currentValue = cur,
+                targetValue = target,
+                displayCurrent = "$cur$suffix",
+                displayTarget = "$target$suffix",
+                isMet = cur >= target,
+                kind = ConnectMetricKind.BAR
+            )
+
+        val reqMetrics = when (parsedLevel) {
+            0 -> listOf(
+                reqBar("浏览话题", summary?.topicsEntered ?: 0, 5),
+                reqBar("已读帖子", summary?.postsReadCount ?: 0, 30),
+                reqBar("阅读时间", readMinutes, 10, " 分钟")
+            )
+            1 -> listOf(
+                reqBar("访问天数", summary?.daysVisited ?: 0, 15, " 天"),
+                reqBar("送出赞", summary?.likesGiven ?: 0, 1),
+                reqBar("获赞", summary?.likesReceived ?: 0, 1),
+                reqBar("发表回复", summary?.postCount ?: 0, 3),
+                reqBar("浏览话题", summary?.topicsEntered ?: 0, 20),
+                reqBar("已读帖子", summary?.postsReadCount ?: 0, 100),
+                reqBar("阅读时间", readMinutes, 60, " 分钟")
+            )
+            else -> return null
+        }
+        val allMet = summary != null && reqMetrics.all { it.isMet }
+        val sub = paragraphs.firstOrNull() ?: "当前 $parsedLevel 级，达到 2 级后解锁 100 天保级详情面板"
+        val footer = paragraphs.drop(1).joinToString(" ").ifBlank { null }
+        return ConnectTrustLevelReport(
+            title = cardTitle,
+            subtitle = sub,
+            statusBadgeText = "Lv.$parsedLevel → Lv.${parsedLevel + 1} 晋升进度",
+            isQualified = allMet,
+            timePeriodDays = 100,
+            daysVisited = summary?.daysVisited ?: 0,
+            topicsEntered = summary?.topicsEntered ?: 0,
+            postsRead = summary?.postsReadCount ?: 0,
+            topicsRepliedTo = summary?.postCount ?: 0,
+            likesGiven = summary?.likesGiven ?: 0,
+            likesReceived = summary?.likesReceived ?: 0,
+            likesReceivedDays = 0,
+            likesReceivedUsers = 0,
+            metrics = reqMetrics,
+            isLiveConnectData = true,
+            footerSummary = footer
         )
     }
 

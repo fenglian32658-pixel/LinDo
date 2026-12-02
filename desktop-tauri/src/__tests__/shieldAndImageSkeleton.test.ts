@@ -34,7 +34,16 @@ import {
   ProfileSettingsView,
   formatSiteVerifyStatusLabel,
 } from "../components/SecondaryScreens";
-import { fetchTopicAiSummary, siteRequest, triggerInteractiveVerifyOnce } from "../lib/api";
+import {
+  fetchTopicAiSummary,
+  getCachedConnectReport,
+  logoutAccount,
+  removeSavedAccountInRust,
+  saveCachedConnectReport,
+  sendPostBoost,
+  siteRequest,
+  triggerInteractiveVerifyOnce,
+} from "../lib/api";
 import { prepareCookedHtml } from "../lib/cooked";
 import {
   clearForumMediaBlobCache,
@@ -195,7 +204,7 @@ describe("SideRail shield indicator, Settings manual verify, and zero-CLS image 
     expect(activeShield?.getAttribute("title")).toBe("安全校验中…");
   });
 
-  it("renders manual 站点安全验证 row in ProfileSettingsView with live status and triggers verification", () => {
+  it("omits proactive 站点安全验证 row in ProfileSettingsView across idle, attention, and active states", () => {
     const onTriggerVerify = vi.fn();
     const baseProps = {
       isAuthorized: false,
@@ -223,7 +232,6 @@ describe("SideRail shield indicator, Settings manual verify, and zero-CLS image 
       onTriggerVerify,
     };
 
-    // 1. Default idle state -> 刷新验证票据
     const idleDom = mountElement(
       React.createElement(ProfileSettingsView, {
         ...baseProps,
@@ -231,15 +239,8 @@ describe("SideRail shield indicator, Settings manual verify, and zero-CLS image 
         verifyActive: false,
       })
     );
-    const idleRow = findButtonByText(idleDom, "站点安全验证");
-    expect(idleRow).toBeDefined();
-    expect(idleRow?.textContent).toContain("刷新验证票据");
-    act(() => {
-      idleRow?.click();
-    });
-    expect(onTriggerVerify).toHaveBeenCalledTimes(1);
+    expect(findButtonByText(idleDom, "站点安全验证")).toBeUndefined();
 
-    // 2. Attention needed state -> 待验证
     const attnDom = mountElement(
       React.createElement(ProfileSettingsView, {
         ...baseProps,
@@ -247,14 +248,8 @@ describe("SideRail shield indicator, Settings manual verify, and zero-CLS image 
         verifyActive: false,
       })
     );
-    const attnRow = findButtonByText(attnDom, "站点安全验证");
-    expect(attnRow?.textContent).toContain("待验证");
-    act(() => {
-      attnRow?.click();
-    });
-    expect(onTriggerVerify).toHaveBeenCalledTimes(2);
+    expect(findButtonByText(attnDom, "站点安全验证")).toBeUndefined();
 
-    // 3. Busy state -> 验证中… (does not double-trigger)
     const busyDom = mountElement(
       React.createElement(ProfileSettingsView, {
         ...baseProps,
@@ -262,12 +257,8 @@ describe("SideRail shield indicator, Settings manual verify, and zero-CLS image 
         verifyActive: true,
       })
     );
-    const busyRow = findButtonByText(busyDom, "站点安全验证");
-    expect(busyRow?.textContent).toContain("验证中…");
-    act(() => {
-      busyRow?.click();
-    });
-    expect(onTriggerVerify).toHaveBeenCalledTimes(2);
+    expect(findButtonByText(busyDom, "站点安全验证")).toBeUndefined();
+    expect(onTriggerVerify).not.toHaveBeenCalled();
   });
 
   it("annotates cooked content images for zero-CLS skeletons while skipping emojis, avatars, tiny icons, and cached hits", async () => {
@@ -501,7 +492,7 @@ describe("SideRail shield indicator, Settings manual verify, and zero-CLS image 
       formatSiteVerifyStatusLabel({ cfAttentionNeeded: false, verifyActive: false, lastVerifiedAtMs: null, nowMs: now })
     ).toBe("刷新验证票据");
 
-    // 5. Rendered ProfileSettingsView reflects lastVerifiedAtMs ("刚刚已验证")
+    // 5. ProfileSettingsView stays clean without manual 站点安全验证 row even when lastVerifiedAtMs is present
     const rendered = mountElement(
       React.createElement(ProfileSettingsView, {
         isAuthorized: false,
@@ -532,8 +523,77 @@ describe("SideRail shield indicator, Settings manual verify, and zero-CLS image 
         onTriggerVerify: vi.fn(),
       })
     );
-    const verifyRow = findButtonByText(rendered, "站点安全验证");
-    expect(verifyRow?.textContent).toContain("刚刚已验证");
+    expect(findButtonByText(rendered, "站点安全验证")).toBeUndefined();
+
+    // 6. sendPostBoost attaches topic/site X-LinDo-Referer aligned with mobile createPostBoost
+    invokeMock.mockResolvedValueOnce({
+      status: 200,
+      body: JSON.stringify({
+        boost: { id: 88, username: "neo", avatar_template: "", cooked: "<p>赞</p>", can_delete: true },
+      }),
+    });
+    await sendPostBoost(5001, "赞", { topicId: 9001 });
+    expect(invokeMock).toHaveBeenLastCalledWith(
+      "site_request",
+      expect.objectContaining({
+        method: "POST",
+        url: "https://linux.do/discourse-boosts/posts/5001/boosts.json",
+        headers: expect.objectContaining({
+          "X-LinDo-Referer": "https://linux.do/t/topic/9001",
+        }),
+      })
+    );
+
+    invokeMock.mockResolvedValueOnce({
+      status: 200,
+      body: JSON.stringify({
+        boost: { id: 89, username: "neo", avatar_template: "", cooked: "<p>好</p>", can_delete: true },
+      }),
+    });
+    await sendPostBoost(5002, "好");
+    expect(invokeMock).toHaveBeenLastCalledWith(
+      "site_request",
+      expect.objectContaining({
+        headers: expect.objectContaining({
+          "X-LinDo-Referer": "https://linux.do/",
+        }),
+      })
+    );
+
+    // 7. removeSavedAccountInRust & logoutAccount(true) clear per-account Connect 100-day cache (aligned with Mobile)
+    const sampleConnect = {
+      title: "信任级别 3",
+      subtitle: "100 天保级",
+      statusBadgeText: "已达标",
+      isQualified: true,
+      timePeriodDays: 100,
+      isLiveConnectData: true,
+      metrics: [
+        {
+          label: "访问天数",
+          currentValue: 60,
+          targetValue: 50,
+          displayCurrent: "60",
+          displayTarget: "50",
+          isMet: true,
+          progress: 1,
+        },
+      ],
+    };
+    saveCachedConnectReport("alice", sampleConnect);
+    saveCachedConnectReport("bob", sampleConnect);
+    invokeMock.mockResolvedValueOnce(undefined);
+    await removeSavedAccountInRust("alice");
+    expect(getCachedConnectReport("alice")).toBeNull();
+    expect(getCachedConnectReport("bob")?.metrics[0]?.currentValue).toBe(60);
+
+    invokeMock.mockResolvedValueOnce(undefined);
+    await logoutAccount(false);
+    expect(getCachedConnectReport("bob")?.metrics[0]?.currentValue).toBe(60);
+
+    invokeMock.mockResolvedValueOnce(undefined);
+    await logoutAccount(true);
+    expect(getCachedConnectReport("bob")).toBeNull();
   });
 
   it("locks .lindo-img-sized across Retina/scaled loads, extracts optimized URL & cached dims, skips onebox thumbnails, and releases mismatched HTML ratios", () => {
