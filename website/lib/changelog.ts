@@ -7,6 +7,15 @@ export type Release = {
 
 export const CHANGELOG: Release[] = [
   {
+    date: "2026-12-03",
+    version: "v1.1.23",
+    items: [
+      "修复 Connect 100 天保级滚动统计加载与回退偏差：打通顶层 WebView 自动完成 connect.linux.do 登录跳转与 OAuth 授权确认，拦截未登录引导卡片误解析，支持 .tl3-veto-item 正反面合规卡与低等级晋升进度展示，并按账号持久化真实 100 天周期报告，消除暂态受阻时退回生涯累计值的问题。",
+      "全面对齐移动端与桌面端安全验证根因优化：Turnstile 提交后保持遮罩直至同源 /session/csrf.json 确认新票据并同步 CSRF，拦截验证页二次露盾闪烁；突发 HTTP 429 速率限制退避重试期间保护健康 cf_clearance 免遭误清；/challenge 裸 404 全量经 /session/csrf.json 实测确认并在受阻时单次导航主站补签新票；补齐桌面端 _rt 会话指纹持久化与短评 Referer，清理发帖成功后的冗余远端草稿删除请求。",
+      "精简移动端与桌面端设置页：移除空闲态手动主动触发的「站点安全验证」入口，保留所有遇到真实挑战或待恢复时的行内提示、悬浮轻胶囊与侧边栏盾牌被动恢复入口。",
+    ],
+  },
+  {
     date: "2026-12-02",
     version: "v1.1.22",
     items: [
