@@ -48,6 +48,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.displayCutout
@@ -1153,41 +1155,15 @@ object LinDoTokens {
 internal fun LinDoPageHeader(
     title: String,
     modifier: Modifier = Modifier,
+    transparentBackground: Boolean = false,
     trailingContent: @Composable androidx.compose.foundation.layout.RowScope.() -> Unit = {}
 ) {
     val palette = LocalPalette.current
-    if (isAndroidRuntime) {
-        val headerShape = RoundedCornerShape(22.dp)
-        Row(
-            modifier = modifier
-                .fillMaxWidth()
-                .heightIn(min = LinDoTokens.PageHeaderHeight)
-                .floatingGlass(palette, shape = headerShape)
-                .clip(headerShape)
-                .padding(horizontal = LinDoTokens.PageHorizontalPadding, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                text = title,
-                fontSize = LinDoTokens.Display,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = (-0.4).sp,
-                color = palette.inkPrimary,
-                modifier = Modifier.weight(1f)
-            )
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                content = trailingContent
-            )
-        }
-        return
-    }
     Row(
         modifier = modifier
             .fillMaxWidth()
             .height(LinDoTokens.PageHeaderHeight)
-            .background(palette.cardSurface)
+            .then(if (transparentBackground) Modifier else Modifier.background(palette.cardSurface))
             .padding(horizontal = LinDoTokens.PageHorizontalPadding),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -1205,7 +1181,14 @@ internal fun LinDoPageHeader(
             content = trailingContent
         )
     }
-    HorizontalDivider(thickness = 0.5.dp, color = palette.hairline)
+    HorizontalDivider(
+        thickness = 0.5.dp,
+        color = if (transparentBackground) {
+            palette.hairline.copy(alpha = if (palette.isDark) 0.78f else 0.85f)
+        } else {
+            palette.hairline
+        }
+    )
 }
 
 @Composable
@@ -1585,74 +1568,16 @@ internal fun LinDoPageTopBar(
     trailingContent: @Composable androidx.compose.foundation.layout.RowScope.() -> Unit = {}
 ) {
     val palette = LocalPalette.current
-    if (isAndroidRuntime) {
-        val pillShape = RoundedCornerShape(21.dp)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            IconButton(
-                onClick = onBack,
-                modifier = Modifier
-                    .size(42.dp)
-                    .floatingGlass(palette, shape = CircleShape)
-            ) {
-                Icon(
-                    imageVector = navigationIcon,
-                    contentDescription = LinDoCommonCopy.BACK.text,
-                    modifier = Modifier.size(19.dp),
-                    tint = palette.inkPrimary
-                )
-            }
-            Row(
-                modifier = Modifier
-                    .weight(1f)
-                    .heightIn(min = 42.dp)
-                    .floatingGlass(palette, shape = pillShape)
-                    .clip(pillShape)
-                    .padding(start = 15.dp, end = 12.dp, top = 4.dp, bottom = 4.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(
-                    modifier = Modifier.weight(1f),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text(
-                        text = title,
-                        fontSize = 16.2.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = palette.inkPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false)
-                    )
-                    if (!subtitle.isNullOrBlank()) {
-                        Text(
-                            text = subtitle,
-                            fontSize = 12.sp,
-                            color = palette.inkSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    content = trailingContent
-                )
-            }
-        }
-        return
-    }
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .background(palette.cardSurface)
+            .then(
+                if (isAndroidRuntime) {
+                    Modifier.frostedTopBarGlass(palette)
+                } else {
+                    Modifier.background(palette.cardSurface)
+                }
+            )
     ) {
         Row(
             modifier = Modifier
@@ -1700,7 +1625,14 @@ internal fun LinDoPageTopBar(
                 content = trailingContent
             )
         }
-        HorizontalDivider(thickness = 0.5.dp, color = palette.hairline)
+        HorizontalDivider(
+            thickness = 0.5.dp,
+            color = if (isAndroidRuntime) {
+                palette.hairline.copy(alpha = if (palette.isDark) 0.78f else 0.85f)
+            } else {
+                palette.hairline
+            }
+        )
     }
 }
 
@@ -6319,21 +6251,100 @@ private fun OrganicFeedCollapseEar(
     }
 }
 
+private fun Modifier.frostedTopBarGlass(
+    palette: LinDoThemePalette,
+    baseSurface: Color = palette.cardSurface
+): Modifier {
+    val alpha = if (palette.isDark) 0.76f else 0.78f
+    return background(baseSurface.copy(alpha = alpha))
+}
+
+private fun Modifier.outerGlassShadow(
+    shape: androidx.compose.ui.graphics.Shape,
+    elevation: Dp,
+    isDark: Boolean
+): Modifier = if (elevation <= 0.dp) {
+    this
+} else {
+    drawWithCache {
+        val outline = shape.createOutline(size, layoutDirection, this)
+        val clipMask = Path().apply {
+            when (outline) {
+                is androidx.compose.ui.graphics.Outline.Rectangle -> addRect(outline.rect)
+                is androidx.compose.ui.graphics.Outline.Rounded -> addRoundRect(outline.roundRect)
+                is androidx.compose.ui.graphics.Outline.Generic -> addPath(outline.path)
+            }
+        }
+        val maxBlurPx = (elevation * 2.4f).toPx()
+        val maxDropY = (elevation * 0.45f).toPx()
+        val steps = 6
+        val baseStepAlpha = if (isDark) 0.042f else 0.013f
+        onDrawBehind {
+            clipPath(clipMask, androidx.compose.ui.graphics.ClipOp.Difference) {
+                for (i in 1..steps) {
+                    val t = i.toFloat() / steps.toFloat()
+                    val spread = maxBlurPx * (t * t * 0.65f + t * 0.35f)
+                    val dy = maxDropY * t
+                    val stepColor = Color.Black.copy(alpha = baseStepAlpha * (1.15f - 0.55f * t))
+                    when (outline) {
+                        is androidx.compose.ui.graphics.Outline.Rounded -> {
+                            val rr = outline.roundRect
+                            val baseR = rr.topLeftCornerRadius.x
+                            val r = (baseR + spread).coerceAtLeast(0f)
+                            drawRoundRect(
+                                color = stepColor,
+                                topLeft = Offset(rr.left - spread, rr.top - spread * 0.72f + dy),
+                                size = androidx.compose.ui.geometry.Size(
+                                    rr.width + spread * 2f,
+                                    rr.height + spread * 1.72f
+                                ),
+                                cornerRadius = androidx.compose.ui.geometry.CornerRadius(r, r)
+                            )
+                        }
+                        is androidx.compose.ui.graphics.Outline.Rectangle -> {
+                            val rect = outline.rect
+                            drawRoundRect(
+                                color = stepColor,
+                                topLeft = Offset(rect.left - spread, rect.top - spread * 0.72f + dy),
+                                size = androidx.compose.ui.geometry.Size(
+                                    rect.width + spread * 2f,
+                                    rect.height + spread * 1.72f
+                                ),
+                                cornerRadius = androidx.compose.ui.geometry.CornerRadius(spread, spread)
+                            )
+                        }
+                        is androidx.compose.ui.graphics.Outline.Generic -> {
+                            drawPath(
+                                path = outline.path,
+                                color = stepColor,
+                                style = androidx.compose.ui.graphics.drawscope.Stroke(width = spread * 2f)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 private fun Modifier.floatingGlass(
     palette: LinDoThemePalette,
     shape: androidx.compose.ui.graphics.Shape = CircleShape,
     elevation: Dp = 4.dp
 ): Modifier {
-    val surface = palette.cardSurface
-    return shadow(elevation, shape, clip = false)
-        .background(
-            Brush.verticalGradient(listOf(
-                surface.copy(alpha = if (palette.isDark) 0.84f else 0.90f),
-                surface.copy(alpha = if (palette.isDark) 0.70f else 0.76f)
-            )),
-            shape
-        )
-        .border(0.7.dp, palette.inkSecondary.copy(alpha = 0.28f), shape)
+    val glassColor = if (palette.isDark) {
+        palette.cardSurface.copy(alpha = 0.78f)
+    } else {
+        palette.elevatedCardSurface.copy(alpha = 0.80f)
+    }
+    val borderColor = if (palette.isDark) {
+        palette.inkSecondary.copy(alpha = 0.26f)
+    } else {
+        palette.inkSecondary.copy(alpha = 0.16f)
+    }
+    return outerGlassShadow(shape = shape, elevation = elevation, isDark = palette.isDark)
+        .background(glassColor, shape)
+        .border(0.65.dp, borderColor, shape)
 }
 
 @Composable
@@ -6344,11 +6355,11 @@ private fun androidx.compose.foundation.layout.BoxScope.AndroidTopStatusScrim(pa
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .fillMaxWidth()
-                .height(statusH + 14.dp)
+                .height(statusH + 4.dp)
                 .background(
                     Brush.verticalGradient(
                         listOf(
-                            palette.cardSurface.copy(alpha = if (palette.isDark) 0.62f else 0.72f),
+                            palette.cardSurface.copy(alpha = if (palette.isDark) 0.54f else 0.60f),
                             Color.Transparent
                         )
                     )
@@ -6810,33 +6821,24 @@ internal fun CommunityHomeFeedPane(
     }
     var measuredHeaderHeightPx by remember { mutableIntStateOf(0) }
     val homeDensity = LocalDensity.current
+    val homeStatusTopInset = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val headerOverlayClearance = if (!floatingGlassHeader) {
         0.dp
     } else if (measuredHeaderHeightPx > 0) {
         with(homeDensity) { measuredHeaderHeightPx.toDp() }
     } else if (isSearchExpanded) {
-        152.dp
+        homeStatusTopInset + 146.dp
     } else {
-        104.dp
+        homeStatusTopInset + 96.dp
     }
 
     @Composable
-    fun renderHomeTopHeader(inGlassCard: Boolean) {
-        val headerShape = RoundedCornerShape(22.dp)
+    fun renderHomeTopHeader(inGlassBar: Boolean) {
         Column(
-            modifier = if (inGlassCard) {
-                Modifier
-                    .fillMaxWidth()
-                    .testTag("home_top_glass_bar")
-                    .floatingGlass(palette, shape = headerShape)
-                    .clip(headerShape)
-                    .padding(start = 14.dp, end = 14.dp, top = 10.dp, bottom = 8.dp)
-            } else {
-                Modifier
-                    .fillMaxWidth()
-                    .background(paneSurfaceBg)
-                    .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 9.dp)
-            }
+            modifier = Modifier
+                .fillMaxWidth()
+                .then(if (inGlassBar) Modifier else Modifier.background(paneSurfaceBg))
+                .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 9.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -6870,8 +6872,6 @@ internal fun CommunityHomeFeedPane(
                         .background(
                             if (isSearchExpanded) {
                                 palette.tonalPill.copy(alpha = if (palette.isDark) 0.72f else 0.85f)
-                            } else if (inGlassCard) {
-                                palette.subtleSurface.copy(alpha = if (palette.isDark) 0.42f else 0.52f)
                             } else {
                                 Color.Transparent
                             }
@@ -6902,13 +6902,6 @@ internal fun CommunityHomeFeedPane(
                         modifier = Modifier
                             .size(32.dp)
                             .clip(CircleShape)
-                            .background(
-                                if (inGlassCard) {
-                                    palette.subtleSurface.copy(alpha = if (palette.isDark) 0.42f else 0.52f)
-                                } else {
-                                    Color.Transparent
-                                }
-                            )
                             .clickable { onOpenNotifications() },
                         contentAlignment = Alignment.Center
                     ) {
@@ -6965,7 +6958,7 @@ internal fun CommunityHomeFeedPane(
                 exit = shrinkVertically(shrinkTowards = Alignment.Top) + fadeOut()
             ) {
                 Column(modifier = Modifier.fillMaxWidth()) {
-                    Spacer(modifier = Modifier.height(10.dp))
+                    Spacer(modifier = Modifier.height(11.dp))
 
                     Row(
                         modifier = Modifier
@@ -6973,17 +6966,13 @@ internal fun CommunityHomeFeedPane(
                             .height(38.dp)
                             .clip(CircleShape)
                             .background(
-                                if (inGlassCard) {
-                                    palette.subtleSurface.copy(alpha = if (palette.isDark) 0.58f else 0.72f)
+                                if (inGlassBar) {
+                                    palette.subtleSurface.copy(alpha = if (palette.isDark) 0.65f else 0.75f)
                                 } else {
                                     palette.subtleSurface
                                 }
                             )
-                            .border(
-                                0.6.dp,
-                                if (inGlassCard) palette.inkSecondary.copy(alpha = 0.22f) else palette.hairline,
-                                CircleShape
-                            )
+                            .border(0.6.dp, palette.hairline, CircleShape)
                             .clickable { onOpenGlobalSearch() }
                             .padding(horizontal = 15.dp),
                         verticalAlignment = Alignment.CenterVertically
@@ -7495,7 +7484,7 @@ internal fun CommunityHomeFeedPane(
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
             if (!floatingGlassHeader) {
-                renderHomeTopHeader(inGlassCard = false)
+                renderHomeTopHeader(inGlassBar = false)
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -7956,17 +7945,22 @@ internal fun CommunityHomeFeedPane(
             }
         }
         if (floatingGlassHeader) {
-            AndroidTopStatusScrim(palette)
-            val headerOuterHorizontalPad = if (useWideFeedSurface) 8.dp else 12.dp
-            Box(
+            Column(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .fillMaxWidth()
                     .onSizeChanged { measuredHeaderHeightPx = it.height }
+                    .testTag("home_top_glass_bar")
+                    .frostedTopBarGlass(palette, baseSurface = paneSurfaceBg)
                     .windowInsetsPadding(WindowInsets.statusBars)
-                    .padding(horizontal = headerOuterHorizontalPad, vertical = 6.dp)
             ) {
-                renderHomeTopHeader(inGlassCard = true)
+                renderHomeTopHeader(inGlassBar = true)
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(0.5.dp)
+                        .background(palette.hairline.copy(alpha = if (palette.isDark) 0.78f else 0.85f))
+                )
             }
         }
     }
@@ -9985,12 +9979,13 @@ internal fun CommunityTopicReaderPane(
     }
 
     var readerTopOverlayHeightPx by remember { mutableIntStateOf(0) }
+    val readerStatusTopInset = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val readerTopClearance = if (!floatingActions) {
         0.dp
     } else if (readerTopOverlayHeightPx > 0) {
         with(readerDensity) { readerTopOverlayHeightPx.toDp() }
     } else {
-        56.dp
+        readerStatusTopInset + 54.dp
     }
 
     val refreshSpinAngle = if (isReaderRefreshing) {
@@ -14023,18 +14018,23 @@ internal fun CommunityDiscoverScreen(
     val discoverFloatingGlass = isAndroidRuntime
     var discoverHeaderHeightPx by remember { mutableIntStateOf(0) }
     val discoverDensity = LocalDensity.current
+    val discoverStatusTopInset = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val discoverTopClearance = if (!discoverFloatingGlass) {
         0.dp
     } else if (discoverHeaderHeightPx > 0) {
         with(discoverDensity) { discoverHeaderHeightPx.toDp() }
     } else {
-        60.dp
+        discoverStatusTopInset + LinDoTokens.PageHeaderHeight
     }
     @Composable
-    fun renderDiscoverHeader(modifier: Modifier = Modifier) {
+    fun renderDiscoverHeader(
+        modifier: Modifier = Modifier,
+        transparentBackground: Boolean = false
+    ) {
         LinDoPageHeader(
             title = LinDoFeedCopy.TAB_DISCOVER.text,
-            modifier = modifier
+            modifier = modifier,
+            transparentBackground = transparentBackground
         ) {
             Box(
                 modifier = Modifier
@@ -14458,16 +14458,15 @@ internal fun CommunityDiscoverScreen(
         }
         }
         if (discoverFloatingGlass) {
-            AndroidTopStatusScrim(palette)
-            Box(
+            Column(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .fillMaxWidth()
                     .onSizeChanged { discoverHeaderHeightPx = it.height }
+                    .frostedTopBarGlass(palette)
                     .windowInsetsPadding(WindowInsets.statusBars)
-                    .padding(horizontal = 12.dp, vertical = 6.dp)
             ) {
-                renderDiscoverHeader()
+                renderDiscoverHeader(transparentBackground = true)
             }
         }
     }
@@ -14933,32 +14932,24 @@ internal fun CommunityMessagesScreen(
     val messagesFloatingGlass = isAndroidRuntime
     var messagesHeaderHeightPx by remember { mutableIntStateOf(0) }
     val messagesDensity = LocalDensity.current
+    val messagesStatusTopInset = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val messagesTopClearance = if (!messagesFloatingGlass) {
         0.dp
     } else if (messagesHeaderHeightPx > 0) {
         with(messagesDensity) { messagesHeaderHeightPx.toDp() }
     } else if (isAuthorized && subTab == MessagesSubTab.NOTIFICATIONS) {
-        136.dp
+        messagesStatusTopInset + 124.dp
     } else if (isAuthorized) {
-        98.dp
+        messagesStatusTopInset + 86.dp
     } else {
-        60.dp
+        messagesStatusTopInset + LinDoTokens.PageHeaderHeight
     }
     @Composable
-    fun renderMessagesHeader(inGlassCard: Boolean) {
-        val headerShape = RoundedCornerShape(22.dp)
+    fun renderMessagesHeader(inGlassBar: Boolean) {
         Column(
-            modifier = if (inGlassCard) {
-                Modifier
-                    .fillMaxWidth()
-                    .floatingGlass(palette, shape = headerShape)
-                    .clip(headerShape)
-                    .padding(bottom = if (subTab == MessagesSubTab.NOTIFICATIONS && isAuthorized) 4.dp else 0.dp)
-            } else {
-                Modifier
-                    .fillMaxWidth()
-                    .background(palette.cardSurface)
-            }
+            modifier = Modifier
+                .fillMaxWidth()
+                .then(if (inGlassBar) Modifier else Modifier.background(palette.cardSurface))
         ) {
             Column(
                 modifier = Modifier
@@ -15020,7 +15011,7 @@ internal fun CommunityMessagesScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .then(if (inGlassCard) Modifier else Modifier.background(palette.cardSurface))
+                        .then(if (inGlassBar) Modifier else Modifier.background(palette.cardSurface))
                         .horizontalScroll(rememberScrollState())
                         .padding(horizontal = 12.dp)
                         .selectableGroup(),
@@ -15038,9 +15029,14 @@ internal fun CommunityMessagesScreen(
                     }
                 }
             }
-            if (!inGlassCard) {
-                HorizontalDivider(thickness = 0.5.dp, color = palette.hairline)
-            }
+            HorizontalDivider(
+                thickness = 0.5.dp,
+                color = if (inGlassBar) {
+                    palette.hairline.copy(alpha = if (palette.isDark) 0.78f else 0.85f)
+                } else {
+                    palette.hairline
+                }
+            )
         }
     }
 
@@ -15054,7 +15050,7 @@ internal fun CommunityMessagesScreen(
         modifier = Modifier.fillMaxSize()
     ) {
         if (!messagesFloatingGlass) {
-            renderMessagesHeader(inGlassCard = false)
+            renderMessagesHeader(inGlassBar = false)
         }
 
         if (!isAuthorized) {
@@ -15311,16 +15307,15 @@ internal fun CommunityMessagesScreen(
         }
     }
     if (messagesFloatingGlass) {
-        AndroidTopStatusScrim(palette)
-        Box(
+        Column(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .fillMaxWidth()
                 .onSizeChanged { messagesHeaderHeightPx = it.height }
+                .frostedTopBarGlass(palette)
                 .windowInsetsPadding(WindowInsets.statusBars)
-                .padding(horizontal = 12.dp, vertical = 6.dp)
         ) {
-            renderMessagesHeader(inGlassCard = true)
+            renderMessagesHeader(inGlassBar = true)
         }
     }
     }
@@ -15446,18 +15441,23 @@ internal fun CommunityProfileScreen(
     val profileFloatingGlass = isAndroidRuntime
     var profileHeaderHeightPx by remember { mutableIntStateOf(0) }
     val profileDensity = LocalDensity.current
+    val profileStatusTopInset = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val profileTopClearance = if (!profileFloatingGlass) {
         0.dp
     } else if (profileHeaderHeightPx > 0) {
         with(profileDensity) { profileHeaderHeightPx.toDp() }
     } else {
-        60.dp
+        profileStatusTopInset + LinDoTokens.PageHeaderHeight
     }
     @Composable
-    fun renderProfileHeader(modifier: Modifier = Modifier) {
+    fun renderProfileHeader(
+        modifier: Modifier = Modifier,
+        transparentBackground: Boolean = false
+    ) {
         LinDoPageHeader(
             title = LinDoFeedCopy.TAB_PROFILE.text,
-            modifier = modifier
+            modifier = modifier,
+            transparentBackground = transparentBackground
         ) {
             Box(
                 modifier = Modifier
@@ -16121,16 +16121,15 @@ internal fun CommunityProfileScreen(
         }
         }
         if (profileFloatingGlass) {
-            AndroidTopStatusScrim(palette)
-            Box(
+            Column(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .fillMaxWidth()
                     .onSizeChanged { profileHeaderHeightPx = it.height }
+                    .frostedTopBarGlass(palette)
                     .windowInsetsPadding(WindowInsets.statusBars)
-                    .padding(horizontal = 12.dp, vertical = 6.dp)
             ) {
-                renderProfileHeader()
+                renderProfileHeader(transparentBackground = true)
             }
         }
     }

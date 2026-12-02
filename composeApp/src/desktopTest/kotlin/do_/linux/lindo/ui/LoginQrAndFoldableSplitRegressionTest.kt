@@ -443,7 +443,10 @@ class LoginQrAndFoldableSplitRegressionTest {
     @Test
     fun androidTopBarsFloatAsTranslucentGlassOverScrollingHomeAndTopicReader() =
         runDesktopComposeUiTest(width = 390, height = 840) {
+            val prevAppearance = AppAppearance.appearance
+            try {
             isAndroidRuntimeOverrideForTest = true
+            AppAppearance.selectAppearance("light")
             UserApiKeyAuthManager.onSessionAuthenticated(
                 AuthenticatedUserProfile(userId = 42, username = "lucas", displayName = "Lucas", trustLevel = 3),
                 rawCookies = "_t=valid_session_cookie"
@@ -454,8 +457,25 @@ class LoginQrAndFoldableSplitRegressionTest {
                 val homeGlass = onNodeWithTag("home_top_glass_bar").fetchSemanticsNode().boundsInRoot
                 val feed = onAllNodes(hasScrollToIndexAction()).onFirst().fetchSemanticsNode().boundsInRoot
                 val firstTopic = onNodeWithText("折叠屏沉浸阅读测试主帖").fetchSemanticsNode().boundsInRoot
+                assertEquals(0f, homeGlass.left, 0.5f, "Home top glass bar must be full-width (non-card) at left=0")
+                assertEquals(390f, homeGlass.right, 0.5f, "Home top glass bar must be full-width (non-card) at right=390")
+                assertEquals(0f, homeGlass.top, 0.5f, "Home top glass bar must start flush from y=0")
                 assertTrue(feed.top <= homeGlass.top, "Home feed scroll container must extend behind floating glass top bar")
                 assertTrue(firstTopic.top >= homeGlass.bottom - 2f, "Initial first topic must sit cleanly below floating glass top bar")
+
+                // Light-mode glass purity check: blank margin column inside header must have uniform RGB (no white/gray shadow band)
+                val img = onNodeWithTag("home_top_glass_bar").captureToImage()
+                val buf = IntArray(img.width * img.height)
+                img.readPixels(buf)
+                val sampleX = 6
+                fun redAt(y: Int): Int = (buf[y.coerceIn(0, img.height - 1) * img.width + sampleX] shr 16) and 0xFF
+                val topR = redAt(4)
+                val midR = redAt(img.height / 2)
+                val lowR = redAt((img.height - 4).coerceAtLeast(0))
+                assertTrue(
+                    kotlin.math.abs(topR - midR) <= 2 && kotlin.math.abs(midR - lowR) <= 2,
+                    "Light-mode Home glass header must be uniform without two-tone shadow/white band (top=$topR, mid=$midR, low=$lowR)"
+                )
                 onNodeWithText("折叠屏沉浸阅读测试主帖").performTouchInput { click() }
             }
             waitForText("这是用于验证宽屏分栏与沉浸阅读收折控制的正文内容。", substring = true)
@@ -472,6 +492,9 @@ class LoginQrAndFoldableSplitRegressionTest {
             waitForText("折叠屏沉浸阅读测试主帖")
             edt {
                 onNodeWithTag("home_top_glass_bar").assertIsDisplayed()
+            }
+            } finally {
+                AppAppearance.selectAppearance(prevAppearance)
             }
         }
 
