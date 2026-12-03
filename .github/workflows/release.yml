@@ -498,3 +498,17 @@ jobs:
             git commit -m "docs(readme): update latest download links to ${TARGET_TAG} [skip ci]"
             git push origin HEAD:main
           fi
+
+  refresh-website:
+    name: Refresh website download links
+    needs: publish-release
+    if: ${{ github.event.inputs.prerelease != 'true' && !contains(github.event.inputs.release_tag || github.ref_name, '-') }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Rebuild GitHub Pages from main after the packages are published
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: gh workflow run website.yml --repo "$REPO" --ref main
