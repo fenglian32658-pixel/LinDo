@@ -3867,31 +3867,32 @@ internal fun LinDoApp(
         }
     }
 
+    val hasOpenOverlay = BackNavigationBridge.hasActiveInterceptors ||
+        activeWebLoginUrl != null ||
+        showSiteVerifySheet ||
+        showAuthSheet ||
+        inspectedBadge != null ||
+        inspectedUsername != null ||
+        showAppIconPage ||
+        pendingEditDraft != null ||
+        showLogoutConfirm ||
+        showBadgesCenterSheet ||
+        showGlobalSearchSheet ||
+        showCreateTopicSheet ||
+        showNotificationsSheet ||
+        showActivitiesSheet ||
+        showBookmarksSheet ||
+        showReadHistorySheet ||
+        showCloudDraftsSheet ||
+        showPrivateMessagesSheet ||
+        showEditProfileSheet ||
+        showFollowSheet ||
+        showAccountPreferencesSheet ||
+        showDebugDiagnosticsSheet ||
+        showAboutSheet ||
+        showConnectSheet
     SideEffect {
-        val canIntercept = BackNavigationBridge.hasActiveInterceptors ||
-            activeWebLoginUrl != null ||
-            showSiteVerifySheet ||
-            showAuthSheet ||
-            inspectedBadge != null ||
-            inspectedUsername != null ||
-            showAppIconPage ||
-            pendingEditDraft != null ||
-            showLogoutConfirm ||
-            showBadgesCenterSheet ||
-            showGlobalSearchSheet ||
-            showCreateTopicSheet ||
-            showNotificationsSheet ||
-            showActivitiesSheet ||
-            showBookmarksSheet ||
-            showReadHistorySheet ||
-            showCloudDraftsSheet ||
-            showPrivateMessagesSheet ||
-            showEditProfileSheet ||
-            showFollowSheet ||
-            showAccountPreferencesSheet ||
-            showDebugDiagnosticsSheet ||
-            showAboutSheet ||
-            showConnectSheet ||
+        val canIntercept = hasOpenOverlay ||
             (mobileShowingDetail && !isWideLayout) ||
             (isFeedPaneCollapsed && isWideLayout && currentTab == MainTab.HOME) ||
             currentTab != MainTab.HOME
@@ -4358,6 +4359,16 @@ internal fun LinDoApp(
                     }
                 }
 
+                val canCheckUpdates = isAppForeground && AppUpdateManager.apkInstaller != null &&
+                    !AppUpdateManager.downloading && !AppUpdateManager.dialogVisible
+                LaunchedEffect(canCheckUpdates) {
+                    if (!canCheckUpdates) return@LaunchedEffect
+                    delay(4000L)
+                    while (isActive) {
+                        AppUpdateManager.refreshIfStale()
+                        delay(AppUpdateManager.timeUntilNextCheck().coerceAtLeast(1000L))
+                    }
+                }
                 BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
                     val canUseWideLayout = shouldUseWideSplitLayout(maxWidth.value, maxHeight.value)
                     // 移动端可在设置里改为单栏（按直板布局放宽）；桌面端始终分栏
@@ -4744,7 +4755,6 @@ internal fun LinDoApp(
                                             showPrivateMessagesSheet = true
                                         },
                                         onOpenFollowSheet = { showFollowSheet = true },
-                                        onOpenAccountPreferences = { showAccountPreferencesSheet = true },
                                         onOpenAboutSheet = { showAboutSheet = true },
                                         onOpenDebugDiagnostics = { showDebugDiagnosticsSheet = true },
                                         onInspectBadge = { inspectedBadge = it },
@@ -4989,7 +4999,6 @@ internal fun LinDoApp(
                                                     showPrivateMessagesSheet = true
                                                 },
                                                 onOpenFollowSheet = { showFollowSheet = true },
-                                                onOpenAccountPreferences = { showAccountPreferencesSheet = true },
                                                 onOpenAboutSheet = { showAboutSheet = true },
                                                 onOpenDebugDiagnostics = { showDebugDiagnosticsSheet = true },
                                                 onInspectBadge = { inspectedBadge = it },
@@ -5043,6 +5052,22 @@ internal fun LinDoApp(
                     }
                     if (showSessionNotices) {
                         sessionNotices(useWideLayout, maxWidth, navigationDockHeight)
+                    } else if (canCheckUpdates && (isAuthorized || isGuestMode) &&
+                        AppUpdateManager.hasPendingNotice && LocalWindowInfo.current.isWindowFocused &&
+                        WindowInsets.ime.getBottom(LocalDensity.current) == 0 &&
+                        !hasOpenOverlay && !authCompleting && !SavedAccounts.busy &&
+                        guestLoginPrompt == null && qrLoginSheetMode == null && pendingExternalLink == null &&
+                        blockedExternalLinkNotice == null && (!mobileShowingDetail || useWideLayout)
+                    ) {
+                        val navInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+                        AppUpdateManager.latestInfo?.let { release ->
+                            LindoAppUpdateNotice(
+                                release,
+                                Modifier.align(if (useWideLayout) Alignment.BottomEnd else Alignment.BottomCenter)
+                                    .padding(horizontal = 12.dp)
+                                    .padding(bottom = maxOf(navigationDockHeight, navInset) + 10.dp)
+                            )
+                        }
                     }
                 }
 
@@ -5269,25 +5294,7 @@ internal fun LinDoApp(
                     )
                 }
 
-                LaunchedEffect(isAppForeground) {
-                    if (!isAppForeground || AppUpdateManager.apkInstaller == null) return@LaunchedEffect
-                    delay(4000L)
-                    while (isActive) {
-                        AppUpdateManager.refreshIfStale()
-                        delay(AppUpdateManager.CHECK_INTERVAL_MS)
-                    }
-                }
                 val pendingMobileUpdate = AppUpdateManager.latestInfo
-                val canPromptForUpdate = AppUpdateManager.apkInstaller != null && isAppForeground &&
-                    LocalWindowInfo.current.isWindowFocused &&
-                    !BackNavigationBridge.hasActiveInterceptors && !authCompleting &&
-                    activeWebLoginUrl == null && !showSiteVerifySheet && !showAuthSheet &&
-                    guestLoginPrompt == null && qrLoginSheetMode == null
-                LaunchedEffect(pendingMobileUpdate, canPromptForUpdate) {
-                    if (canPromptForUpdate && pendingMobileUpdate?.hasUpdate == true) {
-                        AppUpdateManager.openDialog(automatic = true)
-                    }
-                }
                 if (AppUpdateManager.dialogVisible && pendingMobileUpdate != null) {
                     LindoAppUpdateDialog(
                         info = pendingMobileUpdate,
@@ -15449,7 +15456,6 @@ internal fun CommunityProfileScreen(
     onOpenCloudDrafts: () -> Unit = {},
     onOpenPrivateMessages: () -> Unit,
     onOpenFollowSheet: () -> Unit = {},
-    onOpenAccountPreferences: () -> Unit = {},
     onOpenAboutSheet: () -> Unit = {},
     onOpenDebugDiagnostics: () -> Unit = {},
     onInspectBadge: (GrantedBadge) -> Unit,
@@ -15483,8 +15489,7 @@ internal fun CommunityProfileScreen(
         ?: displayUsername.ifBlank { LinDoMessagesCopy.SYNCING_PROFILE.text }
     val avatarUrl = fullProfile?.avatarTemplate?.takeIf { it.isNotBlank() }
         ?: currentUser?.avatarTemplate
-    val trustLevel = fullProfile?.trustLevel ?: currentUser?.trustLevel ?: 1
-    val trustLabel = fullProfile?.trustLevelName ?: DiscourseTrustLevel.displayLabel(trustLevel, vipFallback = true)
+    val trustLevel = fullProfile?.trustLevel ?: currentUser?.trustLevel
     val userTitle = fullProfile?.title?.takeIf { it.isNotBlank() }
         ?: currentUser?.userTitle?.takeIf { it.isNotBlank() }
     fun promptGuest(scenario: GuestGateScenario) =
@@ -15561,128 +15566,204 @@ internal fun CommunityProfileScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(palette.cardSurface)
-                        .padding(horizontal = LinDoTokens.PageHorizontalPadding, vertical = 10.dp)
+                        .padding(horizontal = LinDoTokens.PageHorizontalPadding, vertical = 16.dp)
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        if (isAuthorized) {
-                            GoogleAccountRingAvatar(
-                                letter = displayName.ifBlank { "L" },
-                                username = displayUsername.ifBlank { displayName.ifBlank { "L" } },
-                                avatarUrl = avatarUrl,
-                                animatedAvatar = fullProfile?.animatedAvatar ?: currentUser?.animatedAvatar,
-                                primaryGroupName = fullProfile?.primaryGroupName,
-                                flair = fullProfile?.flair,
-                                avatarSize = 52.dp
-                            )
-                        } else {
-                            Box(
-                                modifier = Modifier
-                                    .size(52.dp)
-                                    .clip(CircleShape)
-                                    .background(palette.subtleSurface)
-                                    .border(0.5.dp, palette.hairline, CircleShape)
-                                    .clickable {
-                                        onRequestGuestLogin(
-                                            LinDoAuthCopy.GUEST_DEFAULT_TITLE.text,
-                                            LinDoAuthCopy.GUEST_PROFILE_WELCOME_SUBTITLE.text
-                                        )
-                                    },
-                                contentAlignment = Alignment.Center
+                    BoxWithConstraints(Modifier.fillMaxWidth()) {
+                        val fontScale = LocalDensity.current.fontScale
+                        val shortcutWidth = 304.dp * fontScale
+                        val inlineShortcuts = isAuthorized && maxWidth >= 576.dp * fontScale
+                        val stackShortcutLabels = !inlineShortcuts && maxWidth < shortcutWidth
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            maxItemsInEachRow = if (inlineShortcuts) 2 else 1,
+                            horizontalArrangement = Arrangement.spacedBy(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(14.dp),
+                            itemVerticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                modifier = Modifier.weight(1f),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Icon(
-                                    imageVector = LinDoIcons.User,
-                                    contentDescription = LinDoMessagesCopy.GUEST_DISPLAY_NAME.text,
-                                    modifier = Modifier.size(22.dp),
-                                    tint = palette.inkSecondary
-                                )
-                            }
-                        }
-
-                        Spacer(modifier = Modifier.width(12.dp))
-
-                        Column(modifier = Modifier.weight(1f)) {
-                            if (isAuthorized) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    Text(
-                                        text = displayName,
-                                        fontSize = 18.sp,
-                                        lineHeight = 22.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = palette.inkPrimary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f, fill = false)
+                                if (isAuthorized) {
+                                    GoogleAccountRingAvatar(
+                                        letter = displayName.ifBlank { "L" },
+                                        username = displayUsername.ifBlank { displayName.ifBlank { "L" } },
+                                        avatarUrl = avatarUrl,
+                                        animatedAvatar = fullProfile?.animatedAvatar ?: currentUser?.animatedAvatar,
+                                        primaryGroupName = fullProfile?.primaryGroupName,
+                                        flair = fullProfile?.flair,
+                                        avatarSize = 52.dp
                                     )
-                                    Text(
-                                        text = if (displayUsername.isNotBlank()) {
-                                            LinDoCommonCopy.AT_USERNAME.format(displayUsername)
-                                        } else {
-                                            "@linux.do"
-                                        },
-                                        fontSize = LinDoTokens.Meta,
-                                        lineHeight = 16.sp,
-                                        color = palette.inkSecondary,
-                                        maxLines = 1
-                                    )
-                                }
-
-                                Spacer(modifier = Modifier.height(3.dp))
-
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    Text(
-                                        text = trustLabel,
-                                        fontSize = LinDoTokens.Meta,
-                                        lineHeight = 15.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = palette.brandGold,
-                                        maxLines = 1,
-                                        softWrap = false
-                                    )
-                                    if (!userTitle.isNullOrBlank()) {
-                                        UserTitleTag(title = userTitle)
+                                } else {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(52.dp)
+                                            .clip(CircleShape)
+                                            .background(palette.subtleSurface)
+                                            .border(0.5.dp, palette.hairline, CircleShape)
+                                            .clickable {
+                                                onRequestGuestLogin(
+                                                    LinDoAuthCopy.GUEST_DEFAULT_TITLE.text,
+                                                    LinDoAuthCopy.GUEST_PROFILE_WELCOME_SUBTITLE.text
+                                                )
+                                            },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = LinDoIcons.User,
+                                            contentDescription = LinDoMessagesCopy.GUEST_DISPLAY_NAME.text,
+                                            modifier = Modifier.size(22.dp),
+                                            tint = palette.inkSecondary
+                                        )
                                     }
                                 }
-                            } else {
-                                Text(
-                                    text = LinDoMessagesCopy.GUEST_DISPLAY_NAME.text,
-                                    fontSize = 18.sp,
-                                    lineHeight = 22.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = palette.inkPrimary,
-                                    maxLines = 1
-                                )
-                                Spacer(modifier = Modifier.height(3.dp))
-                                Text(
-                                    text = LinDoMessagesCopy.GUEST_SYNC_HINT.text,
-                                    fontSize = LinDoTokens.Meta,
-                                    lineHeight = 15.sp,
-                                    color = palette.inkSecondary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                        }
 
-                        if (!isAuthorized) {
-                            TextButton(
-                                onClick = onRequestLogin,
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                                Spacer(modifier = Modifier.width(12.dp))
+
+                                Column(modifier = Modifier.weight(1f)) {
+                                    if (isAuthorized) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Text(
+                                                text = displayName,
+                                                fontSize = 18.sp,
+                                                lineHeight = 22.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = palette.inkPrimary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false)
+                                            )
+                                            if (trustLevel != null) {
+                                                Text(
+                                                    text = "Lv.$trustLevel",
+                                                    fontSize = 11.sp,
+                                                    lineHeight = 15.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = palette.activeChipText,
+                                                    maxLines = 1,
+                                                    modifier = Modifier
+                                                        .background(palette.activeChipBg, CircleShape)
+                                                        .padding(horizontal = 8.dp, vertical = 2.dp)
+                                                        .semantics {
+                                                            contentDescription = DiscourseTrustLevel.displayLabel(trustLevel)
+                                                        }
+                                                )
+                                            }
+                                        }
+
+                                        if (displayUsername.isNotBlank() || userTitle != null) {
+                                            Spacer(Modifier.height(4.dp))
+                                            FlowRow(
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                                                itemVerticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                if (displayUsername.isNotBlank()) {
+                                                    Text(
+                                                        text = LinDoCommonCopy.AT_USERNAME.format(displayUsername),
+                                                        fontSize = LinDoTokens.Meta,
+                                                        lineHeight = 16.sp,
+                                                        color = palette.inkSecondary,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
+                                                if (userTitle != null) UserTitleTag(title = userTitle)
+                                            }
+                                        }
+                                    } else {
+                                        Text(
+                                            text = LinDoMessagesCopy.GUEST_DISPLAY_NAME.text,
+                                            fontSize = 18.sp,
+                                            lineHeight = 22.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = palette.inkPrimary,
+                                            maxLines = 1
+                                        )
+                                        Spacer(modifier = Modifier.height(3.dp))
+                                        Text(
+                                            text = LinDoMessagesCopy.GUEST_SYNC_HINT.text,
+                                            fontSize = LinDoTokens.Meta,
+                                            lineHeight = 15.sp,
+                                            color = palette.inkSecondary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+
+                                if (!isAuthorized) {
+                                    TextButton(
+                                        onClick = onRequestLogin,
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                                    ) {
+                                        Text(
+                                            text = LinDoCommonCopy.LOGIN.text,
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = palette.activeChipText
+                                        )
+                                    }
+                                }
+                            }
+
+                            val topActions = listOf(
+                                Triple(LinDoMessagesCopy.QUICK_BOOKMARKS.text, LinDoIcons.Bookmark) {
+                                    if (isAuthorized) onOpenBookmarks()
+                                    else promptGuest(GuestGateScenario.BOOKMARKS_CENTER)
+                                },
+                                Triple(LinDoMessagesCopy.QUICK_HISTORY.text, LinDoIcons.HistoryClock) {
+                                    if (isAuthorized) onOpenReadHistory()
+                                    else promptGuest(GuestGateScenario.READ_HISTORY)
+                                },
+                                Triple(LinDoMessagesCopy.QUICK_DRAFTS.text, LinDoIcons.FileText) {
+                                    if (isAuthorized) onOpenCloudDrafts()
+                                    else promptGuest(GuestGateScenario.CLOUD_DRAFTS)
+                                },
+                                Triple(LinDoMessagesCopy.QUICK_ACTIVITY.text, LinDoIcons.Calendar) {
+                                    if (isAuthorized) onOpenActivities()
+                                    else promptGuest(GuestGateScenario.ACTIVITIES)
+                                }
+                            )
+
+                            Row(
+                                modifier = (if (inlineShortcuts) Modifier.width(shortcutWidth) else Modifier.fillMaxWidth())
+                                    .background(palette.subtleSurface, LinDoTokens.ShapeM)
+                                    .padding(4.dp)
                             ) {
-                                Text(
-                                    text = LinDoCommonCopy.LOGIN.text,
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = palette.activeChipText
-                                )
+                                topActions.forEach { (label, iconVec, action) ->
+                                    val target = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .clip(LinDoTokens.ShapeS)
+                                        .clickable(role = Role.Button, onClick = action)
+                                        .padding(vertical = 4.dp)
+                                    val content: @Composable () -> Unit = {
+                                        Icon(iconVec, null, Modifier.size(18.dp), tint = palette.inkPrimary)
+                                        Text(
+                                            text = label,
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = palette.inkSecondary
+                                        )
+                                    }
+                                    if (stackShortcutLabels) {
+                                        Column(
+                                            target,
+                                            verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
+                                            horizontalAlignment = Alignment.CenterHorizontally
+                                        ) { content() }
+                                    } else {
+                                        Row(
+                                            target,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) { content() }
+                                    }
+                                }
                             }
                         }
                     }
@@ -15729,62 +15810,6 @@ internal fun CommunityProfileScreen(
                             }
                         }
                     }
-
-                    Spacer(modifier = Modifier.height(16.dp))
-
-                    // 顶部 4 项线性图标快捷栏（我的收藏 | 阅读历史 | 草稿箱 | 我的活动）
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 2.dp),
-                        horizontalArrangement = Arrangement.SpaceEvenly
-                    ) {
-                        val topActions = listOf(
-                            Triple(LinDoMessagesCopy.QUICK_BOOKMARKS.text, LinDoIcons.Bookmark) {
-                                if (isAuthorized) onOpenBookmarks()
-                                else promptGuest(GuestGateScenario.BOOKMARKS_CENTER)
-                            },
-                            Triple(LinDoMessagesCopy.QUICK_HISTORY.text, LinDoIcons.HistoryClock) {
-                                if (isAuthorized) onOpenReadHistory()
-                                else promptGuest(GuestGateScenario.READ_HISTORY)
-                            },
-                            Triple(LinDoMessagesCopy.QUICK_DRAFTS.text, LinDoIcons.FileText) {
-                                if (isAuthorized) onOpenCloudDrafts()
-                                else promptGuest(GuestGateScenario.CLOUD_DRAFTS)
-                            },
-                            Triple(LinDoMessagesCopy.QUICK_ACTIVITY.text, LinDoIcons.Calendar) {
-                                if (isAuthorized) onOpenActivities()
-                                else promptGuest(GuestGateScenario.ACTIVITIES)
-                            }
-                        )
-
-                        topActions.forEach { (label, iconVec, action) ->
-                            Column(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clip(LinDoTokens.ShapeS)
-                                    .clickable { action() }
-                                    .padding(vertical = 6.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally
-                            ) {
-                                Icon(
-                                    imageVector = iconVec,
-                                    contentDescription = label,
-                                    modifier = Modifier.size(LinDoTokens.IconL),
-                                    tint = palette.inkPrimary
-                                )
-                                Spacer(modifier = Modifier.height(5.dp))
-                                Text(
-                                    text = label,
-                                    fontSize = LinDoTokens.Meta,
-                                    fontWeight = FontWeight.Normal,
-                                    color = palette.inkSecondary,
-                                    maxLines = 1,
-                                    softWrap = false
-                                )
-                            }
-                        }
-                    }
                 }
                 HorizontalDivider(thickness = 0.5.dp, color = palette.hairline)
             }
@@ -15819,15 +15844,6 @@ internal fun CommunityProfileScreen(
                         onClick = {
                             if (isAuthorized) onOpenConnectSheet()
                             else promptGuest(GuestGateScenario.CONNECT)
-                        }
-                    )
-                    LinDoSettingRow(
-                        icon = LinDoIcons.ShieldCheck,
-                        title = LinDoMessagesCopy.ROW_ACCOUNT_PREFERENCES.text,
-                        showDivider = true,
-                        onClick = {
-                            if (isAuthorized) onOpenAccountPreferences()
-                            else promptGuest(GuestGateScenario.PREFERENCES)
                         }
                     )
                     LinDoSettingRow(
@@ -15915,25 +15931,6 @@ internal fun CommunityProfileScreen(
                         valueVisual = { SettingsFontPreview(fontScalePreset.scale, palette.inkSecondary) }) {
                         SettingsFontSlider(fontScalePreset) { onChangeFontScale(it.scale) }
                     }
-                    if (do_.linux.lindo.core.network.EchRoutingPolicy.snapshot.supported) {
-                        HorizontalDivider(thickness = 0.5.dp, color = palette.hairline)
-                        LinDoGroupHeader(text = "网络")
-
-                        ExpandableSetting(
-                            icon = LinDoIcons.Globe,
-                            title = "网络加速 (ECH)",
-                            value = do_.linux.lindo.core.network.EchRoutingMode.SMART_AUTO.labelZh
-                        ) {
-                            Text(
-                                text = "${do_.linux.lindo.core.network.EchRoutingMode.SMART_AUTO.descZh}\n当前状态：${do_.linux.lindo.core.network.EchRoutingPolicy.statusSubtitle()}",
-                                fontSize = 11.5.sp,
-                                lineHeight = 16.5.sp,
-                                color = palette.inkTertiary,
-                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp)
-                            )
-                        }
-                    }
-
                     HorizontalDivider(thickness = 0.5.dp, color = palette.hairline)
                     LinDoGroupHeader(text = "通用")
 
@@ -15975,6 +15972,33 @@ internal fun CommunityProfileScreen(
                         UserArchiveExportRow(currentUser.username, onOpenPrivateMessages, onOpenWebUrl)
                     }
 
+                    var showFeedbackGuideDialog by remember { mutableStateOf(false) }
+                    LinDoSettingRow(
+                        icon = LinDoIcons.MessageCircle,
+                        title = "问题与建议反馈",
+                        value = "@${AuthorFeedbackSpec.AUTHOR_USERNAME} / GitHub",
+                        onClick = { showFeedbackGuideDialog = true }
+                    )
+                    if (showFeedbackGuideDialog) {
+                        LinDoConfirmDialog(
+                            title = "问题与建议反馈",
+                            detail = "请站内搜索 @${AuthorFeedbackSpec.AUTHOR_USERNAME} 进行私信交流，或前往 GitHub 提交 Issue。",
+                            confirmLabel = "前往 GitHub Issues",
+                            destructive = false,
+                            onDismiss = { showFeedbackGuideDialog = false },
+                            onConfirm = {
+                                showFeedbackGuideDialog = false
+                                onOpenWebUrl("https://github.com/lucaslus/LinDo/issues")
+                            }
+                        )
+                    }
+
+                    LinDoSettingRow(
+                        icon = LinDoIcons.FileText,
+                        title = LinDoMessagesCopy.DIAGNOSTICS_SHEET_TITLE.text,
+                        onClick = onOpenDebugDiagnostics
+                    )
+
                     // 平滑检查更新与应用内下载升级入口
                     var updateCheckFeedback by remember { mutableStateOf<String?>(null) }
                     val settingScope = rememberCoroutineScope()
@@ -15990,17 +16014,15 @@ internal fun CommunityProfileScreen(
                         icon = LinDoIcons.Download,
                         title = "检查更新",
                         onClick = {
-                            if (!isCheckingUpdate) {
-                                settingScope.launch {
-                                    val res = AppUpdateManager.checkForUpdates(openDialogWhenAvailable = true)
-                                    res.onSuccess { info ->
-                                        if (!info.hasUpdate) {
-                                            updateCheckFeedback = "已是最新版本"
-                                        }
-                                    }.onFailure {
-                                        if (AppUpdateManager.latestInfo?.hasUpdate != true) {
-                                            updateCheckFeedback = "检查失败"
-                                        }
+                            settingScope.launch {
+                                val res = AppUpdateManager.checkForUpdates(openDialogWhenAvailable = true)
+                                res.onSuccess { info ->
+                                    if (!info.hasUpdate) {
+                                        updateCheckFeedback = "已是最新版本"
+                                    }
+                                }.onFailure {
+                                    if (AppUpdateManager.latestInfo?.hasUpdate != true) {
+                                        updateCheckFeedback = "检查失败"
                                     }
                                 }
                             }
@@ -16039,33 +16061,6 @@ internal fun CommunityProfileScreen(
                             Icon(LinDoIcons.ChevronRight, null, Modifier.size(14.dp), tint = palette.inkTertiary)
                         }
                     )
-
-                    LinDoSettingRow(
-                        icon = LinDoIcons.FileText,
-                        title = LinDoMessagesCopy.DIAGNOSTICS_SHEET_TITLE.text,
-                        onClick = onOpenDebugDiagnostics
-                    )
-
-                    var showFeedbackGuideDialog by remember { mutableStateOf(false) }
-                    LinDoSettingRow(
-                        icon = LinDoIcons.MessageCircle,
-                        title = "问题与建议反馈",
-                        value = "@${AuthorFeedbackSpec.AUTHOR_USERNAME} / GitHub",
-                        onClick = { showFeedbackGuideDialog = true }
-                    )
-                    if (showFeedbackGuideDialog) {
-                        LinDoConfirmDialog(
-                            title = "问题与建议反馈",
-                            detail = "请站内搜索 @${AuthorFeedbackSpec.AUTHOR_USERNAME} 进行私信交流，或前往 GitHub 提交 Issue。",
-                            confirmLabel = "前往 GitHub Issues",
-                            destructive = false,
-                            onDismiss = { showFeedbackGuideDialog = false },
-                            onConfirm = {
-                                showFeedbackGuideDialog = false
-                                onOpenWebUrl("https://github.com/lucaslus/LinDo/issues")
-                            }
-                        )
-                    }
 
                     LinDoSettingRow(
                         icon = LinDoIcons.InfoCircle,

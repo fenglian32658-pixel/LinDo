@@ -14,6 +14,8 @@ import java.net.URI
 import java.security.MessageDigest
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -77,16 +79,15 @@ object AppUpdateManager {
     var dialogVisible by mutableStateOf(false)
         private set
 
-    var automaticPrompt by mutableStateOf(false)
-        private set
-    internal var lastPromptedRelease = ""
+    internal var lastPromptedRelease by mutableStateOf("")
     internal var persistPromptedRelease: (String) -> Unit = {}
 
     var cachedApkReady by mutableStateOf(false)
         private set
 
-    @Volatile
-    private var lastCheckedAtEpochMs: Long = 0L
+    private data class CompletedCheck(val result: Result<MobileUpdateInfo>, val finishedAt: Long)
+    private val checkMutex = Mutex()
+    @Volatile private var completedCheck: CompletedCheck? = null
 
     @Volatile
     var cacheDirProvider: (() -> File)? = null
@@ -136,23 +137,32 @@ object AppUpdateManager {
 
     const val CHECK_INTERVAL_MS = 30L * 60_000L
 
-    suspend fun refreshIfStale(maxAgeMs: Long = CHECK_INTERVAL_MS) {
-        if (apkInstaller == null || checking || downloading || dialogVisible) return
-        val now = System.currentTimeMillis()
-        if (now - lastCheckedAtEpochMs < maxAgeMs) return
-        checkForUpdates(openDialogWhenAvailable = false)
+    internal fun timeUntilNextCheck(): Long {
+        val last = completedCheck ?: return 0
+        val interval = if (last.result.isSuccess) CHECK_INTERVAL_MS else 5 * 60_000L
+        return (last.finishedAt + interval - System.currentTimeMillis()).coerceIn(0L, interval)
     }
 
-    fun openDialog(automatic: Boolean = false) {
+    suspend fun refreshIfStale() {
+        if (apkInstaller == null || downloading || dialogVisible || timeUntilNextCheck() > 0) return
+        checkForUpdates()
+    }
+
+    private val MobileUpdateInfo.releaseKey get() = "${latestVersionName}:${latestVersionCode}"
+
+    val hasPendingNotice: Boolean
+        get() = latestInfo?.let { it.hasUpdate && it.releaseKey != lastPromptedRelease } == true
+
+    fun acknowledgeNotice(info: MobileUpdateInfo) {
+        if (info.releaseKey == lastPromptedRelease || info != latestInfo) return
+        lastPromptedRelease = info.releaseKey
+        persistPromptedRelease(info.releaseKey)
+    }
+
+    fun openDialog() {
         val info = latestInfo?.takeIf { it.hasUpdate } ?: return
-        val release = "${info.latestVersionName}:${info.latestVersionCode}"
-        if (automatic && (dialogVisible || release == lastPromptedRelease)) return
-        if (release != lastPromptedRelease) {
-            lastPromptedRelease = release
-            persistPromptedRelease(release)
-        }
+        acknowledgeNotice(info)
         runUiSafeStateWrite {
-            automaticPrompt = automatic
             errorMessage = null
             dialogVisible = true
         }
@@ -170,16 +180,20 @@ object AppUpdateManager {
         openDialogWhenAvailable: Boolean = false,
         apiEndpointOverride: String? = null
     ): Result<MobileUpdateInfo> {
-        if (checking) {
-            latestInfo?.let {
-                if (openDialogWhenAvailable) openDialog()
-                return Result.success(it)
+        val previous = completedCheck
+        val result = checkMutex.withLock {
+            val newest = completedCheck
+            if (newest != null && newest !== previous) return@withLock newest.result
+            fetchUpdate(apiEndpointOverride).also {
+                completedCheck = CompletedCheck(it, System.currentTimeMillis())
             }
         }
-        runUiSafeStateWrite {
-            checking = true
-            if (openDialogWhenAvailable) errorMessage = null
-        }
+        if (openDialogWhenAvailable) openDialog()
+        return result
+    }
+
+    private suspend fun fetchUpdate(apiEndpointOverride: String?): Result<MobileUpdateInfo> {
+        runUiSafeStateWrite { checking = true }
         return try {
             val info = withContext(Dispatchers.IO) {
                 val baseEndpoint = apiEndpointOverride ?: GITHUB_LATEST_RELEASE_API
@@ -256,19 +270,15 @@ object AppUpdateManager {
                 latestInfo = info
                 if (!info.hasUpdate) dialogVisible = false
             }
-            lastCheckedAtEpochMs = System.currentTimeMillis()
-            if (openDialogWhenAvailable) openDialog()
             Result.success(info)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (t: Throwable) {
-            lastCheckedAtEpochMs = System.currentTimeMillis()
             LinDoDiagnosticLogger.warn(
                 category = DiagnosticCategory.SYSTEM,
                 tag = "AppUpdate",
                 message = "GitHub Release 检查更新未成功: ${t.message ?: t::class.simpleName}"
             )
-            if (openDialogWhenAvailable) openDialog()
             Result.failure(t)
         } finally {
             runUiSafeStateWrite {

@@ -9,6 +9,12 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.platform.LocalAccessibilityManager
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import kotlinx.coroutines.delay
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
@@ -23,7 +29,46 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import do_.linux.lindo.core.update.AppUpdateManager
 import do_.linux.lindo.core.update.MobileUpdateInfo
+import do_.linux.lindo.ui.components.LinDoIcons
 import kotlinx.coroutines.launch
+
+@Composable
+internal fun LindoAppUpdateNotice(info: MobileUpdateInfo, modifier: Modifier = Modifier) {
+    val palette = LocalPalette.current
+    val timeout = LocalAccessibilityManager.current?.calculateRecommendedTimeoutMillis(
+        15_000L, containsText = true, containsControls = true
+    ) ?: 15_000L
+    LaunchedEffect(info, timeout) {
+        delay(timeout)
+        AppUpdateManager.acknowledgeNotice(info)
+    }
+    Surface(
+        modifier = modifier.widthIn(max = 380.dp),
+        shape = RoundedCornerShape(16.dp),
+        color = palette.cardSurface,
+        border = androidx.compose.foundation.BorderStroke(0.5.dp, palette.hairline),
+        shadowElevation = 6.dp
+    ) {
+        Row(
+            Modifier.padding(start = 14.dp, end = 4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(LinDoIcons.Download, null, Modifier.size(17.dp), tint = palette.activeChipText)
+            Spacer(Modifier.width(8.dp))
+            Text(
+                "发现新版本 v${info.latestVersionName}",
+                modifier = Modifier.weight(1f, fill = false).semantics { liveRegion = LiveRegionMode.Polite },
+                color = palette.inkPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold
+            )
+            TextButton(onClick = { AppUpdateManager.openDialog() }, contentPadding = PaddingValues(8.dp)) {
+                Text("查看", color = palette.activeChipText)
+            }
+            TextButton(onClick = { AppUpdateManager.acknowledgeNotice(info) }, contentPadding = PaddingValues(8.dp)) {
+                Text("稍后", color = palette.inkSecondary)
+            }
+        }
+    }
+}
 
 @Composable
 internal fun LindoAppUpdateDialog(
@@ -71,25 +116,23 @@ internal fun LindoAppUpdateDialog(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                if (!AppUpdateManager.automaticPrompt) {
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        text = buildString {
-                            append("当前 v${info.currentVersionName}")
-                            if (readyToInstall) {
-                                append(" · 安装包已就绪")
-                            } else if (info.sizeBytes > 0L) {
-                                append(" · ${formatMb(info.sizeBytes)}")
-                            }
-                        },
-                        fontSize = 12.5.sp,
-                        color = palette.inkTertiary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = buildString {
+                        append("当前 v${info.currentVersionName}")
+                        if (readyToInstall) {
+                            append(" · 安装包已就绪")
+                        } else if (info.sizeBytes > 0L) {
+                            append(" · ${formatMb(info.sizeBytes)}")
+                        }
+                    },
+                    fontSize = 12.5.sp,
+                    color = palette.inkTertiary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
 
-                if (!AppUpdateManager.automaticPrompt && info.notes.isNotEmpty()) {
+                if (info.notes.isNotEmpty()) {
                     Spacer(Modifier.height(14.dp))
                     Box(
                         modifier = Modifier

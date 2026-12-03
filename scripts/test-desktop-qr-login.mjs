@@ -473,13 +473,13 @@ test("Pending feed banner state machine matches Mobile PendingFeedStateMachine.k
   );
 });
 
-test("Desktop ECH 4-char labels, macOS challenge tunnel, and CF dismiss/typing UX contracts", () => {
+test("Desktop background-only ECH, macOS challenge tunnel, and CF dismiss/typing UX contracts", () => {
   const repoRoot = path.resolve(__dirname, "..");
   const secondarySrc = fs.readFileSync(
     path.join(repoRoot, "desktop-tauri/src/components/SecondaryScreens.tsx"),
     "utf8"
   );
-  assert.ok(secondarySrc.includes("智能推荐"));
+  assert.equal(secondarySrc.includes('title="网络加速 (ECH)"'), false);
   assert.equal(secondarySrc.includes('{ key: "ech_priority" as const, label: "直连优先" }'), false);
   assert.equal(secondarySrc.includes('{ key: "system_default" as const, label: "系统默认" }'), false);
   assert.equal(secondarySrc.includes("切换后立即生效，无需重启应用。"), false);

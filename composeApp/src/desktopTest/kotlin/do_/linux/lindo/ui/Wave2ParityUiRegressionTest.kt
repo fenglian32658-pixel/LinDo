@@ -951,6 +951,59 @@ class Wave2ParityUiRegressionTest {
         }
 
     @Test
+    fun profileShowsLevelBesideNameAndKeepsSupportActionsInOrder() {
+        for (width in listOf(360, 840)) checkProfileLayout(width)
+    }
+
+    private fun checkProfileLayout(width: Int) =
+        runDesktopComposeUiTest(width = width, height = 800) {
+            val actions = mutableListOf<String>()
+            setContent {
+                TestTheme {
+                    CommunityProfileScreen(
+                        isDarkTheme = false,
+                        fontScale = 1f,
+                        enableAnimations = false,
+                        isAuthorized = true,
+                        currentUser = null,
+                        fullProfile = do_.linux.lindo.core.model.UserFullProfileSummary(
+                            username = "alice", displayName = "Alice", trustLevel = 3, title = "活跃用户"
+                        ),
+                        onAutoRefreshProfile = {}, onToggleDark = {}, onChangeFontScale = {},
+                        onToggleAnimations = {}, onOpenNotifications = {}, onOpenActivities = { actions += "活动" },
+                        onOpenBookmarks = { actions += "收藏" }, onOpenReadHistory = { actions += "历史" },
+                        onOpenCloudDrafts = { actions += "草稿" }, onOpenPrivateMessages = {},
+                        onInspectBadge = {}, onOpenConnectSheet = {}, onOpenAuthSheet = {},
+                        onOpenDebugDiagnostics = { actions += "日志" }, onOpenAboutSheet = { actions += "关于" },
+                        onRequestLogin = {}, onLogout = {}
+                    )
+                }
+            }
+            edt {
+                onNodeWithText("Lv.3").assertIsDisplayed()
+                onNodeWithText("活跃用户").assertIsDisplayed()
+                onNodeWithText("@alice").assertIsDisplayed()
+                val level = onNodeWithText("Lv.3").fetchSemanticsNode().boundsInRoot
+                val firstShortcut = onNodeWithText("收藏").fetchSemanticsNode().boundsInRoot
+                if (width == 360) assertTrue(firstShortcut.top >= level.bottom)
+                else assertTrue(firstShortcut.left >= level.right && firstShortcut.top <= level.bottom)
+                val shortcuts = listOf("收藏", "历史", "草稿", "活动")
+                shortcuts.forEach { onNodeWithText(it).performClick() }
+                assertEquals(shortcuts, actions)
+                val list = onAllNodes(hasScrollToNodeAction()).onFirst()
+                list.performScrollToNode(hasText("账号管理"))
+                onNodeWithText("账号与偏好设置").assertDoesNotExist()
+                val support = listOf("问题与建议反馈", "诊断与崩溃日志", "检查更新", "关于 Lindo")
+                list.performScrollToNode(hasText(support.last()))
+                val positions = support.map { onNodeWithText(it).fetchSemanticsNode().boundsInRoot.top }
+                assertTrue(positions.zipWithNext().all { (a, b) -> a < b })
+                onNodeWithText(support[1]).performClick()
+                onNodeWithText(support.last()).performClick()
+                assertEquals(listOf("日志", "关于"), actions.takeLast(2))
+            }
+        }
+
+    @Test
     fun settingsManualSiteVerifyRowTriggersOfficialChallengeAndPostImageSkeletonRenders() =
         runDesktopComposeUiTest(width = 440, height = 960) {
             val openedUrls = CopyOnWriteArrayList<String>()
@@ -1070,12 +1123,10 @@ class Wave2ParityUiRegressionTest {
             )
             edt {
                 onAllNodes(hasScrollToNodeAction()).onFirst()
-                    .performScrollToNode(hasText("网络"))
-                onNodeWithText("网络").assertIsDisplayed()
-                assertTrue(
-                    onAllNodesWithTag("settings_site_verify_row").fetchSemanticsNodes().isEmpty(),
-                    "Enabling ECH routing row must show '网络' header without re-introducing settings_site_verify_row"
-                )
+                    .performScrollToNode(hasText("清理本地缓存"))
+                onNodeWithText("网络").assertDoesNotExist()
+                onNodeWithText("网络加速 (ECH)").assertDoesNotExist()
+                onNodeWithTag("settings_site_verify_row").assertDoesNotExist()
             }
             do_.linux.lindo.core.network.EchRoutingPolicy.resetForTest()
             assertTrue(profileOpenedUrls.isEmpty())

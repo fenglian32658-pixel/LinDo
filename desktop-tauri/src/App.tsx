@@ -9,7 +9,6 @@ import { ensureGlobalImeTracking, isImeComposingEvent } from "./lib/imeGuard";
 import type {
   CategoryMeta,
   ComposerLaunchRequest,
-  EchDesktopSnapshot,
   FeedSort,
   GrantedBadge,
   LocalDraftRecord,
@@ -90,6 +89,7 @@ import {
   ConfirmDialog,
   ConnectTrustLevelModal,
   DesktopUpdateModal,
+  DesktopUpdateNotice,
   DiscoverView,
   GlobalSearchModal,
   GuestLoginGuideModal,
@@ -175,7 +175,6 @@ export const App: React.FC = () => {
   const [readFloors, setReadFloors] = useState<Record<string, number>>({});
   const [drafts, setDrafts] = useState<Record<string, LocalDraftRecord>>({});
   const [unreadCount, setUnreadCount] = useState(0);
-  const [echStatus, setEchStatus] = useState<EchDesktopSnapshot | null>(null);
   const [systemPrefersDark, setSystemPrefersDark] = useState(
     () => window.matchMedia?.("(prefers-color-scheme: dark)").matches ?? true
   );
@@ -314,7 +313,10 @@ export const App: React.FC = () => {
 
   const update = useUpdatePrompt(
     bootstrapped,
-    !composerReq && !showAuthModal && !showQrLoginModal && !guestPrompt && !authCompleting && !verifyActive,
+    (isAuthorized || isGuestMode) && !composerReq && !showAuthModal && !showQrLoginModal &&
+      !guestPrompt && !authCompleting && !switchingBusy && !showLogoutConfirm &&
+      !verifyActive && verification.stage !== "panel" && !globalNotice && !showGlobalSearch &&
+      !lightboxState && !inspectedBadge && !inspectedUsername && !showConnectModal && !showSiteBadgesModal,
     setGlobalNotice
   );
   const updateInfo = update.info;
@@ -1286,17 +1288,9 @@ export const App: React.FC = () => {
     const unsubs: Array<() => void> = [];
 
     (async () => {
-      getEchStatus()
-        .then((snap) => {
-          if (!cancelled) setEchStatus(snap);
-        })
-        .catch(() => {});
+      // Refresh native routing at startup even when the profile page is never opened.
+      void getEchStatus().catch(() => {});
       const registered = await Promise.all([
-        listen<EchDesktopSnapshot>("lindo://ech-updated", (ev) => {
-          if (!cancelled && ev.payload) {
-            setEchStatus(ev.payload);
-          }
-        }),
         listen("lindo://state-updated", () => {
           syncFromRustStateRef.current().then((b) => {
             if (b.isAuthorized) {
@@ -1719,7 +1713,7 @@ export const App: React.FC = () => {
         invoke("quit_app").catch(() => {});
         return;
       }
-      if (update.prompt) {
+      if (update.detailsOpen) {
         if (e.key === "Escape") {
           e.preventDefault();
           closeUpdate();
@@ -1799,7 +1793,7 @@ export const App: React.FC = () => {
     showSiteBadgesModal,
     inspectedBadge,
     inspectedUsername,
-    update.prompt,
+    update.detailsOpen,
     closeUpdate,
     showGlobalSearch,
     guestPrompt,
@@ -2380,10 +2374,6 @@ export const App: React.FC = () => {
                   void update.checkManually();
                 }}
                 onOpenMessages={() => setCurrentTab("MESSAGES")}
-                echStatus={echStatus}
-                onRefreshEchStatus={() => {
-                  getEchStatus().then(setEchStatus).catch(() => {});
-                }}
               />
             ) : isWideLayout ? (
               <>
@@ -3092,11 +3082,14 @@ export const App: React.FC = () => {
         />
       )}
 
-      {/* 客户端新版本下载升级弹窗 */}
-      {update.prompt && updateInfo && (
+      {update.showNotice && updateInfo && (
+        <DesktopUpdateNotice version={updateInfo.latestVersion}
+          onView={() => update.viewDetails(updateInfo)} onLater={update.dismissNotice} />
+      )}
+
+      {update.detailsOpen && updateInfo && (
         <DesktopUpdateModal
           info={updateInfo}
-          compact={update.prompt === "automatic"}
           installing={installingUpdate}
           progress={updateProgress}
           error={updateError}

@@ -676,57 +676,14 @@ describe("P0-1: PublicUserCardModal full tabbed profile, safety guards, follow r
   });
 });
 
-describe("P0-6: Native 账号与偏好 modal (with Edit Profile strictly hidden)", () => {
-  it("loads account prefs, toggles privacy switches with rollback safety, routes web links, and exposes zero profile-edit inputs", async () => {
-    const putCalls: Array<{ url: string; form: any }> = [];
-    let failNextPut = false;
-
-    invokeMock.mockImplementation(async (cmd: string, args: any) => {
-      if (cmd !== "site_request") return {};
-      const url = String(args?.url || "");
-      const method = String(args?.method || "GET");
-      if (method === "PUT" && url.includes("/u/lucas.json")) {
-        putCalls.push({ url, form: args?.form });
-        if (failNextPut) {
-          return jsonResponse({ errors: ["网络异常"] }, 500);
-        }
-        return jsonResponse({ user: { username: "lucas" } });
-      }
-      if (url.endsWith("/u/lucas.json")) {
-        return jsonResponse({
-          user: {
-            username: "lucas",
-            name: "Lucas",
-            email: "lucas@example.com",
-            trust_level: 3,
-            title: "社区贡献者",
-            created_at: "2023-06-01T00:00:00Z",
-            second_factor_enabled: true,
-            user_option: {
-              hide_profile_and_presence: false,
-              allow_private_messages: true,
-            },
-            user_auth_tokens: [{ id: 1 }, { id: 2 }, { id: 3 }],
-            associated_accounts: [
-              { name: "google_oauth2", description: "lucas@gmail.com" },
-              { name: "github", description: "lucas-dev" },
-            ],
-          },
-        });
-      }
-      if (url.includes("/user-badges/lucas.json")) {
-        return jsonResponse({ badges: [], user_badges: [] });
-      }
-      return jsonResponse({});
-    });
-
-    const onOpenInAppUrl = vi.fn();
-    const onProfileUpdated = vi.fn();
+describe("我的页面", () => {
+  it("shows one level and title, keeps account management, and groups diagnostics, updates and about", () => {
+    const onCheckUpdate = vi.fn();
     const el = mountElement(
       React.createElement(ProfileSettingsView, {
         isAuthorized: true,
         isDark: true,
-        currentUser: CURRENT_USER,
+        currentUser: { ...CURRENT_USER, userTitle: "活跃用户" },
         savedAccounts: [],
         preferences: DEFAULT_PREFS,
         readFloors: {},
@@ -738,78 +695,32 @@ describe("P0-6: Native 账号与偏好 modal (with Edit Profile strictly hidden)
         onOpenAuthSheet: vi.fn(),
         onOpenQrLoginSheet: vi.fn(),
         onRequestGuestLogin: vi.fn(),
-        onOpenInAppUrl,
+        onOpenInAppUrl: vi.fn(),
         onRequestLogout: vi.fn(),
         onOpenTopicById: vi.fn(),
         onResumeComposerDraft: vi.fn(),
         onInspectUser: vi.fn(),
         onHistoryCleared: vi.fn(),
         onDraftsChanged: vi.fn(),
-        onProfileUpdated,
+        onProfileUpdated: vi.fn(),
+        onCheckUpdate,
       })
     );
 
-    const entryBtn = findButtonByText(el, "账号与偏好");
-    expect(entryBtn).toBeTruthy();
-    await act(async () => {
-      entryBtn!.click();
-      await Promise.resolve();
-    });
-    await flushPromises();
-
-    // Displays email, 2FA, active sessions, and associated OAuth accounts
-    expect(el.textContent).toContain("lucas@example.com");
-    expect(el.textContent).toContain("已开启");
-    expect(el.textContent).toContain("3 个登录会话");
-    expect(el.textContent).toContain("Google 账号");
-    expect(el.textContent).toContain("GitHub");
-
-    // Strictly NO native Edit Profile inputs/textareas inside the modal
-    expect(el.querySelectorAll("textarea")).toHaveLength(0);
-    expect(el.querySelectorAll('input[type="text"]')).toHaveLength(0);
-
-    // Privacy switch toggles via PUT /u/lucas.json
-    const hidePresenceSwitch = Array.from(
-      el.querySelectorAll<HTMLButtonElement>('button[role="switch"]')
-    ).find((b) => (b.textContent || "").includes("隐藏公开资料与在线状态"))!;
-    const allowPmSwitch = Array.from(
-      el.querySelectorAll<HTMLButtonElement>('button[role="switch"]')
-    ).find((b) => (b.textContent || "").includes("允许站内私信"))!;
-    expect(hidePresenceSwitch).toBeTruthy();
-    expect(allowPmSwitch).toBeTruthy();
-    expect(hidePresenceSwitch.getAttribute("aria-checked")).toBe("false");
-    expect(allowPmSwitch.getAttribute("aria-checked")).toBe("true");
-
-    await act(async () => {
-      hidePresenceSwitch.click();
-      await Promise.resolve();
-    });
-    await flushPromises();
-
-    expect(putCalls).toHaveLength(1);
-    expect(putCalls[0].form).toMatchObject({
-      hide_profile_and_presence: "true",
-      allow_private_messages: "true",
-    });
-    expect(hidePresenceSwitch.getAttribute("aria-checked")).toBe("true");
-    expect(onProfileUpdated).toHaveBeenCalledTimes(1);
-
-    // Rollback on failure
-    failNextPut = true;
-    await act(async () => {
-      allowPmSwitch.click();
-      await Promise.resolve();
-    });
-    await flushPromises();
-    expect(allowPmSwitch.getAttribute("aria-checked")).toBe("true");
-    expect(el.textContent).toContain("网络异常");
-
-    // Web preference shortcut routes cleanly via onOpenInAppUrl
-    const notifPrefRow = findButtonByText(el, "回复、提及与互动提醒");
-    expect(notifPrefRow).toBeTruthy();
-    act(() => {
-      notifPrefRow!.click();
-    });
-    expect(onOpenInAppUrl).toHaveBeenCalledWith("https://linux.do/my/preferences/notifications");
+    expect(el.textContent?.match(/活跃用户/g)).toHaveLength(1);
+    expect(el.querySelector('[title="Lv.3 活跃用户"]')?.textContent).toBe("Lv.3");
+    expect(findButtonByText(el, "账号与偏好")).toBeUndefined();
+    expect(findButtonByText(el, "网络加速")).toBeUndefined();
+    expect(findButtonByText(el, "账号管理")).toBeDefined();
+    const shortcuts = el.querySelector('[role="group"][aria-label="快捷入口"]');
+    expect(Array.from(shortcuts!.querySelectorAll("button"), b => b.textContent))
+      .toEqual(["收藏", "历史", "草稿", "活动"]);
+    const rows = ["问题与建议反馈", "诊断日志与导出", "检查更新", "关于 Lindo"]
+      .map(label => findButtonByText(el, label)!);
+    const buttons = Array.from(el.querySelectorAll("button"));
+    const start = buttons.indexOf(rows[0]);
+    expect(buttons.slice(start, start + rows.length)).toEqual(rows);
+    act(() => rows[2].click());
+    expect(onCheckUpdate).toHaveBeenCalledOnce();
   });
 });

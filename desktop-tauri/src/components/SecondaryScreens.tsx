@@ -45,7 +45,6 @@ import type {
   CustomEmojiItem,
   DesktopUpdateInfo,
   DiagRuntimeSnapshot,
-  EchDesktopSnapshot,
   EchRoutingModePref,
   FlairInfo,
   FollowUserEntry,
@@ -57,7 +56,6 @@ import type {
   SavedAccountEntry,
   TopicSummary,
   UpdateProgressPayload,
-  UserAccountPreferencesSnapshot,
   UserActivityItem,
   UserPreferences,
   UserProfile,
@@ -86,7 +84,6 @@ import {
   fetchSiteBadges,
   fetchSiteCustomEmojis,
   fetchTopicFeed,
-  fetchUserAccountPreferences,
   fetchUserActions,
   fetchUserActivityItems,
   fetchUserBadges,
@@ -3595,8 +3592,6 @@ export const ProfileSettingsView: React.FC<{
   checkingUpdate?: boolean;
   onCheckUpdate?: () => void;
   onOpenMessages?: () => void;
-  echStatus?: EchDesktopSnapshot | null;
-  onRefreshEchStatus?: () => void;
   cfAttentionNeeded?: boolean;
   verifyActive?: boolean;
   connectionRecovering?: boolean;
@@ -3631,11 +3626,9 @@ export const ProfileSettingsView: React.FC<{
   checkingUpdate = false,
   onCheckUpdate,
   onOpenMessages,
-  echStatus,
-  onRefreshEchStatus,
 }) => {
   const [expandedRow, setExpandedRow] = useState<
-    "appearance" | "theme" | "density" | "font" | "ech" | null
+    "appearance" | "theme" | "density" | "font" | null
   >(null);
   const [subSheet, setSubSheet] = useState<
     | "bookmarks"
@@ -3644,16 +3637,10 @@ export const ProfileSettingsView: React.FC<{
     | "activity"
     | "follows"
     | "badges"
-    | "account_preferences"
     | "diagnostics"
     | "about"
     | null
   >(null);
-  const [accountPrefs, setAccountPrefs] = useState<UserAccountPreferencesSnapshot | null>(null);
-  const [accountPrefsError, setAccountPrefsError] = useState<string | null>(null);
-  const [accountPrefsSaving, setAccountPrefsSaving] = useState(false);
-  const [accountPrefsToggleError, setAccountPrefsToggleError] = useState<string | null>(null);
-  const [accountPrefsNonce, setAccountPrefsNonce] = useState(0);
   const [showAuthorFeedback, setShowAuthorFeedback] = useState(false);
   const [diagFilter, setDiagFilter] = useState<DiagCategory | "ALL">("ALL");
   const [diagQuery, setDiagQuery] = useState("");
@@ -3861,19 +3848,8 @@ export const ProfileSettingsView: React.FC<{
       })
         .catch(() => {})
         .finally(() => setSubLoading(false));
-    } else if (subSheet === "account_preferences" && isAuthorized && currentUser?.username) {
-      setSubLoading(true);
-      setAccountPrefsError(null);
-      setAccountPrefsToggleError(null);
-      fetchUserAccountPreferences(currentUser.username)
-        .then(setAccountPrefs)
-        .catch((err: any) => {
-          setAccountPrefs(null);
-          setAccountPrefsError(err?.message || "加载账号与偏好失败，请重试");
-        })
-        .finally(() => setSubLoading(false));
     }
-  }, [subSheet, isAuthorized, currentUser?.username, activityFilter, followTab, badgeTab, accountPrefsNonce, subRetryNonce]);
+  }, [subSheet, isAuthorized, currentUser?.username, activityFilter, followTab, badgeTab, subRetryNonce]);
 
   // 阅读历史云端深度补查（已登录时防抖请求 Discourse `in:seen`，仅响应已上屏词 + 60s 缓存 + 竞态保护）
   useEffect(() => {
@@ -3982,165 +3958,160 @@ export const ProfileSettingsView: React.FC<{
       <div className="lindo-scroll flex-1 min-h-0">
         <div className="mx-auto max-w-3xl pb-16">
           {/* 1. 个人信息 + 4 项线性图标快捷栏 */}
-          <div className="lindo-hairline-b px-5 py-4">
-            <div className="flex items-center justify-between gap-3">
-              <div className="flex min-w-0 items-center gap-3.5">
-                {isAuthorized && currentUser ? (
-                  <AvatarWithFlair
-                    username={currentUser.username}
-                    avatarTemplate={currentUser.avatarTemplate}
-                    animatedAvatar={currentUser.animatedAvatar}
-                    sizePx={52}
-                  />
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      onRequestGuestLogin(
-                        "登录 LINUX DO",
-                        "同步个人资料、收藏与通知"
-                      )
-                    }
-                    className="flex h-[52px] w-[52px] shrink-0 items-center justify-center rounded-full cursor-pointer"
-                    style={{
-                      backgroundColor: "var(--subtle-surface)",
-                      border: "0.5px solid var(--hairline)",
-                      color: "var(--ink-secondary)",
-                    }}
-                  >
-                    <LinDoIcons.User size={22} />
-                  </button>
-                )}
-
-                <div className="min-w-0">
+          <div className="@container lindo-hairline-b px-5 py-4">
+            <div className={isAuthorized ? "grid items-center gap-3.5 @xl:grid-cols-[minmax(0,1fr)_auto]" : "grid gap-3.5"}>
+              <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-3">
                   {isAuthorized && currentUser ? (
-                    <>
-                      <div className="flex items-center gap-1.5">
-                        <span
-                          className="truncate text-[18px] font-bold"
-                          style={{ color: "var(--ink-primary)" }}
-                        >
-                          {currentUser.displayName || currentUser.username}
-                        </span>
-                        <span className="text-[12.5px]" style={{ color: "var(--ink-secondary)" }}>
-                          @{currentUser.username}
-                        </span>
-                      </div>
-                      <div className="mt-1 flex items-center gap-2">
-                        <span
-                          className="text-[12px] font-bold"
-                          style={{ color: "var(--brand-gold)" }}
-                        >
-                          {trustLevelLabel(currentUser.trustLevel)}
-                        </span>
-                        {currentUser.userTitle && (
-                          <span
-                            className={
-                              isHolographicTitle(currentUser.userTitle)
-                                ? "lindo-title-holo text-[12px]"
-                                : "rounded-full px-2 py-0.5 text-[11px] font-medium"
-                            }
-                            style={
-                              isHolographicTitle(currentUser.userTitle)
-                                ? undefined
-                                : {
-                                    backgroundColor: "var(--subtle-surface)",
-                                    color: "var(--ink-secondary)",
-                                  }
-                            }
-                          >
-                            {currentUser.userTitle}
-                          </span>
-                        )}
-                      </div>
-                    </>
+                    <AvatarWithFlair
+                      username={currentUser.username}
+                      avatarTemplate={currentUser.avatarTemplate}
+                      animatedAvatar={currentUser.animatedAvatar}
+                      sizePx={52}
+                    />
                   ) : (
-                    <>
-                      <div className="text-[18px] font-bold" style={{ color: "var(--ink-primary)" }}>
-                        未登录游客
-                      </div>
-                      <div className="mt-0.5 text-[12.5px]" style={{ color: "var(--ink-secondary)" }}>
-                        登录后同步个人资料、收藏与通知
-                      </div>
-                    </>
-                  )}
-                </div>
-              </div>
-
-              {!isAuthorized && (
-                <div className="flex items-center gap-1.5">
-                  {savedAccounts.length > 0 && (
                     <button
                       type="button"
-                      onClick={onOpenAuthSheet}
-                      className="lindo-interactive rounded-lg px-2.5 py-1.5 text-[13.5px] font-medium"
-                      style={{ color: "var(--ink-secondary)" }}
+                      onClick={() =>
+                        onRequestGuestLogin(
+                          "登录 LINUX DO",
+                          "同步个人资料、收藏与通知"
+                        )
+                      }
+                      aria-label="登录 LINUX DO"
+                      className="flex h-[52px] w-[52px] shrink-0 items-center justify-center rounded-full cursor-pointer"
+                      style={{
+                        backgroundColor: "var(--subtle-surface)",
+                        border: "0.5px solid var(--hairline)",
+                        color: "var(--ink-secondary)",
+                      }}
                     >
-                      切换账号
+                      <LinDoIcons.User size={22} />
                     </button>
                   )}
-                  <button
-                    type="button"
-                    onClick={onRequestLogin}
-                    className="lindo-interactive rounded-lg px-2.5 py-1.5 text-[14px] font-semibold"
-                    style={{ color: "var(--active-chip-text)" }}
-                  >
-                    登录
-                  </button>
-                </div>
-              )}
-            </div>
 
-            {/* 顶部 4 项线性图标快捷栏：收藏 | 历史 | 草稿 | 活动 */}
-            <div className="mt-4 grid grid-cols-4 gap-2">
-              {[
-                {
-                  key: "bookmarks",
-                  label: "收藏",
-                  icon: <LinDoIcons.Bookmark size={21} />,
-                  guestTitle: "登录后使用我的收藏",
-                  guestSub: "随时收藏干货好帖，跨端同步书签记录",
-                },
-                {
-                  key: "history",
-                  label: "历史",
-                  icon: <LinDoIcons.HistoryClock size={21} />,
-                  guestTitle: "",
-                  guestSub: "",
-                },
-                {
-                  key: "drafts",
-                  label: "草稿",
-                  icon: <LinDoIcons.FileText size={21} />,
-                  guestTitle: "",
-                  guestSub: "",
-                },
-                {
-                  key: "activity",
-                  label: "活动",
-                  icon: <LinDoIcons.Calendar size={21} />,
-                  guestTitle: "登录后查看个人动态",
-                  guestSub: "登录 LINUX DO 账号后可查看发帖、回复与点赞记录",
-                },
-              ].map((item) => (
-                <button
-                  key={item.key}
-                  type="button"
-                  onClick={() => {
-                    if ((item.key === "bookmarks" || item.key === "activity") && !isAuthorized) {
-                      onRequestGuestLogin(item.guestTitle, item.guestSub);
-                    } else {
-                      setSubSheet(item.key as any);
-                    }
-                  }}
-                  className="lindo-interactive flex flex-col items-center justify-center rounded-xl py-2"
-                >
-                  <span style={{ color: "var(--ink-primary)" }}>{item.icon}</span>
-                  <span className="mt-1.5 text-[12px]" style={{ color: "var(--ink-secondary)" }}>
-                    {item.label}
-                  </span>
-                </button>
-              ))}
+                  <div className="min-w-0">
+                    {isAuthorized && currentUser ? (
+                      <>
+                        <div className="flex items-center gap-2">
+                          <span
+                            className="truncate text-[18px] font-bold leading-tight"
+                            style={{ color: "var(--ink-primary)" }}
+                          >
+                            {currentUser.displayName || currentUser.username}
+                          </span>
+                          {Number.isFinite(currentUser.trustLevel) && (
+                            <span
+                              title={trustLevelLabel(currentUser.trustLevel)}
+                              className="shrink-0 rounded-full bg-[var(--active-chip-bg)] px-2 py-0.5 text-[11px] font-semibold text-[var(--active-chip-text)]"
+                            >
+                              Lv.{currentUser.trustLevel}
+                            </span>
+                          )}
+                        </div>
+                        <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px] text-[var(--ink-secondary)]">
+                          <span className="max-w-full truncate">@{currentUser.username}</span>
+                          {currentUser.userTitle?.trim() && (
+                            <span
+                              className={
+                                isHolographicTitle(currentUser.userTitle)
+                                  ? "lindo-title-holo max-w-full truncate"
+                                  : "max-w-full truncate"
+                              }
+                            >
+                              {currentUser.userTitle}
+                            </span>
+                          )}
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <div className="text-[18px] font-bold" style={{ color: "var(--ink-primary)" }}>
+                          未登录游客
+                        </div>
+                        <div className="mt-0.5 text-[12.5px]" style={{ color: "var(--ink-secondary)" }}>
+                          登录后同步个人资料、收藏与通知
+                        </div>
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                {!isAuthorized && (
+                  <div className="flex items-center gap-1.5">
+                    {savedAccounts.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={onOpenAuthSheet}
+                        className="lindo-interactive rounded-lg px-2.5 py-1.5 text-[13.5px] font-medium"
+                        style={{ color: "var(--ink-secondary)" }}
+                      >
+                        切换账号
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={onRequestLogin}
+                      className="lindo-interactive rounded-lg px-2.5 py-1.5 text-[14px] font-semibold"
+                      style={{ color: "var(--active-chip-text)" }}
+                    >
+                      登录
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {/* 顶部 4 项线性图标快捷栏：收藏 | 历史 | 草稿 | 活动 */}
+              <div role="group" aria-label="快捷入口" className="grid grid-cols-4 rounded-xl bg-[var(--subtle-surface)] p-1">
+                {[
+                  {
+                    key: "bookmarks",
+                    label: "收藏",
+                    icon: <LinDoIcons.Bookmark size={21} />,
+                    guestTitle: "登录后使用我的收藏",
+                    guestSub: "随时收藏干货好帖，跨端同步书签记录",
+                  },
+                  {
+                    key: "history",
+                    label: "历史",
+                    icon: <LinDoIcons.HistoryClock size={21} />,
+                    guestTitle: "",
+                    guestSub: "",
+                  },
+                  {
+                    key: "drafts",
+                    label: "草稿",
+                    icon: <LinDoIcons.FileText size={21} />,
+                    guestTitle: "",
+                    guestSub: "",
+                  },
+                  {
+                    key: "activity",
+                    label: "活动",
+                    icon: <LinDoIcons.Calendar size={21} />,
+                    guestTitle: "登录后查看个人动态",
+                    guestSub: "登录 LINUX DO 账号后可查看发帖、回复与点赞记录",
+                  },
+                ].map((item) => (
+                  <button
+                    key={item.key}
+                    type="button"
+                    onClick={() => {
+                      if ((item.key === "bookmarks" || item.key === "activity") && !isAuthorized) {
+                        onRequestGuestLogin(item.guestTitle, item.guestSub);
+                      } else {
+                        setSubSheet(item.key as any);
+                      }
+                    }}
+                    className="lindo-interactive flex min-h-11 flex-wrap items-center justify-center gap-x-1.5 rounded-lg px-1 @xl:px-2.5"
+                  >
+                    <span style={{ color: "var(--ink-primary)" }}>{item.icon}</span>
+                    <span className="whitespace-nowrap text-[13px] font-medium" style={{ color: "var(--ink-secondary)" }}>
+                      {item.label}
+                    </span>
+                  </button>
+                ))}
+              </div>
             </div>
           </div>
 
@@ -4179,20 +4150,6 @@ export const ProfileSettingsView: React.FC<{
                     "登录后访问 Connect 中心",
                     "查看信任等级进度、保级指标与专属社区权益"
                   );
-              }}
-            />
-            <SettingRow
-              icon={<LinDoIcons.ShieldCheck size={19} />}
-              title="账号与偏好"
-              onClick={() => {
-                if (isAuthorized && currentUser) {
-                  setSubSheet("account_preferences");
-                } else {
-                  onRequestGuestLogin(
-                    "登录后管理账号与偏好",
-                    "查看隐私开关、私信权限与账号安全状态"
-                  );
-                }
               }}
             />
             <SettingRow
@@ -4356,31 +4313,6 @@ export const ProfileSettingsView: React.FC<{
           {/* 5. 通用 */}
           <div className="lindo-hairline-b">
             <GroupHeader title="通用" />
-            {echStatus?.supported && (
-              <ExpandableSetting
-                icon={<LinDoIcons.Globe size={19} />}
-                title="网络加速 (ECH)"
-                value="智能推荐"
-                expanded={expandedRow === "ech"}
-                onToggle={() => {
-                  const next = expandedRow === "ech" ? null : "ech";
-                  setExpandedRow(next);
-                  if (next === "ech") onRefreshEchStatus?.();
-                }}
-              >
-                <div
-                  className="px-1 pt-1.5 pb-1 text-[12px] leading-[1.55]"
-                  style={{ color: "var(--ink-tertiary)" }}
-                >
-                  <div>
-                    未开代理/VPN 时自动启用原生 DoH + TLS 1.3 ECH 直连；检测到系统代理或 VPN 时自动无缝让行代理通道。
-                  </div>
-                  <div className="mt-1">
-                    当前状态：{echStatus.statusSubtitle || "正在检测网络环境…"}
-                  </div>
-                </div>
-              </ExpandableSetting>
-            )}
             <ToggleSettingRow
               icon={<LinDoIcons.Sparkles size={19} />}
               title="界面与头像动效"
@@ -4449,6 +4381,17 @@ export const ProfileSettingsView: React.FC<{
               </>
             )}
             <SettingRow
+              icon={<LinDoIcons.MessageCircle size={19} />}
+              title="问题与建议反馈"
+              value={`@${LINDO_AUTHOR_USERNAME} / GitHub`}
+              onClick={() => setShowAuthorFeedback(true)}
+            />
+            <SettingRow
+              icon={<LinDoIcons.FileText size={19} />}
+              title="诊断日志与导出"
+              onClick={() => setSubSheet("diagnostics")}
+            />
+            <SettingRow
               icon={
                 checkingUpdate ? (
                   <SmoothRefreshIcon spinning size={19} />
@@ -4469,17 +4412,6 @@ export const ProfileSettingsView: React.FC<{
               onClick={() => {
                 onCheckUpdate?.();
               }}
-            />
-            <SettingRow
-              icon={<LinDoIcons.FileText size={19} />}
-              title="诊断日志与导出"
-              onClick={() => setSubSheet("diagnostics")}
-            />
-            <SettingRow
-              icon={<LinDoIcons.MessageCircle size={19} />}
-              title="问题与建议反馈"
-              value={`@${LINDO_AUTHOR_USERNAME} / GitHub`}
-              onClick={() => setShowAuthorFeedback(true)}
             />
             <SettingRow
               icon={<LinDoIcons.InfoCircle size={19} />}
@@ -4578,7 +4510,7 @@ export const ProfileSettingsView: React.FC<{
         />
       )}
 
-      {/* 快捷子抽屉：收藏 / 历史 / 草稿 / 活动 / 关注与粉丝 / 徽章 / 账号与偏好 / 诊断 / 关于 */}
+      {/* 快捷子抽屉：收藏 / 历史 / 草稿 / 活动 / 关注与粉丝 / 徽章 / 诊断 / 关于 */}
       {subSheet && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/62 p-4"
@@ -4588,11 +4520,9 @@ export const ProfileSettingsView: React.FC<{
             className={`flex flex-col rounded-2xl shadow-2xl overflow-hidden ${
               subSheet === "about"
                 ? "w-[420px]"
-                : subSheet === "account_preferences"
-                  ? "max-h-[84vh] w-[520px] max-w-full"
-                  : subSheet === "diagnostics"
-                    ? "h-[min(660px,84vh)] w-[680px] max-w-full"
-                    : "h-[min(640px,82vh)] w-[640px] max-w-full"
+                : subSheet === "diagnostics"
+                  ? "h-[min(660px,84vh)] w-[680px] max-w-full"
+                  : "h-[min(640px,82vh)] w-[640px] max-w-full"
             }`}
             style={{
               backgroundColor: "var(--card-surface)",
@@ -4602,7 +4532,7 @@ export const ProfileSettingsView: React.FC<{
           >
             <div
               className={`flex shrink-0 items-center justify-between px-5 ${
-                subSheet === "diagnostics" || subSheet === "account_preferences"
+                subSheet === "diagnostics"
                   ? "lindo-hairline-b h-[48px]"
                   : "h-[52px]"
               }`}
@@ -4621,11 +4551,9 @@ export const ProfileSettingsView: React.FC<{
                             ? "关注与粉丝"
                             : subSheet === "badges"
                               ? "社区徽章墙"
-                              : subSheet === "account_preferences"
-                                ? "账号与偏好"
-                                : subSheet === "diagnostics"
-                                  ? "运行日志"
-                                  : "关于 Lindo"}
+                              : subSheet === "diagnostics"
+                                ? "运行日志"
+                                : "关于 Lindo"}
                 </span>
                 {subSheet === "diagnostics" && (
                   <span
@@ -5861,273 +5789,6 @@ export const ProfileSettingsView: React.FC<{
                           </div>
                         );
                       })}
-                    </div>
-                  );
-                })()
-              ) : subSheet === "account_preferences" ? (
-                (() => {
-                  const formatAssociatedAccount = (raw: string): { title: string; detail?: string } => {
-                    const idx = raw.indexOf(" (");
-                    const provider = (idx >= 0 ? raw.slice(0, idx) : raw).trim().toLowerCase();
-                    const detail =
-                      idx >= 0 ? raw.slice(idx + 2).replace(/\)$/, "").trim() || undefined : undefined;
-                    const labels: Record<string, string> = {
-                      google_oauth2: "Google 账号",
-                      google_one_tap: "Google 快捷登录",
-                      github: "GitHub",
-                      apple: "Apple",
-                      facebook: "Facebook",
-                      twitter: "X",
-                      twitter2: "X",
-                      discord: "Discord",
-                    };
-                    return { title: labels[provider] || "其他关联账号", detail };
-                  };
-
-                  const handlePrivacyToggle = async (
-                    nextHidePresence: boolean,
-                    nextAllowPm: boolean
-                  ) => {
-                    if (!accountPrefs || accountPrefsSaving) return;
-                    const prev = accountPrefs;
-                    setAccountPrefsSaving(true);
-                    setAccountPrefsToggleError(null);
-                    setAccountPrefs({
-                      ...prev,
-                      hideProfileAndPresence: nextHidePresence,
-                      allowPrivateMessages: nextAllowPm,
-                    });
-                    try {
-                      await updateUserProfileInfo(prev.username, {
-                        hidePresence: nextHidePresence,
-                        allowPrivateMessages: nextAllowPm,
-                      });
-                      onProfileUpdated();
-                    } catch (err: any) {
-                      setAccountPrefs(prev);
-                      setAccountPrefsToggleError(err?.message || "偏好保存失败，已恢复原设置");
-                    } finally {
-                      setAccountPrefsSaving(false);
-                    }
-                  };
-
-                  if (accountPrefsError && !accountPrefs) {
-                    return (
-                      <div className="flex flex-col items-center justify-center px-6 py-12 text-center">
-                        <p className="text-[13px]" style={{ color: "var(--ink-secondary)" }}>
-                          {accountPrefsError}
-                        </p>
-                        <button
-                          type="button"
-                          onClick={() => setAccountPrefsNonce((n) => n + 1)}
-                          className="mt-3 rounded-full px-4 py-1.5 text-[12.5px] font-semibold cursor-pointer"
-                          style={{
-                            backgroundColor: "var(--publish-btn-bg)",
-                            color: "var(--publish-btn-fg)",
-                          }}
-                        >
-                          重试
-                        </button>
-                      </div>
-                    );
-                  }
-
-                  if (!accountPrefs) {
-                    return (
-                      <div className="p-10 text-center text-[13px]" style={{ color: "var(--ink-tertiary)" }}>
-                        暂无账号偏好信息
-                      </div>
-                    );
-                  }
-
-                  const renderWebPrefRow = (title: string, detail: string, url: string) => (
-                    <button
-                      key={`${title}_${url}`}
-                      type="button"
-                      onClick={() => onOpenInAppUrl(url)}
-                      className="lindo-interactive flex w-full items-center justify-between gap-3 px-5 py-3 text-left"
-                    >
-                      <div className="min-w-0 flex-1">
-                        <div className="text-[13.5px] font-medium" style={{ color: "var(--ink-primary)" }}>
-                          {title}
-                        </div>
-                        {detail && (
-                          <div className="mt-0.5 truncate text-[12px]" style={{ color: "var(--ink-secondary)" }}>
-                            {detail}
-                          </div>
-                        )}
-                      </div>
-                      <div className="flex shrink-0 items-center gap-1 text-[11.5px]" style={{ color: "var(--ink-tertiary)" }}>
-                        <span>网页</span>
-                        <LinDoIcons.ChevronRight size={13.5} />
-                      </div>
-                    </button>
-                  );
-
-                  const renderPrivacySwitchRow = (
-                    title: string,
-                    detail: string,
-                    checked: boolean,
-                    onToggle: (next: boolean) => void
-                  ) => (
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={checked}
-                      disabled={accountPrefsSaving}
-                      onClick={() => onToggle(!checked)}
-                      className="lindo-interactive flex w-full items-center justify-between gap-4 px-5 py-3 text-left disabled:opacity-60"
-                    >
-                      <div className="min-w-0 flex-1">
-                        <div className="text-[13.5px] font-medium" style={{ color: "var(--ink-primary)" }}>
-                          {title}
-                        </div>
-                        <div className="mt-0.5 text-[12px]" style={{ color: "var(--ink-secondary)" }}>
-                          {detail}
-                        </div>
-                      </div>
-                      <span
-                        className="relative inline-flex h-[22px] w-[38px] shrink-0 items-center rounded-full transition-colors"
-                        style={{
-                          backgroundColor: checked ? "var(--brand-gold)" : "var(--subtle-surface)",
-                          border: "0.5px solid var(--hairline)",
-                        }}
-                      >
-                        <span
-                          className="inline-block h-[16px] w-[16px] rounded-full transition-transform"
-                          style={{
-                            backgroundColor: checked ? "#FFFFFF" : "var(--ink-tertiary)",
-                            transform: checked ? "translateX(18px)" : "translateX(3px)",
-                          }}
-                        />
-                      </span>
-                    </button>
-                  );
-
-                  return (
-                    <div className="pb-4 border-b-0">
-                      {accountPrefsToggleError && (
-                        <div
-                          className="mx-5 mt-3 rounded-lg px-3 py-2 text-[12px]"
-                          style={{
-                            backgroundColor: "rgba(239, 68, 68, 0.10)",
-                            color: "#EF4444",
-                            border: "0.5px solid rgba(239, 68, 68, 0.25)",
-                          }}
-                        >
-                          {accountPrefsToggleError}
-                        </div>
-                      )}
-
-                      <div className="px-5 pt-4 pb-1.5 text-[11.5px] font-medium" style={{ color: "var(--ink-tertiary)" }}>
-                        账号信息
-                      </div>
-                      <div className="divide-y divide-[var(--hairline)]">
-                        <div className="flex items-center justify-between gap-3 px-5 py-3">
-                          <div className="min-w-0">
-                            <div className="text-[13.5px] font-medium" style={{ color: "var(--ink-primary)" }}>
-                              {accountPrefs.displayName || accountPrefs.username}
-                            </div>
-                            <div className="mt-0.5 text-[12px]" style={{ color: "var(--ink-secondary)" }}>
-                              @{accountPrefs.username} · {trustLevelLabel(accountPrefs.trustLevel)}
-                              {accountPrefs.title ? ` · ${accountPrefs.title}` : ""}
-                            </div>
-                          </div>
-                          {accountPrefs.createdAtText && (
-                            <span className="shrink-0 text-[11.5px] tabular-nums" style={{ color: "var(--ink-tertiary)" }}>
-                              加入于 {accountPrefs.createdAtText}
-                            </span>
-                          )}
-                        </div>
-                        {renderWebPrefRow(
-                          "绑定邮箱",
-                          accountPrefs.email || "在网页查看与管理",
-                          "https://linux.do/my/preferences/account"
-                        )}
-                      </div>
-
-                      <div className="px-5 pt-4 pb-1.5 text-[11.5px] font-medium" style={{ color: "var(--ink-tertiary)" }}>
-                        隐私与互动
-                      </div>
-                      <div className="divide-y divide-[var(--hairline)]">
-                        {renderPrivacySwitchRow(
-                          "隐藏公开资料与在线状态",
-                          "其他成员无法查看你的公开资料与在线状态",
-                          accountPrefs.hideProfileAndPresence,
-                          (next) => void handlePrivacyToggle(next, accountPrefs.allowPrivateMessages)
-                        )}
-                        {renderPrivacySwitchRow(
-                          "允许站内私信",
-                          "关闭后仅管理员可向你发送私信",
-                          accountPrefs.allowPrivateMessages,
-                          (next) => void handlePrivacyToggle(accountPrefs.hideProfileAndPresence, next)
-                        )}
-                      </div>
-
-                      <div className="px-5 pt-4 pb-1.5 text-[11.5px] font-medium" style={{ color: "var(--ink-tertiary)" }}>
-                        账号安全
-                      </div>
-                      <div className="divide-y divide-[var(--hairline)]">
-                        {renderWebPrefRow(
-                          "两步验证",
-                          accountPrefs.twoFactorEnabled === true
-                            ? "已开启"
-                            : accountPrefs.twoFactorEnabled === false
-                              ? "未开启"
-                              : "在网页查看与管理",
-                          "https://linux.do/my/preferences/security"
-                        )}
-                        {renderWebPrefRow(
-                          "登录设备",
-                          accountPrefs.activeDeviceCount != null
-                            ? `${accountPrefs.activeDeviceCount} 个登录会话`
-                            : "查看设备与登录记录",
-                          "https://linux.do/my/preferences/security"
-                        )}
-                      </div>
-
-                      {accountPrefs.associatedAccounts && accountPrefs.associatedAccounts.length > 0 && (
-                        <>
-                          <div className="px-5 pt-4 pb-1.5 text-[11.5px] font-medium" style={{ color: "var(--ink-tertiary)" }}>
-                            关联账号
-                          </div>
-                          <div className="divide-y divide-[var(--hairline)]">
-                            {accountPrefs.associatedAccounts.map((raw, idx) => {
-                              const { title, detail } = formatAssociatedAccount(raw);
-                              return (
-                                <React.Fragment key={`${raw}_${idx}`}>
-                                  {renderWebPrefRow(
-                                    title,
-                                    detail || "已关联",
-                                    "https://linux.do/my/preferences/account"
-                                  )}
-                                </React.Fragment>
-                              );
-                            })}
-                          </div>
-                        </>
-                      )}
-
-                      <div className="px-5 pt-4 pb-1.5 text-[11.5px] font-medium" style={{ color: "var(--ink-tertiary)" }}>
-                        更多网站偏好
-                      </div>
-                      <div className="divide-y divide-[var(--hairline)]">
-                        {renderWebPrefRow(
-                          "通知",
-                          "回复、提及与互动提醒",
-                          "https://linux.do/my/preferences/notifications"
-                        )}
-                        {renderWebPrefRow(
-                          "邮件",
-                          "邮件通知与社区摘要",
-                          "https://linux.do/my/preferences/emails"
-                        )}
-                        {renderWebPrefRow(
-                          "全部网站设置",
-                          "分类、标签、用户屏蔽等偏好",
-                          "https://linux.do/my/preferences"
-                        )}
-                      </div>
                     </div>
                   );
                 })()
@@ -10256,15 +9917,39 @@ function sanitizeDesktopUpdateNotes(rawNotes: string[]): string[] {
   return out;
 }
 
+export function DesktopUpdateNotice({ version, onView, onLater }: {
+  version: string;
+  onView: () => void;
+  onLater: () => void;
+}) {
+  const [hovered, setHovered] = useState(false);
+  const [focused, setFocused] = useState(false);
+  useEffect(() => {
+    if (hovered || focused) return;
+    const timer = window.setTimeout(onLater, 15_000);
+    return () => window.clearTimeout(timer);
+  }, [hovered, focused, onLater]);
+
+  return (
+    <aside aria-label="版本更新" onPointerEnter={() => setHovered(true)} onPointerLeave={() => setHovered(false)}
+      onFocus={() => setFocused(true)} onBlur={event => setFocused(event.currentTarget.contains(event.relatedTarget))}
+      className="fixed bottom-5 left-1/2 z-30 flex w-max max-w-[calc(100%_-_1.5rem)] -translate-x-1/2 items-center gap-2 rounded-2xl border border-[var(--hairline)] bg-[var(--card-surface)] px-3 py-1.5 shadow-lg sm:left-24 sm:translate-x-0">
+      <span aria-hidden="true" className="text-[var(--active-chip-text)]"><LinDoIcons.Download size={17} /></span>
+      <span role="status" className="text-[13px] font-semibold">发现新版本 v{version}</span>
+      <button type="button" onClick={onView} className="lindo-interactive h-9 shrink-0 rounded-lg px-2 text-[13px] font-semibold text-[var(--active-chip-text)]">查看</button>
+      <button type="button" onClick={onLater} className="lindo-interactive h-9 shrink-0 rounded-lg px-2 text-[13px] text-[var(--ink-secondary)]">稍后</button>
+    </aside>
+  );
+}
+
 export const DesktopUpdateModal: React.FC<{
   info: DesktopUpdateInfo;
-  compact: boolean;
   installing: boolean;
   progress: UpdateProgressPayload | null;
   error: string | null;
   onStartInstall: () => void;
   onClose: () => void;
-}> = ({ info, compact, installing, progress, error, onStartInstall, onClose }) => {
+}> = ({ info, installing, progress, error, onStartInstall, onClose }) => {
   const cleanNotes = useMemo(() => sanitizeDesktopUpdateNotes(info.notes || []), [info.notes]);
   const pct = Math.max(2, Math.min(100, progress?.percent ?? 2));
 
@@ -10287,11 +9972,11 @@ export const DesktopUpdateModal: React.FC<{
         <div id="desktop-update-title" className="text-[16px] font-semibold leading-snug" style={{ color: "var(--ink-primary)" }}>
           发现新版本 v{info.latestVersion}
         </div>
-        {!compact && <div className="mt-1 text-[12.5px]" style={{ color: "var(--ink-tertiary)" }}>
+        <div className="mt-1 text-[12.5px]" style={{ color: "var(--ink-tertiary)" }}>
           当前 v{info.currentVersion}
-        </div>}
+        </div>
 
-        {!compact && cleanNotes.length > 0 && (
+        {cleanNotes.length > 0 && (
           <>
             <div className="my-3.5 h-[0.5px] w-full" style={{ backgroundColor: "var(--hairline)" }} />
             <div
