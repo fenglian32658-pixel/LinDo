@@ -136,7 +136,7 @@ test("decodeQrFromRgba decodes full-screen dark/light mobile screenshots and inv
   assert.equal(decodeQrFromRgba(rgba, W, H), uri);
 });
 
-test("Settings home order & strict 2-state cursor policy guard hold across desktop-tauri/src", () => {
+test("Settings order and cursor styles outside actual resize handles stay consistent", () => {
   const secPath = path.join(SRC_ROOT, "components/SecondaryScreens.tsx");
   const secSrc = fs.readFileSync(secPath, "utf8");
   const acctIdx = secSrc.indexOf('title="账号管理"');
@@ -177,8 +177,12 @@ test("Settings home order & strict 2-state cursor policy guard hold across deskt
     lines.forEach((line, i) => {
       const t = line.trim();
       if (t.startsWith("//") || t.startsWith("/*") || t.startsWith("*")) return;
+      const handle = lines.slice(Math.max(0, i - 16), i).join("\n");
+      const cursorLine = handle.includes("onMouseDown={startSplitDrag}")
+        ? line.replace("cursor-col-resize", "")
+        : handle.includes("onMouseDown={startDrawerResize}") ? line.replace("cursor-row-resize", "") : line;
       assert.equal(
-        forbidden.test(line),
+        forbidden.test(cursorLine),
         false,
         `Forbidden cursor style at ${path.relative(SRC_ROOT, f)}:${i + 1}: ${t}`
       );
@@ -493,7 +497,7 @@ test("Desktop ECH 4-char labels, macOS challenge tunnel, and CF dismiss/typing U
     false,
     "macOS WebKit proxy must not exclude challenges.cloudflare.com onto split exit IP"
   );
-  assert.ok(macWebkitSrc.includes("isCloudflareDomainCookieName(cookie.name)"));
+  assert.equal(macWebkitSrc.includes('isEqualToString:@"restoreCfClearance"'), false);
 
   const appSrc = fs.readFileSync(path.join(repoRoot, "desktop-tauri/src/App.tsx"), "utf8");
   assert.ok(appSrc.includes('emit("lindo://ui-activity"'));

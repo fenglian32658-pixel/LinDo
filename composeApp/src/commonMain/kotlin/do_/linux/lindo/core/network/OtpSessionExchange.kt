@@ -31,7 +31,8 @@ internal fun createOtpExchangeClient(engine: HttpClientEngine = OkHttp.create {
 internal suspend fun exchangeOtpSessionCookies(
     otp: String,
     client: HttpClient,
-    onOtpRejected: (() -> Unit)? = null
+    onOtpRejected: (() -> Unit)? = null,
+    onSiteChallenge: (() -> Unit)? = null
 ): Boolean {
     fun saveCookies(values: List<String>?) {
         values.orEmpty().forEach { cookie ->
@@ -55,6 +56,7 @@ internal suspend fun exchangeOtpSessionCookies(
     val csrfChallenge = looksLikeCloudflareChallenge(csrfBody) ||
         csrfResponse.headers["cf-mitigated"].equals("challenge", ignoreCase = true)
     report("csrf", csrfResponse.status.value, csrfChallenge)
+    if (csrfChallenge) onSiteChallenge?.invoke()
     if (csrfResponse.status.value !in 200..299 || csrfChallenge) return false
     val csrf = runCatching {
         Json.parseToJsonElement(csrfBody).jsonObject["csrf"]?.jsonPrimitive?.contentOrNull
@@ -76,6 +78,7 @@ internal suspend fun exchangeOtpSessionCookies(
     val challenge = looksLikeCloudflareChallenge(body) ||
         response.headers["cf-mitigated"].equals("challenge", ignoreCase = true)
     report("redeem", response.status.value, challenge)
+    if (challenge) onSiteChallenge?.invoke()
     if (!challenge && LinuxDoRepository.isOtpRejectedByDiscourse(response.status.value, body)) {
         onOtpRejected?.invoke()
         return false

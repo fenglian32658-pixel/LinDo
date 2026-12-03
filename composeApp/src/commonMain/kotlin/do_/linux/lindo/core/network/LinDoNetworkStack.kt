@@ -75,6 +75,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
@@ -499,7 +500,6 @@ object CookieSentinel {
         lastObservedWinningT = ""
         val keysToRemove = store.keys.filter { it.name !in cfTrustCookieNames }
         keysToRemove.forEach { store.remove(it) }
-        DiscourseSessionBootstrap.reset()
         notifyIfAuthCookieChanged()
     }
 }
@@ -2872,6 +2872,8 @@ object LinuxDoRepository {
         }
     }
 
+    private val serverWaitDeadline = MutableStateFlow(0L)
+    internal val serverRateLimitUntilMs: StateFlow<Long> = serverWaitDeadline
     private val rateLimitedUntilMs = java.util.concurrent.atomic.AtomicLong(0L)
     private val challengeBlockedUntilMs = java.util.concurrent.atomic.AtomicLong(0L)
     private val challenge429Streak = java.util.concurrent.atomic.AtomicInteger(0)
@@ -2891,8 +2893,19 @@ object LinuxDoRepository {
         rateLimitedUntilMs.updateAndGet { prev -> maxOf(prev, until) }
     }
 
+    internal fun recordServerRateLimit(retryAfter: String?, body: String? = null) {
+        val now = System.currentTimeMillis()
+        val waitMs = NetworkPolicyEngine.serverRetryAfterMillis(retryAfter, bodyText = body, nowMs = now) ?: return
+        if (waitMs <= 0L) return
+        val deadline = now + waitMs
+        serverWaitDeadline.update { maxOf(it, deadline) }
+        noteRateLimitHit(waitMs)
+    }
+
     fun noteRetryAfter(value: String?) {
-        if (NetworkRecoveryPolicy.enabled) noteRateLimitHit(NetworkRecoveryPolicy.retryAfterMillis(value))
+        if (!NetworkRecoveryPolicy.enabled) return
+        recordServerRateLimit(value)
+        noteRateLimitHit(NetworkRecoveryPolicy.retryAfterMillis(value))
     }
 
     /**
@@ -2908,6 +2921,7 @@ object LinuxDoRepository {
             streak == 2 -> 6_000L
             else -> 12_000L
         }
+        recordServerRateLimit(retryAfterHeader)
         val headerMs = if (!retryAfterHeader.isNullOrBlank()) {
             NetworkRecoveryPolicy.retryAfterMillis(retryAfterHeader)
         } else 0L
@@ -2933,12 +2947,27 @@ object LinuxDoRepository {
      *   按实测证伪淘汰失效票据并触发单飞零 UI 预热，破除持续数小时的静默死锁；
      * - `HTTP 429` 速率限流绝不毒化在位健康 `cf_clearance`。
      */
-    private fun noteBackgroundChallenge(method: String, url: String, status: Int) {
+    private fun extractSafeRefererPath(headers: Map<String, String>): String {
+        val rawRef = headers.entries.firstOrNull { it.key.equals("Referer", ignoreCase = true) }?.value.orEmpty()
+        if (rawRef.isBlank()) return "/"
+        return LinDoDiagnosticLogger.sanitizeUrl(rawRef)
+            .removePrefix("https://linux.do")
+            .ifBlank { "/" }
+    }
+
+    private fun noteBackgroundChallenge(
+        method: String,
+        url: String,
+        status: Int,
+        diagSink: BridgeCallDiagSink? = null,
+        headers: Map<String, String> = emptyMap()
+    ) {
         val now = System.currentTimeMillis()
         val isWrite = method.uppercase() !in setOf("GET", "HEAD", "OPTIONS")
         val isTelemetryPoll = url.contains("/message-bus/", ignoreCase = true) ||
             url.contains("/topics/timings", ignoreCase = true)
-        val carriedCf = CookieSentinel.resolveWinningCookies(targetHost = "linux.do")["cf_clearance"]?.value
+        val winCookies = CookieSentinel.resolveWinningCookies(targetHost = "linux.do")
+        val carriedCf = winCookies["cf_clearance"]?.value
         val hasHealthyCf = !carriedCf.isNullOrBlank() && !CfClearanceAuthority.isChallenged(carriedCf)
         val decision = NetworkPolicyEngine.backgroundChallengeTracker.onBackgroundChallenge(
             isWrite = isWrite,
@@ -2952,10 +2981,18 @@ object LinuxDoRepository {
         }
         val last = lastBackgroundChallengeLogAtMs.get()
         if (now - last >= 30_000L && lastBackgroundChallengeLogAtMs.compareAndSet(last, now)) {
+            val cfTag = diagSink?.cfTag?.takeIf { it.isNotBlank() }
+                ?: LinDoDiagnosticLogger.secretTag("cf", carriedCf)
+            val hasRt = diagSink?.hasRt ?: (winCookies["_rt"]?.value?.isNotBlank() == true)
+            val csrfMode = diagSink?.csrfMode?.takeIf { it.isNotBlank() }
+                ?: if (!cachedCsrfToken.isNullOrBlank()) "cached" else "none"
+            val refPath = diagSink?.refPath?.takeIf { it.isNotBlank() } ?: extractSafeRefererPath(headers)
+            val cfRay = diagSink?.cfRay?.takeIf { it.isNotBlank() } ?: "none"
+            val retryAfter = diagSink?.retryAfter?.takeIf { it.isNotBlank() } ?: "none"
             LinDoDiagnosticLogger.warn(
                 DiagnosticCategory.NETWORK,
                 "BackgroundChallenge",
-                "${method.uppercase()} ${LinDoDiagnosticLogger.sanitizeUrl(url)} -> HTTP $status [cfMitigated=challenge] (background; hasCf=$hasHealthyCf, streak=${decision.streak}, writeStreak=${decision.writeStreak}, prewarm=${decision.requestPrewarm})"
+                "${method.uppercase()} ${LinDoDiagnosticLogger.sanitizeUrl(url)} -> HTTP $status [cfMitigated=challenge, cfRay=$cfRay, retryAfter=$retryAfter] (bg=true, cf=$cfTag, rt=$hasRt, csrf=$csrfMode, ref=$refPath, hasCf=$hasHealthyCf, streak=${decision.streak}, writeStreak=${decision.writeStreak}, prewarm=${decision.requestPrewarm})"
             )
         }
         if (decision.requestPrewarm) {
@@ -3023,6 +3060,7 @@ object LinuxDoRepository {
 
     internal fun clearTransientRateLimit() {
         rateLimitedUntilMs.set(0L)
+        serverWaitDeadline.value = 0L
         challenge429Streak.set(0)
         readRateLimitRecovery.reset()
         NetworkPolicyEngine.slidingWindowPacer.reset()
@@ -3199,12 +3237,15 @@ object LinuxDoRepository {
                 return@withContext null
             }
             var lastWebViewDiagReason: String? = null
+            var lastWebViewDiagSink: BridgeCallDiagSink? = null
             suspend fun callWebView(overrideHeaders: Map<String, String> = mergedHeaders): Pair<Int, String>? {
                 val executor = UserApiKeyAuthManager.webViewHttpExecutor ?: return null
                 val startMs = System.currentTimeMillis()
                 lastWebViewDiagReason = null
+                val diagSink = BridgeCallDiagSink()
+                lastWebViewDiagSink = diagSink
                 return try {
-                    val rawResult = withContext(ActiveCallDeadlineContext(deadline)) {
+                    val rawResult = withContext(ActiveCallDeadlineContext(deadline) + diagSink) {
                         executor(url, method, formParams, overrideHeaders)
                     }
                     val result = rawResult?.takeIf { it.first != 0 }
@@ -3236,6 +3277,7 @@ object LinuxDoRepository {
                             "webview_not_ready_pre",
                             "webview_null",
                             "webview_null_pre",
+                            "reply_session_sync_timeout",
                             "rebuild_aborted",
                             "app_paused"
                         )
@@ -3256,6 +3298,26 @@ object LinuxDoRepository {
                             zeroBody != null && !zeroBody.startsWith("[BRIDGE_DIAG:") -> zeroBody
                             else -> null
                         }
+                        val latestWin = CookieSentinel.resolveWinningCookies(targetHost = "linux.do")
+                        if (diagSink.cfTag.isNullOrBlank()) {
+                            diagSink.cfTag = LinDoDiagnosticLogger.secretTag("cf", latestWin["cf_clearance"]?.value)
+                        }
+                        if (diagSink.hasRt == null) {
+                            diagSink.hasRt = latestWin["_rt"]?.value?.isNotBlank() == true
+                        }
+                        if (diagSink.csrfMode.isNullOrBlank()) {
+                            diagSink.csrfMode = if (!cachedCsrfToken.isNullOrBlank()) "cached" else "none"
+                        }
+                        if (diagSink.refPath.isNullOrBlank()) {
+                            diagSink.refPath = extractSafeRefererPath(overrideHeaders)
+                        }
+                        if (diagSink.isBackground == null) {
+                            diagSink.isBackground = overrideHeaders["Discourse-Background"].equals("true", ignoreCase = true)
+                        }
+                        val combinedMeta = listOfNotNull(
+                            diagSink.formatCompactMeta().takeIf { it.isNotBlank() },
+                            diagMeta
+                        ).joinToString(" | ").takeIf { it.isNotBlank() }
                         LinDoDiagnosticLogger.recordHttpFailure(
                             method = method,
                             url = url,
@@ -3263,9 +3325,12 @@ object LinuxDoRepository {
                             transport = "WebView",
                             elapsedMs = elapsedMs,
                             cfMitigated = cfFlag,
+                            cfRay = diagSink.cfRay,
                             responseSnippet = cleanSnippet,
                             failureReason = diagReason,
-                            diagnosticMeta = diagMeta
+                            diagnosticMeta = combinedMeta,
+                            retryAfter = diagSink.retryAfter,
+                            server = diagSink.server
                         )
                     }
                     result
@@ -3296,13 +3361,13 @@ object LinuxDoRepository {
                         if (SilentVerifyPolicy.backgroundChallengeArmsGlobalPause(!isForegroundRequest)) {
                             noteChallengeHit(status = writeResult.first)
                         } else {
-                            noteBackgroundChallenge(method, url, writeResult.first)
+                            noteBackgroundChallenge(method, url, writeResult.first, lastWebViewDiagSink, mergedHeaders)
                         }
                     }
                 } else if (!isForegroundRequest && writeIsCfChallenge && !isLocalPausedVerificationResponse(writeResult?.second)) {
                     // Android platform bridge intentionally skips background challenges; track them here so stale
                     // clearances are falsified and background notification drains pause instead of looping every ~4.6s.
-                    noteBackgroundChallenge(method, url, writeResult.first)
+                    noteBackgroundChallenge(method, url, writeResult.first, lastWebViewDiagSink, mergedHeaders)
                 }
                 if (!writeIsCfChallenge && writeResult != null && isSuccessfulApiResponse(writeResult.first, writeResult.second)) {
                     challengeBlockedUntilMs.set(0L)
@@ -3355,11 +3420,11 @@ object LinuxDoRepository {
                             if (SilentVerifyPolicy.backgroundChallengeArmsGlobalPause(!isForegroundRequest)) {
                                 noteChallengeHit(status = candidate.first)
                             } else {
-                                noteBackgroundChallenge(method, url, candidate.first)
+                                noteBackgroundChallenge(method, url, candidate.first, lastWebViewDiagSink, mergedHeaders)
                             }
                         }
                     } else if (!isForegroundRequest && candidateIsCfChallenge && !isLocalPausedVerificationResponse(candidate?.second)) {
-                        noteBackgroundChallenge(method, url, candidate.first)
+                        noteBackgroundChallenge(method, url, candidate.first, lastWebViewDiagSink, mergedHeaders)
                     }
                     if (candidate != null && isExpectedResponse(candidate.first, candidate.second)) {
                         challenge429Streak.set(0)
@@ -3369,15 +3434,6 @@ object LinuxDoRepository {
                             NetworkPolicyEngine.verifyCoordinator.hasUnresolvedIneffectiveClearance()
                         if (!hasIneffectiveBreaker) {
                             NetworkPolicyEngine.verifyCoordinator.resetOnHealthyResponse()
-                            // Read GET endpoints on linux.do often pass without checking IP-bound cf_clearance;
-                            // never promote an unverified/stale cf_clearance to healthy when write/bootstrap challenges are unresolved.
-                            if (!NetworkPolicyEngine.backgroundChallengeTracker.hasUnresolvedWriteChallenges() &&
-                                DiscourseSessionBootstrap.failureStreak == 0
-                            ) {
-                                CfClearanceAuthority.confirmHealthy(
-                                    CookieSentinel.resolveWinningCookies(targetHost = "linux.do")["cf_clearance"]?.value
-                                )
-                            }
                             if (!NetworkPolicyEngine.isProactiveVerifySnoozed() &&
                                 (CfClearanceAuthority.hasHealthyIncumbent() || isForegroundRequest)
                             ) {
@@ -3543,6 +3599,18 @@ object LinuxDoRepository {
                         return@withContext status to text
                     }
                     if (!isSilentTiming) {
+                        val okWin = CookieSentinel.resolveWinningCookies(targetHost = "linux.do")
+                        val okCfTag = LinDoDiagnosticLogger.secretTag("cf", okWin["cf_clearance"]?.value)
+                        val okHasRt = okWin["_rt"]?.value?.isNotBlank() == true
+                        val okCsrfMode = when {
+                            requestHeaders.containsKey("X-CSRF-Token") -> "fetched"
+                            !cachedCsrfToken.isNullOrBlank() -> "cached"
+                            else -> "none"
+                        }
+                        val okRef = extractSafeRefererPath(requestHeaders)
+                        val okRetryAfter = response.headers["Retry-After"]
+                        val okServer = response.headers["Server"]
+                        val okMeta = "cf=$okCfTag rt=$okHasRt csrf=$okCsrfMode retryAfter=${okRetryAfter?.ifBlank { null } ?: "none"} ref=$okRef bg=${!isForegroundRequest}"
                         LinDoDiagnosticLogger.recordHttpFailure(
                             method = method,
                             url = url,
@@ -3551,7 +3619,10 @@ object LinuxDoRepository {
                             elapsedMs = System.currentTimeMillis() - attemptStartMs,
                             cfMitigated = cfMitigated ?: if (looksLikeCloudflareChallenge(text)) "challenge-html" else null,
                             cfRay = cfRay,
-                            responseSnippet = trimmedBody
+                            responseSnippet = trimmedBody,
+                            diagnosticMeta = okMeta,
+                            retryAfter = okRetryAfter,
+                            server = okServer
                         )
                     }
                     if (NetworkRecoveryPolicy.enabled && status == 429) return@withContext if (preserveFailure) status to text else null
@@ -3758,9 +3829,13 @@ object LinuxDoRepository {
     suspend fun redeemOtpSilently(
         otp: String,
         onSessionAccepted: (() -> Unit)? = null,
-        onOtpRejected: (() -> Unit)? = null
+        onOtpRejected: (() -> Unit)? = null,
+        onSiteChallenge: (() -> Unit)? = null
     ): Boolean = withContext(Dispatchers.IO) {
-        if (NetworkRecoveryPolicy.enabled && isRateLimitedNow()) return@withContext false
+        if (NetworkRecoveryPolicy.enabled && isRateLimitedNow()) {
+            LinDoDiagnosticLogger.warn(DiagnosticCategory.AUTH, "BrowserAuth", "OTP exchange deferred during rate limit")
+            return@withContext false
+        }
         if (otp.isBlank()) {
             if (!UserApiKeyAuthManager.getApiKey().isNullOrBlank()) {
                 val epochBefore = UserApiKeyAuthManager.authStateNotifyEpoch
@@ -3776,6 +3851,7 @@ object LinuxDoRepository {
             return@withContext false
         }
 
+        val otpStartPassedRound = NetworkPolicyEngine.verifyCoordinator.lastPassedRound()
         suspend fun verifyAndFinalizeOtpSession(previousT: String): Boolean {
             fun readT() = CookieSentinel.resolveWinningCookies(targetHost = "linux.do")["_t"]?.value.orEmpty()
                 .takeUnless { it == "demo_session_token" }.orEmpty()
@@ -3793,13 +3869,11 @@ object LinuxDoRepository {
                 LinDoDiagnosticLogger.warn(DiagnosticCategory.AUTH, "BrowserAuth", "OTP accepted by server but _t not visible after cookie sync")
                 return false
             }
-            // Tell the caller the one-time token was consumed even if the profile probe fails.
-            onSessionAccepted?.invoke()
             // Successful explicit redemption permits one new session check, even if the
             // browser kept the same valid token. A new challenge immediately pauses again.
             clearChallengeCooldown()
             // 新会话：清掉登录前（如切去系统浏览器授权期间）遗留的静默退避与循环熔断
-            NetworkPolicyEngine.verifyCoordinator.resetOnSessionChange()
+            NetworkPolicyEngine.verifyCoordinator.resetOnSessionChange(otpStartPassedRound)
             val epochBefore = UserApiKeyAuthManager.authStateNotifyEpoch
             if (currentT == previousT) {
                 val preservedApiKey = UserApiKeyAuthManager.getApiKey()
@@ -3877,6 +3951,8 @@ object LinuxDoRepository {
                     }
                     return@withContext finalized
                 }
+                if (otpRes != null && looksLikeCloudflareChallenge(otpRes.second) &&
+                    !isLocalPausedVerificationResponse(otpRes.second)) onSiteChallenge?.invoke()
                 LinDoDiagnosticLogger.warn(
                     DiagnosticCategory.AUTH,
                     "BrowserAuth",
@@ -3888,7 +3964,8 @@ object LinuxDoRepository {
                 return@withContext false
             }
 
-            if (exchangeOtpSessionCookies(otp, otpExchangeClient, onOtpRejected = onOtpRejected)) {
+            if (exchangeOtpSessionCookies(otp, otpExchangeClient, onOtpRejected, onSiteChallenge)) {
+                onSessionAccepted?.invoke()
                 val finalized = verifyAndFinalizeOtpSession(previousT)
                 QrLoginManager.consumePendingRevokeApiKey()?.let { qrKey ->
                     launchDetachedDraftOp { revokeUserApiKeySilently(qrKey) }
@@ -3898,7 +3975,7 @@ object LinuxDoRepository {
         } catch (ce: kotlinx.coroutines.CancellationException) {
             throw ce
         } catch (t: Throwable) {
-            println("LinDoAuth: redeemOtpSilently failed: ${t.message}")
+            LinDoDiagnosticLogger.warn(DiagnosticCategory.AUTH, "BrowserAuth", "OTP exchange interrupted (${t.javaClass.simpleName})")
         }
         false
     }
@@ -4849,9 +4926,15 @@ object LinuxDoRepository {
         val extraHeaders = params["topic_id"]?.toIntOrNull()?.takeIf { it > 0 }?.let { tid ->
             mapOf("Referer" to "https://linux.do/t/$tid")
         }.orEmpty()
+        val submissionId = java.util.UUID.randomUUID().toString().take(8)
+        val started = System.nanoTime()
+        var attempts = 0
         var preSendFailureTag: String? = null
         suspend fun attemptSubmit(): Pair<Int, String>? {
             preSendFailureTag = null
+            attempts++
+            LinDoDiagnosticLogger.info(DiagnosticCategory.NETWORK, "PostSubmit",
+                "Submitting (id=$submissionId, attempt=$attempts, reply=${params.containsKey("topic_id")})")
             return executeHttp(
                 url = "https://linux.do/posts.json",
                 method = "POST",
@@ -4864,7 +4947,7 @@ object LinuxDoRepository {
         var response = attemptSubmit()
         if (response == null &&
             preSendFailureTag != null &&
-            preSendFailureTag != "app_paused" &&
+            preSendFailureTag !in setOf("app_paused", "reply_session_sync_timeout") &&
             !isRateLimitedNow() &&
             !shouldPauseForSiteVerification("https://linux.do/posts.json")
         ) {
@@ -4880,7 +4963,11 @@ object LinuxDoRepository {
                 response = attemptSubmit()
             }
         }
-        val finalResponse = response ?: if (preSendFailureTag != null) {
+        LinDoDiagnosticLogger.info(DiagnosticCategory.NETWORK, "PostSubmit",
+            "Submission returned (id=$submissionId, status=${response?.first ?: 0}, preSendFailure=${preSendFailureTag ?: "none"}, elapsedMs=${(System.nanoTime() - started) / 1_000_000L})")
+        val finalResponse = response ?: if (preSendFailureTag == "reply_session_sync_timeout") {
+            throw ApiMutationException("本地登录会话仍在同步，回复尚未发送，草稿已保留")
+        } else if (preSendFailureTag != null) {
             throw ApiMutationException("网络超时，内容尚未发送（草稿已保留），请直接重试")
         } else {
             throw PostSubmissionUnconfirmed()
@@ -6055,12 +6142,7 @@ object LinuxDoRepository {
         val (status, body) = res
         val isCfChallenge = looksLikeCloudflareChallenge(body)
         if (isCfChallenge) {
-            if (NetworkPolicyEngine.verifyCoordinator.hasUnresolvedIneffectiveClearance()) {
-                return "验证未生效，请稍后重试"
-            }
-            if (NetworkPolicyEngine.verifyCoordinator.isInCooldown()) {
-                return "操作被安全验证拦截，请先完成验证"
-            }
+            if (status == 429) return LinDoNetworkCopy.SITE_CHECK_RATE_LIMITED.text
             return LinDoNetworkCopy.SITE_VERIFICATION_REQUIRED.text
         }
         val trimmed = body.removePrefix(CF_MITIGATED_CHALLENGE_PREFIX).trimStart()
@@ -7691,6 +7773,7 @@ object LinuxDoRepository {
         topicOpCache.clear()
         postAuthorCache.clear()
         rateLimitedUntilMs.set(0L)
+        serverWaitDeadline.value = 0L
     }
 
     fun cacheUserAvatar(username: String?, avatarTemplate: String?) {

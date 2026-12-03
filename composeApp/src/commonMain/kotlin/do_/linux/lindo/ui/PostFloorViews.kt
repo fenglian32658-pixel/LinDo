@@ -282,7 +282,6 @@ internal fun PostInlineBoostComposerPanel(
     isSubmittingBoost: Boolean,
     floorActionError: String?,
     onOpenWebUrl: (String) -> Unit,
-    onClearPendingAfterVerifyIfChanged: (String) -> Unit,
     onSubmitBoost: (String) -> Unit,
     onClose: () -> Unit,
     onAppendEmoji: (String) -> Unit
@@ -401,7 +400,6 @@ internal fun PostInlineBoostComposerPanel(
                             val normalizedValue = ImeInputGuard.normalizeSingleLine(next)
                             boostFieldValue = normalizedValue
                             onBoostInputChange(normalizedValue.text)
-                            onClearPendingAfterVerifyIfChanged(normalizedValue.text.trim())
                         },
                         singleLine = true,
                         textStyle = boostInputStyle,

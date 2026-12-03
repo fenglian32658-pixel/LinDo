@@ -28,6 +28,18 @@ class AndroidNetworkRecoveryTest {
         LinuxDoRepository.clearChallengeCooldown()
     }
 
+    @Test fun onlyAServerSuppliedWaitIsShownToTheUser() {
+        LinuxDoRepository.noteChallengeRateLimitHit(shortCooldownMs = 4_000L)
+        LinuxDoRepository.noteRetryAfter("invalid")
+        assertTrue(LinuxDoRepository.isRateLimitedNow())
+        assertEquals(0L, LinuxDoRepository.serverRateLimitUntilMs.value)
+        LinuxDoRepository.recordServerRateLimit(null, """{"errors":["slow down"],"extras":{"wait_seconds":60}}""")
+        val remaining = LinuxDoRepository.serverRateLimitUntilMs.value - System.currentTimeMillis()
+        assertTrue(remaining in 59_000L..60_000L)
+        LinuxDoRepository.noteRetryAfter("2")
+        assertTrue(LinuxDoRepository.serverRateLimitUntilMs.value - System.currentTimeMillis() in 59_000L..60_000L)
+    }
+
     @Test fun serverWaitSurvivesChallengeRecoveryAndShorterResponses() = runBlocking {
         LinuxDoRepository.noteChallengeRateLimitHit("90", shortCooldownMs = 1_800L)
         LinuxDoRepository.noteRetryAfter("1")
@@ -154,6 +166,17 @@ class AndroidNetworkRecoveryTest {
             LinuxDoRepository.createPost(topicId = 3201681, raw = "hello world")
         }
         assertEquals(1, postCalls.get(), "Post-send timeout must NEVER auto-retry to prevent duplicate posts")
+    }
+
+    @Test fun unfinishedWindowSyncLeavesTheReplyUnsent(): Unit = runBlocking {
+        val calls = AtomicInteger()
+        UserApiKeyAuthManager.webViewHttpExecutor = { _, _, _, _ ->
+            calls.incrementAndGet()
+            0 to "[BRIDGE_DIAG:reply_session_sync_timeout]"
+        }
+        val failure = assertFailsWith<ApiMutationException> { LinuxDoRepository.createPost(1003, "测试回复") }
+        assertEquals("本地登录会话仍在同步，回复尚未发送，草稿已保留", failure.message)
+        assertEquals(1, calls.get())
     }
 
     @Test fun androidAppPausedDiagnosticDoesNotAutoRetry() = runBlocking {

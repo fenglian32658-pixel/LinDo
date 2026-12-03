@@ -38,6 +38,7 @@ import {
   fetchTopicAiSummary,
   getCachedConnectReport,
   logoutAccount,
+  publishReply,
   removeSavedAccountInRust,
   saveCachedConnectReport,
   sendPostBoost,
@@ -117,9 +118,22 @@ describe("SideRail shield indicator, Settings manual verify, and zero-CLS image 
     { status: 503, isChallenge: false },
   ])("stops summary requests on $status (challenge=$isChallenge)", async ({ status, isChallenge }) => {
     invokeMock.mockResolvedValue({ status, isChallenge, body: "{}", rateLimitedMs: 5000 });
-    await expect(fetchTopicAiSummary(123)).rejects.toMatchObject({ status, isVerification: isChallenge });
+    await expect(fetchTopicAiSummary(123)).rejects.toMatchObject({ status, isVerification: false });
     expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "site_request")).toHaveLength(1);
     expect(invokeMock.mock.calls.some(([cmd]) => cmd === "site_verify")).toBe(false);
+  });
+
+  it("reports the site's reply limit even when a local verification cooldown is active", async () => {
+    invokeMock.mockResolvedValueOnce({ status: 429, isChallenge: true, body: "<html></html>", rateLimitedMs: 60000,
+      diag: { ineffectiveClearance: true, verifyCooldownMs: 2000 } });
+    await expect(publishReply({ topicId: 123, raw: "fixture" })).rejects.toMatchObject({
+      status: 429, isVerification: false, retryAfterMs: 60000,
+    });
+    invokeMock.mockResolvedValueOnce({ status: 429, body: '{"errors":["稍后再发这条回复"]}', isChallenge: false });
+    await expect(publishReply({ topicId: 123, raw: "fixture" })).rejects.toMatchObject({
+      message: "稍后再发这条回复", retryAfterMs: 0, isVerification: false,
+    });
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "site_request")).toHaveLength(2);
   });
 
   it("releases a shared GET after an IPC failure so the user can retry", async () => {

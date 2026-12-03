@@ -51,8 +51,8 @@ data class DiagnosticLogEntry(
  * 3. 本地双文件滚动持久化（上限约 1.5 MB），支持跨重启保留上次崩溃现场，并支持一键导出 `.log` 或在清理缓存时一并清空。
  */
 object LinDoDiagnosticLogger {
-    const val DEFAULT_APP_VERSION_NAME: String = "1.1.24"
-    const val DEFAULT_APP_BUILD: Int = 124
+    const val DEFAULT_APP_VERSION_NAME: String = "1.1.25"
+    const val DEFAULT_APP_BUILD: Int = 125
 
     @Volatile
     var APP_VERSION_NAME: String = DEFAULT_APP_VERSION_NAME
@@ -75,14 +75,27 @@ object LinDoDiagnosticLogger {
         }
     }
 
-    private const val MAX_MEMORY_ENTRIES = 320
-    private const val MAX_SINGLE_LOG_FILE_BYTES = 768L * 1024L
+    const val MAX_MEMORY_ENTRIES = 600
+    const val MAX_SINGLE_LOG_FILE_BYTES = 1024L * 1024L
+    const val MESSAGE_BUS_404_FOLD_WINDOW_MS = 60_000L
     private const val LOG_RECORD_HEADER_PREFIX = "=== LINDO_LOG_V2 |"
+    private const val SECRET_TAG_DOMAIN_PREFIX = "lindo-diag:"
+
+    private data class MessageBusFoldBucket(
+        var windowStartMs: Long,
+        var anchorEntryId: Long,
+        var baseSummary: String,
+        var suppressedCount: Int
+    )
 
     private val lock = Any()
     private val nextId = AtomicLong(1L)
     private val crashHandlerInstalled = AtomicBoolean(false)
     private val entries = ArrayDeque<DiagnosticLogEntry>(MAX_MEMORY_ENTRIES)
+    private val messageBus404FoldMap = LinkedHashMap<String, MessageBusFoldBucket>()
+
+    @Volatile
+    internal var clockMsProvider: () -> Long = { System.currentTimeMillis() }
 
     @Volatile
     private var logDir: File? = null
@@ -107,12 +120,13 @@ object LinDoDiagnosticLogger {
     )
     private val otpPathRegex = Regex("""(?i)(/session/otp/)([^/?#\s"']+)""")
     private val sensitiveCookiePairRegex = Regex(
-        """(?i)\b(_t|_forum_session|cf_clearance|__cf_bm|_cfuvid|cf_chl_rc_i|cf_chl_rc_ni)\s*=\s*([^;\r\n"'\s]+)"""
+        """(?i)\b(_t|_rt|_forum_session|authentication_data|cf_clearance|__cf_bm|_cfuvid|cf_chl_rc_i|cf_chl_rc_ni|cf_chl_rc_m)\s*=\s*([^;\r\n"'\s&]+)"""
     )
     private val sensitiveHeaderInlineRegex = Regex(
         """(?i)\b(User-Api-Key|X-CSRF-Token|Authorization|Set-Cookie|Cookie)\s*:\s*([^;\r\n]+)"""
     )
     private val bearerTokenRegex = Regex("""(?i)\b(Bearer)\s+([A-Za-z0-9._\-+/=]+)""")
+    private val messageBusPollPathRegex = Regex("""(?i)/message-bus/(?:([^/?#\s"']+)/)?poll\b""")
 
     private fun buildDefaultPlatformSummary(): String {
         val osName = System.getProperty("os.name").orEmpty()
@@ -126,6 +140,30 @@ object LinDoDiagnosticLogger {
         runUiSafeStateWrite {
             logVersion++
         }
+    }
+
+    /**
+     * 不可逆单向短摘要（SHA-256("lindo-diag:" + secret) 前 6 位小写十六进制）：
+     * - 空值返回 `"none"`；
+     * - 非空返回 `"<prefix>#<6hex>"`（如 `cf#8f3a1c`、`rt#b29e04`、`csrf#41d0c2`），绝不暴露明文凭据。
+     */
+    fun secretTag(prefix: String, rawSecret: String?): String {
+        val clean = rawSecret?.trim().orEmpty()
+        if (clean.isEmpty()) return "none"
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest((SECRET_TAG_DOMAIN_PREFIX + clean).toByteArray(Charsets.UTF_8))
+        val hex6 = "%02x%02x%02x".format(digest[0], digest[1], digest[2])
+        val cleanPrefix = prefix.trim()
+        return if (cleanPrefix.isEmpty()) hex6 else "$cleanPrefix#$hex6"
+    }
+
+    fun secretTagList(prefix: String, rawSecrets: Collection<String>): String {
+        val tags = rawSecrets
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .map { secretTag(prefix, it) }
+        return if (tags.isEmpty()) "none" else tags.joinToString(",")
     }
 
     fun sanitizeUrl(rawUrl: String): String {
@@ -146,8 +184,17 @@ object LinDoDiagnosticLogger {
             .replace(sensitiveHeaderInlineRegex) { "${it.groupValues[1]}: <REDACTED>" }
     }
 
+    private fun extractMessageBus404ChannelKey(summary: String): String? {
+        if (!summary.contains("HTTP 404")) return null
+        if (summary.contains("cfMitigated=", ignoreCase = true)) return null
+        val match = messageBusPollPathRegex.find(summary) ?: return null
+        val channelId = match.groupValues.getOrNull(1)?.trim()?.lowercase().orEmpty().ifEmpty { "default" }
+        return channelId
+    }
+
     fun configurePersistence(directory: File, platformInfo: String? = null) {
         synchronized(lock) {
+            messageBus404FoldMap.clear()
             if (!platformInfo.isNullOrBlank()) {
                 platformSummary = platformInfo.trim()
             }
@@ -277,7 +324,9 @@ object LinDoDiagnosticLogger {
         responseSnippet: String? = null,
         error: Throwable? = null,
         failureReason: String? = null,
-        diagnosticMeta: String? = null
+        diagnosticMeta: String? = null,
+        retryAfter: String? = null,
+        server: String? = null
     ) {
         val safeUrl = sanitizeUrl(url)
         val statusLabel = when {
@@ -288,6 +337,8 @@ object LinDoDiagnosticLogger {
         val cfFlags = buildList {
             if (!cfMitigated.isNullOrBlank()) add("cfMitigated=${cfMitigated.trim()}")
             if (!cfRay.isNullOrBlank()) add("cfRay=${cfRay.trim()}")
+            if (!retryAfter.isNullOrBlank()) add("retryAfter=${retryAfter.trim()}")
+            if (!server.isNullOrBlank()) add("server=${server.trim()}")
         }.joinToString(", ")
         val summary = buildString {
             append(method.uppercase())
@@ -367,20 +418,54 @@ object LinDoDiagnosticLogger {
         detail: String?,
         forceSyncDisk: Boolean
     ) {
-        val now = System.currentTimeMillis()
+        val now = clockMsProvider()
         val iso = runCatching { isoFormatter.format(Instant.ofEpochMilli(now)) }
             .getOrDefault(now.toString())
-        val entry = DiagnosticLogEntry(
-            id = nextId.getAndIncrement(),
-            timestampMs = now,
-            timestampIso = iso,
-            level = level,
-            category = category,
-            tag = tag.replace('|', '/').trim().ifBlank { "App" },
-            summary = summary,
-            detail = detail?.takeIf { it.isNotBlank() }
-        )
+        val cleanTag = tag.replace('|', '/').trim().ifBlank { "App" }
+        val mbChannelKey = extractMessageBus404ChannelKey(summary)
         synchronized(lock) {
+            var effectiveSummary = summary
+            if (mbChannelKey != null) {
+                val existingBucket = messageBus404FoldMap[mbChannelKey]
+                if (existingBucket != null &&
+                    now >= existingBucket.windowStartMs &&
+                    (now - existingBucket.windowStartMs) < MESSAGE_BUS_404_FOLD_WINDOW_MS
+                ) {
+                    existingBucket.suppressedCount += 1
+                    val updatedSummary = (existingBucket.baseSummary + " [folded +${existingBucket.suppressedCount} in 60s]").take(340)
+                    val idx = entries.indexOfLast { it.id == existingBucket.anchorEntryId }
+                    if (idx >= 0) {
+                        entries[idx] = entries[idx].copy(summary = updatedSummary)
+                    }
+                    bumpVersion()
+                    return
+                }
+                if (existingBucket != null && existingBucket.suppressedCount > 0) {
+                    effectiveSummary = (summary + " [prevSuppressed=${existingBucket.suppressedCount}]").take(340)
+                }
+            }
+            val entry = DiagnosticLogEntry(
+                id = nextId.getAndIncrement(),
+                timestampMs = now,
+                timestampIso = iso,
+                level = level,
+                category = category,
+                tag = cleanTag,
+                summary = effectiveSummary,
+                detail = detail?.takeIf { it.isNotBlank() }
+            )
+            if (mbChannelKey != null) {
+                while (messageBus404FoldMap.size >= 32 && !messageBus404FoldMap.containsKey(mbChannelKey)) {
+                    val oldestKey = messageBus404FoldMap.keys.firstOrNull() ?: break
+                    messageBus404FoldMap.remove(oldestKey)
+                }
+                messageBus404FoldMap[mbChannelKey] = MessageBusFoldBucket(
+                    windowStartMs = now,
+                    anchorEntryId = entry.id,
+                    baseSummary = effectiveSummary,
+                    suppressedCount = 0
+                )
+            }
             while (entries.size >= MAX_MEMORY_ENTRIES) {
                 entries.removeFirst()
             }
@@ -536,6 +621,7 @@ object LinDoDiagnosticLogger {
     fun clearAllLogs() {
         synchronized(lock) {
             entries.clear()
+            messageBus404FoldMap.clear()
             val dir = logDir
             if (dir != null) {
                 runCatching { activeLogFileLocked(dir).delete() }
@@ -548,8 +634,10 @@ object LinDoDiagnosticLogger {
     fun resetForTest() {
         synchronized(lock) {
             entries.clear()
+            messageBus404FoldMap.clear()
             logDir = null
             exportSaveHandler = null
+            clockMsProvider = { System.currentTimeMillis() }
         }
         bumpVersion()
     }
@@ -574,14 +662,31 @@ object LinDoDiagnosticLogger {
         val snap = synchronized(lock) {
             if (categoryFilter == null) entries.toList() else entries.filter { it.category == categoryFilter }
         }
+        val nowMs = clockMsProvider()
         val winningCookies = runCatching { CookieSentinel.resolveWinningCookies(targetHost = "linux.do") }.getOrDefault(emptyMap())
         val hasT = winningCookies["_t"]?.value?.let { it.isNotBlank() && it != "demo_session_token" } == true
         val hasForumSession = winningCookies["_forum_session"]?.value?.isNotBlank() == true
         val hasRt = winningCookies["_rt"]?.value?.isNotBlank() == true
-        val hasCfClearance = winningCookies["cf_clearance"]?.value?.isNotBlank() == true
+        val currentCfVal = winningCookies["cf_clearance"]?.value?.takeIf { it.isNotBlank() }
+            ?: do_.linux.lindo.core.network.CfClearanceAuthority.incumbent
+        val hasCfClearance = !currentCfVal.isNullOrBlank()
+        val cfTag = secretTag("cf", currentCfVal)
+        val challengedCfTag = secretTag("cf", do_.linux.lindo.core.network.CfClearanceAuthority.challenged)
+        val freshRotAge = do_.linux.lindo.core.network.CfClearanceAuthority.freshVerifyRotatedAgeSecs(nowMs)?.let { "${it}s" } ?: "none"
+        val snoozeRemain = "${do_.linux.lindo.core.network.NetworkPolicyEngine.proactiveVerifySnoozeRemainMs(nowMs = nowMs)}ms"
+        val pillVisible = runCatching {
+            do_.linux.lindo.ui.PlatformSessionRecovery.verifyPillVisible ||
+                do_.linux.lindo.core.network.NetworkPolicyEngine.verifyAttentionNeeded
+        }.getOrDefault(false)
+        val cachedCsrf = runCatching { LinuxDoRepository.getCachedCsrfToken() }.getOrNull()
+        val csrfCached = !cachedCsrf.isNullOrBlank()
+        val tempCfBackup = secretTag(
+            "cf",
+            runCatching { do_.linux.lindo.core.network.NetworkPolicyEngine.tempCfBackupProvider?.invoke() }.getOrNull()
+        )
         val hasApiKey = !UserApiKeyAuthManager.getApiKey().isNullOrBlank()
         val transportMode = if (UserApiKeyAuthManager.webViewHttpExecutor != null) "webview_bridge" else "okhttp_direct"
-        val nowIso = runCatching { isoFormatter.format(Instant.now()) }.getOrDefault("")
+        val nowIso = runCatching { isoFormatter.format(Instant.ofEpochMilli(nowMs)) }.getOrDefault("")
 
         return buildString(4096) {
             appendLine("============================================================")
@@ -592,7 +697,9 @@ object LinDoDiagnosticLogger {
             appendLine("Transport    : $transportMode (browserOnly=${UserApiKeyAuthManager.requireBrowserTransportOnly})")
             appendLine(
                 "Auth Flags   : authorized=${UserApiKeyAuthManager.isAuthorized()}, " +
-                    "cookie_t=$hasT, forum_session=$hasForumSession, cookie_rt=$hasRt, cf_clearance=$hasCfClearance, api_key=$hasApiKey"
+                    "cookie_t=$hasT, forum_session=$hasForumSession, cookie_rt=$hasRt, cf_clearance=$hasCfClearance, " +
+                    "cfTag=$cfTag, challengedCfTag=$challengedCfTag, csrfCached=$csrfCached, " +
+                    "tempCfBackup=$tempCfBackup, api_key=$hasApiKey"
             )
             appendLine(
                 "Guard State  : rateLimited=${LinuxDoRepository.isRateLimitedNow()}, " +
@@ -603,11 +710,14 @@ object LinDoDiagnosticLogger {
                 do_.linux.lindo.core.network.NetworkPolicyEngine.buildHealthSnapshot(
                     profileName = meta?.first ?: "default",
                     webViewGeneration = meta?.second ?: 0,
-                    networkSignature = meta?.third ?: "unknown"
+                    networkSignature = meta?.third ?: "unknown",
+                    nowMs = nowMs
                 ).toDiagnosticLine()
             }.getOrNull()
             if (!healthSnap.isNullOrBlank()) {
-                appendLine("Health Snap  : $healthSnap")
+                appendLine("Health Snap  : $healthSnap freshRotAge=$freshRotAge snoozeRemain=$snoozeRemain pillVisible=$pillVisible")
+            } else {
+                appendLine("Health Snap  : freshRotAge=$freshRotAge snoozeRemain=$snoozeRemain pillVisible=$pillVisible")
             }
             if (do_.linux.lindo.core.network.EchRoutingPolicy.snapshot.supported) {
                 appendLine("ECH State    : ${do_.linux.lindo.core.network.EchRoutingPolicy.toDiagnosticLine()}")

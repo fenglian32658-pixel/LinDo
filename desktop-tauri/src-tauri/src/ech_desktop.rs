@@ -541,17 +541,17 @@ pub fn reconcile_with_mode(mode: EchRoutingMode) -> EchDesktopSnapshot {
     };
 
     DESIRED_ECH.store(should_ech, Ordering::SeqCst);
-    if should_ech || crate::platform_bridge::CAPS.always_route_webview_via_tls_bridge {
+    if should_ech || cfg!(target_os = "linux") {
         // Cancel any pending delayed gateway shutdown from a rapid `ech -> system_default -> ech` toggle.
         STOP_SEQ.fetch_add(1, Ordering::AcqRel);
     }
     let mut last_err = String::new();
 
-    if crate::platform_bridge::CAPS.always_route_webview_via_tls_bridge && supported {
+    if cfg!(target_os = "linux") && supported {
         let target_route = if should_ech {
             GatewayRouteMode::EchDirect
         } else {
-            GatewayRouteMode::SystemTlsBridge {
+            GatewayRouteMode::SystemPassThrough {
                 http_proxy: env.http_proxy,
             }
         };
@@ -568,7 +568,7 @@ pub fn reconcile_with_mode(mode: EchRoutingMode) -> EchDesktopSnapshot {
             let effective_route = if should_ech {
                 GatewayRouteMode::EchDirect
             } else {
-                GatewayRouteMode::SystemTlsBridge {
+                GatewayRouteMode::SystemPassThrough {
                     http_proxy: env.http_proxy,
                 }
             };
@@ -791,7 +791,7 @@ pub fn refresh_status_snapshot(mode_pref: &str) -> EchDesktopSnapshot {
     if prev.mode == mode.as_str() {
         // Pull fresh live counters/stickyIp/network flags from native gateway if active
         let env = detect_net_env();
-        if crate::platform_bridge::CAPS.always_route_webview_via_tls_bridge {
+        if cfg!(target_os = "linux") {
             let need_reconcile = lindo_ech::current_gateway_port() == 0
                 || *last_env_sig_lock().lock().unwrap() != env.signature();
             if need_reconcile {

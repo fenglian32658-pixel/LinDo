@@ -94,6 +94,7 @@ class VerifyCoordinator {
         const val INEFFECTIVE_COOLDOWN_MS = 60_000L
         const val SILENT_BACKOFF_MS = 45_000L
         const val RECENT_PASS_COALESCE_MS = 8_000L
+        const val REPLY_PROMPT_QUIET_MS = 5L * 60_000L
         const val PILL_DELAY_MS = 2_000L
     }
 
@@ -113,6 +114,7 @@ class VerifyCoordinator {
     private var silentBackoffUntilMs: Long = 0L
     private var lastPassedRound: Long = 0L
     private var lastPassedAtMs: Long = 0L
+    private var replyPromptQuietUntilMs: Long = 0L
     private var unresolvedIneffectiveClearance: Boolean = false
 
     @Synchronized
@@ -123,6 +125,11 @@ class VerifyCoordinator {
 
     @Synchronized
     fun lastPassedRound(): Long = lastPassedRound
+
+    /** Controls the automatic prompt only. The caller still returns the site's challenge to the composer. */
+    @Synchronized
+    fun recentPassRoundForReply(nowMs: Long = System.currentTimeMillis()): Long? =
+        lastPassedRound.takeIf { it > 0L && nowMs < replyPromptQuietUntilMs }
 
     @Synchronized
     fun hasUnresolvedIneffectiveClearance(nowMs: Long = System.currentTimeMillis()): Boolean {
@@ -179,6 +186,7 @@ class VerifyCoordinator {
             round += 1L
             lastPassedRound = round
             lastPassedAtMs = nowMs
+            replyPromptQuietUntilMs = nowMs + REPLY_PROMPT_QUIET_MS
         }
         return lastPassedRound
     }
@@ -278,6 +286,7 @@ class VerifyCoordinator {
             silentBackoffUntilMs = 0L
             lastPassedRound = round
             lastPassedAtMs = nowMs
+            replyPromptQuietUntilMs = nowMs + REPLY_PROMPT_QUIET_MS
         } else if (finalPresentation == VerifyPresentation.SILENT) {
             silentBackoffUntilMs = nowMs + SILENT_BACKOFF_MS
         } else {
@@ -337,9 +346,11 @@ class VerifyCoordinator {
     }
 
     @Synchronized
-    fun resetOnSessionChange() {
+    fun resetOnSessionChange(otpStartPassedRound: Long? = null) {
         resetOnHealthyResponse()
         lastPassedAtMs = 0L
+        // An OTP request can finish a verification immediately before it establishes this session.
+        if (otpStartPassedRound == null || lastPassedRound <= otpStartPassedRound) replyPromptQuietUntilMs = 0L
     }
 
     @Synchronized
@@ -393,6 +404,9 @@ class Cf429AdaptiveClassifier(
             Cf429Decision.EscalateVerify
         }
     }
+
+    @Synchronized
+    fun currentConsecutiveHits(): Int = consecutiveHits
 
     @Synchronized
     fun noteHealthy2xx() {
@@ -702,6 +716,33 @@ class ActiveCallDeadlineContext(
     companion object Key : CoroutineContext.Key<ActiveCallDeadlineContext>
 }
 
+/**
+ * 协程级单次桥接调用边缘与凭据诊断收集槽（零并发串扰、零 ThreadLocal 跨挂起点丢失）：
+ * 供平台 WebView 桥接回填真实 `cf-ray`、`server`、`Retry-After`、短指纹 `cfTag`、`_rt` 与 CSRF 来源。
+ */
+class BridgeCallDiagSink : AbstractCoroutineContextElement(BridgeCallDiagSink) {
+    companion object Key : CoroutineContext.Key<BridgeCallDiagSink>
+
+    @Volatile var cfRay: String? = null
+    @Volatile var server: String? = null
+    @Volatile var retryAfter: String? = null
+    @Volatile var cfTag: String? = null
+    @Volatile var hasRt: Boolean? = null
+    @Volatile var csrfMode: String? = null
+    @Volatile var refPath: String? = null
+    @Volatile var isBackground: Boolean? = null
+
+    fun formatCompactMeta(): String = buildList {
+        cfTag?.takeIf { it.isNotBlank() }?.let { add("cf=$it") }
+        hasRt?.let { add("rt=$it") }
+        csrfMode?.takeIf { it.isNotBlank() }?.let { add("csrf=$it") }
+        retryAfter?.takeIf { it.isNotBlank() }?.let { add("retryAfter=$it") } ?: add("retryAfter=none")
+        server?.takeIf { it.isNotBlank() }?.let { add("server=$it") }
+        refPath?.takeIf { it.isNotBlank() }?.let { add("ref=$it") }
+        isBackground?.let { add("bg=$it") }
+    }.joinToString(" ")
+}
+
 data class BackgroundChallengeDecision(
     val invalidateClearance: Boolean,
     val requestPrewarm: Boolean,
@@ -933,7 +974,7 @@ sealed interface SilentVerifyStep {
  * - 非交互托管挑战自动放行：所有 Cloudflare Managed Challenge 均自带 `#challenge-stage` / `.cf-turnstile` DOM，
  *   绝不把 DOM 节点出现或挂载时长误判为人工交互，给足 8s 后台静默自动过盾预算（全程 0 弹窗）；
  * - 仅当收到 Turnstile 官方 `postMessage`（`interactiveBegin` / `interactiveTimeout`）或满 8s 预算仍未自动通过时才升舱：
- *   1. 若用户在 180s 点 `×` 免打扰期内且非主动写操作：不自动硬弹大窗，保留右下角「需安全确认」小提示框；
+ *   1. 若用户在 180s 点 `×` 免打扰期内：不自动硬弹大窗，保留右下角「需安全确认」小提示框；
  *   2. 若用户正在输入栏连续打字（`< 2.5s`）且尚未点击发送：暂不抢键盘，先展示右下角小提示框，停笔 `>= 2.5s` 或点击小提示框 / 发送立即弹出；
  *   3. 用户正在等待的前台操作可展开面板，后台预检只提示。
  */
@@ -983,11 +1024,11 @@ object SilentVerifyPolicy {
             return SilentVerifyStep.Escalate("user_expanded_pill")
         }
         if (signal == SilentProbeSignal.INTERACTIVE_REQUIRED) {
-            if (isForegroundWrite) {
-                return SilentVerifyStep.Escalate("interactive_required")
-            }
             if (isUserDismissSnoozed) {
                 return SilentVerifyStep.Abandon("snoozed_by_user_dismiss")
+            }
+            if (isForegroundWrite) {
+                return SilentVerifyStep.Escalate("interactive_required")
             }
             if (trigger == SilentVerifyTrigger.PREWARM) return SilentVerifyStep.Abandon("background_requires_user")
             if (isUserActivelyTyping) return SilentVerifyStep.HoldForTyping
@@ -995,7 +1036,7 @@ object SilentVerifyPolicy {
         }
         if (elapsedMs >= budgetMs(trigger)) {
             return if (trigger == SilentVerifyTrigger.FOREGROUND) {
-                if (!isForegroundWrite && isUserDismissSnoozed) {
+                if (isUserDismissSnoozed) {
                     SilentVerifyStep.Abandon("snoozed_by_user_dismiss")
                 } else if (!isForegroundWrite && isUserActivelyTyping) {
                     SilentVerifyStep.HoldForTyping
@@ -1263,6 +1304,10 @@ object NetworkPolicyEngine {
     @Volatile
     var liveRuntimeMetaProvider: (() -> Triple<String, Int, String>)? = null
 
+    /** 由平台层挂载的只读一次性预验证临时 cf_clearance 备份读取器（供诊断导出计算不可逆短指纹） */
+    @Volatile
+    var tempCfBackupProvider: (() -> String?)? = null
+
     /** 右下角常驻轻量提醒（「需安全确认」）：在打字保护期或用户点 `×` 关闭后的免打扰期展示，点击立即打开验证面板 */
     var verifyAttentionNeeded by mutableStateOf(false)
         private set
@@ -1320,6 +1365,19 @@ object NetworkPolicyEngine {
                 return false
             }
             return true
+        }
+    }
+
+    fun proactiveVerifySnoozeRemainMs(
+        networkSignature: String = currentEffectiveNetworkSignature(),
+        nowMs: Long = System.currentTimeMillis()
+    ): Long {
+        val normSig = normalizeEffectiveNetworkSignature(networkSignature).ifBlank { "default" }
+        synchronized(snoozeLock) {
+            if (userDismissedUntilMs <= 0L || nowMs >= userDismissedUntilMs || normSig != userDismissedNetSig) {
+                return 0L
+            }
+            return (userDismissedUntilMs - nowMs).coerceAtLeast(0L)
         }
     }
 
@@ -1404,7 +1462,7 @@ object NetworkPolicyEngine {
         return had
     }
 
-    private val profileMigratedSessionCookies = setOf("_t", "_forum_session", "authentication_data", "_rt")
+    private val profileMigratedSessionCookies = setOf("_t", "_forum_session", "authentication_data")
 
     /**
      * 跨 Profile 迁移 Cookie 白名单：仅允许迁移 Discourse 账号会话 Cookie，
@@ -1521,28 +1579,37 @@ object NetworkPolicyEngine {
         rateLimitResetHeader: String? = null,
         bodyText: String? = null,
         nowMs: Long = System.currentTimeMillis()
-    ): Long {
+    ): Long = serverRetryAfterMillis(retryAfterHeader, rateLimitResetHeader, bodyText, nowMs) ?: 2_000L
+
+
+    /** Returns null when the response gives no usable wait duration. */
+    fun serverRetryAfterMillis(
+        retryAfterHeader: String? = null,
+        rateLimitResetHeader: String? = null,
+        bodyText: String? = null,
+        nowMs: Long = System.currentTimeMillis()
+    ): Long? {
         val nowSec = nowMs / 1000L
 
         // 1. Retry-After header (seconds, RFC-7231 HTTP-Date, or RFC 3339 timestamp)
         val ra = retryAfterHeader?.trim().orEmpty()
         if (ra.isNotEmpty()) {
             ra.toLongOrNull()?.let { secs ->
-                return (secs.coerceIn(1L, 604_800L) * 1000L)
+                if (secs >= 0) return secs.coerceAtMost(604_800L) * 1000L
             }
             runCatching {
                 val targetMs = ZonedDateTime.parse(ra, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli()
-                val diff = (targetMs - nowMs).coerceIn(1_000L, 604_800_000L)
+                val diff = (targetMs - nowMs).coerceIn(0L, 604_800_000L)
                 return diff
             }
             runCatching {
                 val targetMs = OffsetDateTime.parse(ra).toInstant().toEpochMilli()
-                val diff = (targetMs - nowMs).coerceIn(1_000L, 604_800_000L)
+                val diff = (targetMs - nowMs).coerceIn(0L, 604_800_000L)
                 return diff
             }
             runCatching {
                 val targetMs = Instant.parse(ra).toEpochMilli()
-                val diff = (targetMs - nowMs).coerceIn(1_000L, 604_800_000L)
+                val diff = (targetMs - nowMs).coerceIn(0L, 604_800_000L)
                 return diff
             }
         }
@@ -1591,7 +1658,7 @@ object NetworkPolicyEngine {
             }
         }
 
-        return 2_000L
+        return null
     }
 
     fun resetOnNetworkChange() {
@@ -1619,6 +1686,5 @@ object NetworkPolicyEngine {
         imeComposingActive = false
         activeComposerOpenedAtMs = 0L
         pendingInteractiveVerifyFromBackground = false
-        DiscourseSessionBootstrap.reset(clearPluginCache = true)
     }
 }

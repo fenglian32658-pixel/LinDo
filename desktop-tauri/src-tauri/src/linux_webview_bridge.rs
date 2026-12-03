@@ -11,7 +11,6 @@ use url::Url;
 
 const BRIDGE_WINDOW_LABEL: &str = "lindo-bridge-host";
 const BROWSER_WINDOW_LABEL: &str = "lindo-forum-browser";
-const CONNECT_PROBE_LABEL: &str = "lindo-connect-probe";
 const ISOLATED_WORLD_NAME: &str = "lindo_isolated";
 
 const LINUX_ORIGIN_HTML: &str =
@@ -209,7 +208,7 @@ pub fn set_webkit_proxy_port(port: u16) {
     let Some(app) = crate::bridge::global_app_handle() else {
         return;
     };
-    for label in [BRIDGE_WINDOW_LABEL, BROWSER_WINDOW_LABEL, CONNECT_PROBE_LABEL] {
+    for label in [BRIDGE_WINDOW_LABEL, BROWSER_WINDOW_LABEL] {
         if let Some(wv) = app.get_webview_window(label) {
             let _ = wv.with_webview(move |platform_wv| {
                 let inner = platform_wv.inner();
@@ -890,12 +889,7 @@ fn purge_storage_auth_js(wv: &WebviewWindow) {
     );
 }
 
-fn is_cloudflare_domain_cookie_name(name: &str) -> bool {
-    matches!(
-        name,
-        "cf_clearance" | "__cf_bm" | "_cfuvid" | "cf_chl_rc_i" | "cf_chl_rc_ni" | "cf_chl_rc_m"
-    )
-}
+
 
 fn build_host_only_forum_cookie(
     name: String,
@@ -1231,7 +1225,7 @@ pub async fn native_call(
                 .iter()
                 .filter_map(|i| {
                     let name = i.get("name")?.as_str()?;
-                    if name.is_empty() || is_cloudflare_domain_cookie_name(name) {
+                    if !matches!(name, "_t" | "_forum_session") {
                         None
                     } else {
                         Some(name.to_string())
@@ -1258,10 +1252,10 @@ pub async fn native_call(
                 let Some(val) = item.get("value").and_then(|v| v.as_str()) else {
                     continue;
                 };
-                if name.is_empty() || val.is_empty() || is_cloudflare_domain_cookie_name(name) {
+                if val.is_empty() || !matches!(name, "_t" | "_forum_session") {
                     continue;
                 }
-                let persistent = name == "_t" || name == "_rt";
+                let persistent = name == "_t";
                 let ck = build_host_only_forum_cookie(name.to_string(), val.to_string(), persistent);
                 let _ = set_forum_cookie_async(&wv, ck).await;
             }
@@ -1362,59 +1356,6 @@ pub async fn native_call(
             }
             Ok(json!({ "swept": true }))
         }
-        "deleteCfClearance" => {
-            let wv = ensure_bridge_window(&app)?;
-            let mut deleted: Vec<String> = Vec::new();
-            if let Ok(existing) = read_forum_cookies_async(&wv).await {
-                for c in existing {
-                    if c.name == "cf_clearance" {
-                        let val = c.value.clone();
-                        if !val.is_empty() && !deleted.contains(&val) {
-                            deleted.push(val);
-                        }
-                        let _ = delete_forum_cookie_async(&wv, c).await;
-                    }
-                }
-            }
-            Ok(json!({ "deleted": deleted }))
-        }
-        "restoreCfClearance" => {
-            let wv = ensure_bridge_window(&app)?;
-            let val = params
-                .get("value")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            if val.is_empty() {
-                return Ok(json!({ "restored": false }));
-            }
-            if let Ok(existing) = read_forum_cookies_async(&wv).await {
-                if existing
-                    .iter()
-                    .any(|c| c.name == "cf_clearance" && !c.value.is_empty())
-                {
-                    return Ok(json!({ "restored": false, "alreadyPresent": true }));
-                }
-            }
-            let now_secs = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
-            let ck = LinuxForumCookie {
-                name: "cf_clearance".to_string(),
-                value: val,
-                domain: ".linux.do".to_string(),
-                path: "/".to_string(),
-                http_only: true,
-                secure: true,
-                same_site: SameSite::None,
-                expires_unix: Some(now_secs + 12 * 3600),
-                max_age_secs: 12 * 3600,
-            };
-            let _ = set_forum_cookie_async(&wv, ck).await;
-            Ok(json!({ "restored": true }))
-        }
         "clearCookies" | "deleteCookie" => {
             let wv = ensure_bridge_window(&app)?;
             let is_clear_all = method == "clearCookies";
@@ -1432,132 +1373,6 @@ pub async fn native_call(
                 }
             }
             Ok(json!({}))
-        }
-        "fetchConnectHtml" => {
-            let connect_url: Url = "https://connect.linux.do/"
-                .parse()
-                .map_err(|e| format!("Invalid Connect URL: {e}"))?;
-            let mode_pref = app
-                .try_state::<std::sync::Arc<crate::bridge::BridgeEngine>>()
-                .map(|e| e.state.lock().unwrap().preferences.ech_routing_mode.clone())
-                .unwrap_or_else(|| "smart_auto".to_string());
-            crate::ech_desktop::ensure_linux_ech_reconciled(&mode_pref);
-            let cur_port = ACTIVE_PROXY_PORT.load(Ordering::SeqCst);
-
-            let probe = if let Some(existing) = app.get_webview_window(CONNECT_PROBE_LABEL) {
-                let target_str = connect_url.as_str().to_string();
-                let _ = existing.with_webview(move |platform_wv| {
-                    use webkit2gtk::WebViewExt;
-                    let inner = platform_wv.inner();
-                    apply_proxy_and_certs_on_inner(&inner, cur_port);
-                    inner.load_uri(&target_str);
-                });
-                existing
-            } else {
-                let blank_url: Url = "about:blank"
-                    .parse()
-                    .map_err(|e| format!("Invalid blank URL: {e}"))?;
-                let built = configure_forum_webview(
-                    WebviewWindowBuilder::new(&app, CONNECT_PROBE_LABEL, WebviewUrl::External(blank_url)),
-                    &app,
-                    false,
-                )
-                .title("Lindo Connect Probe")
-                .inner_size(960.0, 720.0)
-                .visible(false)
-                .build()
-                .map_err(|e| format!("初始化 Connect 探测窗口失败: {e}"))?;
-                install_linux_webview_hooks(&built, &app, false);
-                let _ = built.navigate(connect_url);
-                built
-            };
-
-            let deadline = Instant::now() + Duration::from_secs(12);
-            let mut extracted = String::new();
-            let mut challenged = false;
-            let mut needs_oauth = false;
-            let mut challenge_ticks = 0u32;
-            let mut oauth_ticks = 0u32;
-            let mut clicked_login = false;
-            let mut clicked_approve = false;
-            while Instant::now() < deadline {
-                tokio::time::sleep(Duration::from_millis(260)).await;
-                let allow_click_login = if clicked_login { "false" } else { "true" };
-                let allow_click_approve = if clicked_approve { "false" } else { "true" };
-                let check_js = format!(
-                    r#"(() => {{
-  const h = (location && location.hostname) || '';
-  const path = (location && location.pathname) || '';
-  const ready = document.readyState === 'complete';
-  const isChallenge = Boolean(document.querySelector('#challenge-running, #challenge-stage, #challenge-form, .cf-turnstile, #turnstile-wrapper, iframe[src*="challenges.cloudflare.com"]')) || /^(Just a moment|请稍候|Attention Required|Security Check)/i.test(document.title || '');
-  const loginEl = h === 'connect.linux.do' ? document.querySelector('a[href*="/login"], a[href*="/oauth"], a[href*="/auth"], a[href*="/oidc"]') : null;
-  const loginForm = h === 'connect.linux.do' ? document.querySelector('form[action*="/login"], form[action*="/oauth"], form[action*="/oidc"]') : null;
-  const approveEl = (h === 'connect.linux.do' || h === 'linux.do' || h === 'www.linux.do') ? document.querySelector('a[href*="/oauth2/approve/"]') : null;
-  const hasDataNodes = h === 'connect.linux.do' && Boolean(document.querySelector('.tl3-ring, .tl3-bar-item, .tl3-quota-card, .tl3-veto-item, .card.empty-state, table'));
-  const hasMarkers = h === 'connect.linux.do' && !isChallenge && ready && hasDataNodes && !loginEl && !loginForm;
-  let autoClickedLogin = false;
-  let autoClickedApprove = false;
-  if ({allow_click_approve} && !isChallenge && ready && approveEl) {{
-    approveEl.click(); autoClickedApprove = true;
-  }} else if ({allow_click_login} && h === 'connect.linux.do' && !isChallenge && !hasMarkers && ready) {{
-    if (loginEl) {{ loginEl.click(); autoClickedLogin = true; }}
-    else if (loginForm && typeof loginForm.submit === 'function') {{ loginForm.submit(); autoClickedLogin = true; }}
-  }}
-  const isForumLogin = (h === 'linux.do' || h === 'www.linux.do') && !isChallenge && ready && path.indexOf('/login') === 0;
-  const isManualOAuth = (h === 'linux.do' || h === 'www.linux.do') && !isChallenge && ready && path.indexOf('/oauth2/') === 0 && !approveEl;
-  return JSON.stringify({{ host: h, isChallenge, isForumLogin, isManualOAuth, autoClickedLogin, autoClickedApprove, hasMarkers, html: hasMarkers && document.documentElement ? document.documentElement.outerHTML : '' }});
-}})()"#
-                );
-                if let Ok(raw) =
-                    eval_single_sync_in_world(&probe, check_js, Some(ISOLATED_WORLD_NAME)).await
-                {
-                    let inner_str = serde_json::from_str::<String>(raw.trim())
-                        .unwrap_or_else(|_| raw.trim().to_string());
-                    if let Ok(v) = serde_json::from_str::<Value>(&inner_str) {
-                        if v.get("autoClickedLogin").and_then(|b| b.as_bool()) == Some(true) {
-                            clicked_login = true;
-                        }
-                        if v.get("autoClickedApprove").and_then(|b| b.as_bool()) == Some(true) {
-                            clicked_approve = true;
-                        }
-                        if v.get("hasMarkers").and_then(|b| b.as_bool()) == Some(true) {
-                            let h = v.get("html").and_then(|s| s.as_str()).unwrap_or("");
-                            if !h.is_empty() {
-                                extracted = h.to_string();
-                                challenged = false;
-                                break;
-                            }
-                        }
-                        if v.get("isForumLogin").and_then(|b| b.as_bool()) == Some(true) {
-                            needs_oauth = true;
-                            break;
-                        }
-                        if v.get("isManualOAuth").and_then(|b| b.as_bool()) == Some(true) {
-                            oauth_ticks += 1;
-                            if oauth_ticks >= 3 {
-                                needs_oauth = true;
-                                break;
-                            }
-                        } else {
-                            oauth_ticks = 0;
-                        }
-                        if v.get("isChallenge").and_then(|b| b.as_bool()) == Some(true) {
-                            challenged = true;
-                            challenge_ticks += 1;
-                            // On Linux WebKitGTK, hidden offscreen webviews pause Turnstile animations after ~2 ticks.
-                            if challenge_ticks >= 3 {
-                                break;
-                            }
-                        } else {
-                            challenge_ticks = 0;
-                        }
-                    }
-                }
-            }
-            if let Ok(blank) = "about:blank".parse::<Url>() {
-                let _ = probe.navigate(blank);
-            }
-            Ok(json!({ "html": extracted, "challenged": challenged && extracted.is_empty(), "needsOAuth": needs_oauth }))
         }
         "setVerifyMask" => Ok(json!({})),
         _ => Err(format!("Unsupported bridge command: {method}")),

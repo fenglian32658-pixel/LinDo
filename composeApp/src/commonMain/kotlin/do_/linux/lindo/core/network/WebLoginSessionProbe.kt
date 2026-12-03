@@ -60,7 +60,7 @@ internal fun webLoginSessionProbeScript(sessionOwner: String): String = """
                 var retry = response.headers.get('Retry-After') || '';
                 var wait = retry.trim() && isFinite(Number(retry)) ? Number(retry)*1000 : Date.parse(retry)-Date.now();
                 if (!isFinite(wait) || wait <= 0) wait=2000;
-                probe.retryAfter=retry || '2'; probe.rateLimitAttempt=probe.attempts;
+                probe.retryAfter=retry; probe.rateLimitAttempt=probe.attempts;
                 probe.nextAt=Date.now()+wait;
                 probe.state=probe.attempts < 2 && wait <= 10000 ? 'waiting' : 'error';
                 return;

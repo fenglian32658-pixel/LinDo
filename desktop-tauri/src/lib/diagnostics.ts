@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { DiagRuntimeSnapshot } from "./types";
 
-export const DESKTOP_APP_VERSION = "1.1.24";
+export const DESKTOP_APP_VERSION = "1.1.25";
 
 export type DiagCategory = "NETWORK" | "AUTH" | "ERROR" | "SYSTEM";
 export type DiagLevel = "INFO" | "WARN" | "ERROR";
@@ -28,7 +28,7 @@ const STORAGE_KEY = "lindo_desktop_diag_v1";
 const MAX_ENTRIES = 600;
 
 const SENSITIVE_PATTERNS: Array<[RegExp, string]> = [
-  [/\b(_t|_forum_session|cf_clearance|__cf_bm|_cfuvid|cf_chl_rc_i|cf_chl_rc_ni)\s*=\s*([^;\r\n"'\s&]+)/gi, "$1=<REDACTED>"],
+  [/\b(_t|_rt|authentication_data|_forum_session|cf_clearance|__cf_bm|_cfuvid|cf_chl_rc_i|cf_chl_rc_ni)\s*=\s*([^;\r\n"'\s&]+)/gi, "$1=<REDACTED>"],
   [/\b(User-Api-Key|X-CSRF-Token|Authorization|Set-Cookie|Cookie)\s*:\s*([^\r\n;]+)/gi, "$1: <REDACTED>"],
   [/\b(Bearer)\s+([A-Za-z0-9._\-+/=]+)/gi, "$1 <REDACTED>"],
   [/(\/session\/otp\/)([^/?#\s"']+)/gi, "$1<REDACTED_OTP>"],
@@ -145,6 +145,7 @@ export function getDiagEntries(category?: DiagCategory | "ALL"): DiagEntry[] {
 }
 
 export function clearDiagEntries(): void {
+  void invoke("clear_startup_log").catch(() => {});
   memoryEntries = [];
   if (persistTimer !== null) {
     clearTimeout(persistTimer);
@@ -209,6 +210,9 @@ export function buildDiagReport(
     ""
   );
 
+  if (snapshot?.startupLog && (!category || category === "ALL" || category === "SYSTEM")) {
+    headerLines.push("Native startup", snapshot.startupLog.trimEnd(), "");
+  }
   const body = entries
     .map((e) => {
       const metaParts: string[] = [];
@@ -249,7 +253,7 @@ export function installGlobalDiagHooks(appVersion: string): void {
     "INFO",
     "SYSTEM",
     "Bootstrap",
-    `Lindo Desktop v${appVersion} 启动就绪`,
+    `Lindo Desktop v${appVersion} 界面启动`,
     `viewport=${window.innerWidth}x${window.innerHeight} dpr=${window.devicePixelRatio || 1} online=${navigator.onLine} platform=${navigator.platform || "unknown"}`
   );
   window.addEventListener("online", () => {

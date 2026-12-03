@@ -4,20 +4,13 @@ use crate::legacy::{
     PendingRsaDiskRecord, PersistedState, SavedAccountEntry, UserProfile,
 };
 use crate::net_policy::{
-    classify_clean_ip_xhr_response, compute_bridge_timeouts, decide_clean_ip_settle_action,
-    effective_force_refresh, evaluate_force_refresh_decision, evaluate_leaving_nonce_guard,
-    evaluate_rotated_xhr_probe, is_logout_exempt_from_session_recovery,
-    is_transient_retryable_status, parse_retry_after_secs, should_hold_post_challenge_confirm_mask,
-    strip_cf_cookies_preserving_session, transient_backoff_ms, AdaptiveTokenBucket, AttemptBudget,
-    BackgroundChallengeTracker, BridgeTimeoutSpec, CallDeadline, Cf429AdaptiveClassifier,
-    Cf429Decision, CfClearanceAuthority, CleanIpProbeResult, CleanIpSettleAction,
-    DiscourseRtBootstrapState, ForceRefreshOutcomeDecision, PriorityGate, RequestPriority,
-    RotatedXhrProbeOutcome, SlidingWindowPacer, VerificationTimeline, VerifyCoordinator,
-    VerifyFlightGuard, VerifyJoin, VerifyOutcome, VerifyPresentation, VerifyTicketOutcome,
-    VERIFY_PILL_DELAY_MS, VERIFY_TYPING_QUIET_GUARD_MS,
+    compute_bridge_timeouts, is_logout_exempt_from_session_recovery, is_transient_retryable_status, parse_retry_after_secs,
+    transient_backoff_ms, AdaptiveTokenBucket, AttemptBudget, BackgroundChallengeTracker,
+    BridgeTimeoutSpec, CallDeadline, Cf429AdaptiveClassifier, CfClearanceAuthority,
+    PriorityGate, RequestPriority, SlidingWindowPacer, VerificationTimeline,
+    VerifyCoordinator, VerifyPresentation, VERIFY_TYPING_QUIET_GUARD_MS,
 };
-use crate::forum_recovery::{retry_forum_read, ForumReadTarget, ReadResult};
-use crate::net_policy::PendingForumConnection;
+use crate::forum_recovery::{ForumReadTarget, ReadResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -27,7 +20,7 @@ use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 #[cfg(target_os = "macos")]
 use std::sync::atomic::AtomicI64;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Listener, Manager};
@@ -366,32 +359,6 @@ pub(crate) const DESKTOP_HTTP_BRIDGE_TEMPLATE_JS: &str = r#"(() => new Promise((
             if (write && !isOtp && !cfHeader && (r.status === 403 || r.status === 422) && /csrf|authenticity token/i.test(bodyText)) {
                 window.__lindoCsrf = null;
                 window.__lindoIgnoreDomCsrf = true;
-                if (deadlineMs - Date.now() > 1500) {
-                    phase = 'csrf_retry';
-                    const fc2 = await fetchFreshCsrf(true);
-                    if (fc2.token && deadlineMs - Date.now() > 1000) {
-                        csrfRefreshed = true;
-                        c.headers['X-CSRF-Token'] = fc2.token;
-                        phase = 'write_retry';
-                        const retrySig = makeScopedSignal(retryTimeoutMs);
-                        try {
-                            r = await fetch(c.url, {
-                                method: c.method,
-                                headers: c.headers,
-                                credentials: 'include',
-                                referrer: reqReferrer,
-                                referrerPolicy: 'strict-origin-when-cross-origin',
-                                cache: 'no-store',
-                                body: c.form ? new URLSearchParams(c.form) : undefined,
-                                signal: retrySig.ctrl.signal
-                            });
-                            bodyText = await r.text();
-                            cfHeader = r.headers.get('cf-mitigated');
-                        } finally {
-                            retrySig.cleanup();
-                        }
-                    }
-                }
             }
 
             return finish({
@@ -739,6 +706,7 @@ pub struct SiteHttpDiag {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiagRuntimeSnapshot {
+    pub startup_log: String,
     pub os: String,
     pub arch: String,
     pub bridge_ua: String,
@@ -788,6 +756,31 @@ pub struct SiteHttpResponse {
     pub diag: Option<SiteHttpDiag>,
 }
 
+// A missing duration is meaningful: keep the 429 and let the user decide when to retry.
+fn server_wait_ms(response: &Value, now_secs: i64) -> Option<u64> {
+    if response.get("status").and_then(Value::as_u64) != Some(429) {
+        return None;
+    }
+    let body = response["body"].as_str().unwrap_or("");
+    let body = if body.trim_start().starts_with('<') { "" } else { body };
+    parse_retry_after_secs(
+        response["retryAfter"].as_str(),
+        response["rateLimitReset"].as_str(),
+        body,
+        now_secs,
+    ).filter(|secs| *secs > 0).map(|secs| secs.min(604_800) * 1_000)
+}
+
+fn login_preflight_needs_verification(status: u16, challenged: bool) -> Result<bool, &'static str> {
+    match (status, challenged) {
+        (429, _) => Err("站点请求较频繁，请稍后再试"),
+        (_, true) => Ok(true),
+        (200..=299, false) => Ok(false),
+        (0, false) => Err("连接站点失败，请检查网络后重试"),
+        _ => Err("站点暂时无法准备登录会话，请稍后再试"),
+    }
+}
+
 impl SiteHttpResponse {
     #[allow(dead_code)]
     fn cooldown(remaining_ms: u64) -> Self {
@@ -832,8 +825,6 @@ pub struct BridgeEngine {
     cf_authority: StdMutex<CfClearanceAuthority>,
     cf_429_classifier: StdMutex<Cf429AdaptiveClassifier>,
     bg_challenge_tracker: StdMutex<BackgroundChallengeTracker>,
-    rt_bootstrap: StdMutex<DiscourseRtBootstrapState>,
-    rt_bootstrap_lock: Mutex<()>,
     media_cache: StdMutex<MediaCacheState>,
     media_inflight: StdMutex<HashMap<String, Arc<Notify>>>,
     verify_event_notify: Notify,
@@ -1066,7 +1057,33 @@ pub fn parse_qr_login_uri(raw: &str, now_ms: u64) -> Result<QrLoginPayload, Stri
     })
 }
 
+/// In-memory observations from the WebView cookie store at the reply URL.
+#[derive(Clone)]
+struct ReplySessionSnapshot {
+    window: String,
+    generation: u64,
+    cookies: Option<HashMap<String, Vec<Vec<u8>>>>,
+}
+
+fn reply_cookie_digests(result: &Value) -> Option<HashMap<String, Vec<Vec<u8>>>> {
+    use sha2::{Digest, Sha256};
+    let mut digests: HashMap<String, Vec<Vec<u8>>> = HashMap::new();
+    for c in result["cookies"].as_array()? {
+        let Some(name) = c["name"].as_str() else { continue; };
+        if !matches!(name, "_t" | "_forum_session" | "_rt" | "cf_clearance") { continue; }
+        let domain = c["domain"].as_str().unwrap_or("linux.do").trim_start_matches('.');
+        let path = c["path"].as_str().unwrap_or("/");
+        if domain != "linux.do" || !(path == "/" || path == "/posts.json") { continue; }
+        if let Some(value) = c["value"].as_str().filter(|v| !v.is_empty()) {
+            digests.entry(name.to_owned()).or_default().push(Sha256::digest(value.as_bytes()).to_vec());
+        }
+    }
+    for values in digests.values_mut() { values.sort(); }
+    Some(digests)
+}
+
 struct BridgeRuntime {
+    last_user_window: Option<ReplySessionSnapshot>,
     initialized: bool,
     origin_ready: bool,
     bootstrap_challenged: bool,
@@ -1149,6 +1166,7 @@ impl BridgeEngine {
             nav_nonce_seq: AtomicU64::new(1),
             warmup_spawned: AtomicBool::new(false),
             inner: StdMutex::new(BridgeRuntime {
+                last_user_window: None,
                 initialized: false,
                 origin_ready: false,
                 bootstrap_challenged: false,
@@ -1179,8 +1197,6 @@ impl BridgeEngine {
             cf_authority: StdMutex::new(CfClearanceAuthority::default()),
             cf_429_classifier: StdMutex::new(Cf429AdaptiveClassifier::default()),
             bg_challenge_tracker: StdMutex::new(BackgroundChallengeTracker::default()),
-            rt_bootstrap: StdMutex::new(DiscourseRtBootstrapState::default()),
-            rt_bootstrap_lock: Mutex::new(()),
             media_cache: StdMutex::new(MediaCacheState::default()),
             media_inflight: StdMutex::new(HashMap::new()),
             verify_event_notify: Notify::new(),
@@ -1422,15 +1438,7 @@ impl BridgeEngine {
             && has_pending_interactive
             && !is_verifying
         {
-            if let Some(eng) = app.try_state::<Arc<BridgeEngine>>() {
-                let eng_clone = Arc::clone(&eng);
-                let app_clone = app.clone();
-                tauri::async_runtime::spawn(async move {
-                    let _ = eng_clone
-                        .trigger_proactive_cf_check(&app_clone, "deferred_interactive")
-                        .await;
-                });
-            }
+            let _ = app.emit("lindo://cf-attention-needed", true);
         }
     }
 
@@ -1521,69 +1529,6 @@ impl BridgeEngine {
         Self::looks_like_challenge(raw_body)
     }
 
-    async fn purge_cf_clearance_for_reverify(&self) -> Vec<String> {
-        self.purge_cf_clearance_with_options(true).await
-    }
-
-    async fn purge_cf_clearance_with_options(&self, mark_challenged: bool) -> Vec<String> {
-        let deleted: Vec<String> = native_call("deleteCfClearance", json!({}), 6)
-            .await
-            .ok()
-            .and_then(|v| {
-                v.get("deleted")?.as_array().map(|arr| {
-                    arr.iter()
-                        .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
-                        .filter(|s| !s.is_empty())
-                        .collect()
-                })
-            })
-            .unwrap_or_default();
-        {
-            let mut auth = self.cf_authority.lock().unwrap();
-            if mark_challenged {
-                for val in &deleted {
-                    auth.note_challenged(Some(val));
-                }
-            } else {
-                // Single-shot manual `force_refresh` on a healthy ticket clears incumbent without
-                // falsely poisoning `last_challenged` if the user cancels or passes via clean IP.
-                auth.incumbent = None;
-                auth.updated_at_ms = 0;
-            }
-        }
-        // Also strip any purged/stale cf_clearance & __cf_bm from persisted `raw_cookies`
-        // while strictly preserving `_t` and `_forum_session` login cookies!
-        {
-            let mut st = self.state.lock().unwrap();
-            let joined = strip_cf_cookies_preserving_session(&st.raw_cookies);
-            if st.raw_cookies != joined || st.cf_clearance_updated_at_ms != 0 {
-                st.raw_cookies = joined;
-                st.cf_clearance_updated_at_ms = 0;
-                save_state(&st);
-            }
-        }
-        deleted
-    }
-
-    async fn restore_unchallenged_backup_cf_clearance(
-        &self,
-        backup_cf: Option<&str>,
-        backup_was_challenged: bool,
-    ) {
-        let Some(clean) = backup_cf.map(|s| s.trim()).filter(|s| !s.is_empty()) else {
-            return;
-        };
-        if backup_was_challenged || self.cf_authority.lock().unwrap().is_challenged(clean) {
-            return;
-        }
-        let _ = native_call("restoreCfClearance", json!({ "value": clean }), 6).await;
-        self.cf_authority
-            .lock()
-            .unwrap()
-            .confirm_healthy(clean, now_epoch_ms());
-        let _ = self.sync_cookies_from_webkit_verified(false, false).await;
-    }
-
     fn current_csrf_owner(&self) -> String {
         self.state
             .lock()
@@ -1608,341 +1553,6 @@ impl BridgeEngine {
                     None
                 }
             })
-    }
-
-    async fn apply_verified_csrf_to_bridge(&self, csrf: &str) {
-        let clean = csrf.trim();
-        if clean.is_empty() {
-            return;
-        }
-        let owner = self.current_csrf_owner();
-        {
-            let mut rt = self.inner.lock().unwrap();
-            rt.pending_verified_csrf = Some((owner.clone(), clean.to_string()));
-        }
-        let js = format!(
-            "(() => {{ try {{ window.__lindoCsrfOwner = {owner_json}; window.__lindoCsrf = {csrf_json}; window.__lindoIgnoreDomCsrf = false; window.__lindoCsrfCooldownUntil = 0; window.__lindoCsrfPromise = null; }} catch (_) {{}} return true; }})()",
-            owner_json = json!(owner),
-            csrf_json = json!(clean)
-        );
-        let _ = native_call("evaluate", json!({ "script": js }), 4).await;
-    }
-
-    async fn ensure_rt_cookie_for_write(&self, force: bool) {
-        let (is_logged_in, app_token) = {
-            let st = self.state.lock().unwrap();
-            let tok = Self::parse_cookie_map(&st.raw_cookies)
-                .remove("_t")
-                .filter(|v| !v.is_empty() && v != "demo_session_token");
-            (st.current_user.is_some(), tok)
-        };
-        if !is_logged_in || app_token.is_none() {
-            return;
-        }
-        if !force && self.inner.lock().unwrap().has_browser_rt_cookie {
-            return;
-        }
-        let _rt_guard = self.rt_bootstrap_lock.lock().await;
-        if self.inner.lock().unwrap().verifying {
-            return;
-        }
-        let has_rt_now = native_call("cookies", json!({}), 6)
-            .await
-            .ok()
-            .and_then(|v| {
-                v.get("cookies")?.as_array().map(|arr| {
-                    arr.iter().any(|item| {
-                        item.get("name").and_then(|n| n.as_str()) == Some("_rt")
-                            && !item
-                                .get("value")
-                                .and_then(|val| val.as_str())
-                                .unwrap_or("")
-                                .is_empty()
-                    })
-                })
-            })
-            .unwrap_or(false);
-        self.inner.lock().unwrap().has_browser_rt_cookie = has_rt_now;
-        let now_ms = now_epoch_ms();
-        let (should_run, last_plugin_url, fresh_plugin) = {
-            let mut boot = self.rt_bootstrap.lock().unwrap();
-            let run = boot.should_run(now_ms, is_logged_in, app_token.as_deref(), has_rt_now, force);
-            let url = if boot.force_fresh_plugin {
-                String::new()
-            } else {
-                boot.last_matched_plugin_url.clone().unwrap_or_default()
-            };
-            (run, url, boot.force_fresh_plugin)
-        };
-        if !should_run {
-            return;
-        }
-        if self.ensure_ready(false).await.is_err() {
-            return;
-        }
-        let cfg_json = json!({
-            "baseUrl": "https://linux.do",
-            "lastPluginUrl": last_plugin_url,
-            "freshPlugin": fresh_plugin,
-        });
-        let script = format!(
-            r#"(async () => {{
-                const cfg = {cfg};
-                const appBaseUrl = cfg.baseUrl || 'https://linux.do';
-                function isCfChallengeResponse(response, text) {{
-                    const status = response ? response.status : 0;
-                    if (status !== 403 && status !== 429 && status !== 503) return false;
-                    const cfMitigated = ((response.headers && response.headers.get('cf-mitigated')) || '').trim().toLowerCase();
-                    if (cfMitigated.indexOf('challenge') >= 0) return true;
-                    const ct = ((response.headers && response.headers.get('content-type')) || '').toLowerCase();
-                    if (ct && ct.indexOf('text/html') < 0) return false;
-                    const body = String(text || '');
-                    return body.indexOf('cf_chl_opt') >= 0 ||
-                        (body.indexOf('challenge-platform') >= 0 && body.indexOf('cloudflare') >= 0) ||
-                        (body.indexOf('Just a moment') >= 0 && (body.indexOf('cloudflare') >= 0 || body.indexOf('cf-challenge') >= 0));
-                }}
-                function createHttpError(message, response, text) {{
-                    const err = new Error(message);
-                    err.status = response ? response.status : null;
-                    err.cfBlocked = isCfChallengeResponse(response, text);
-                    return err;
-                }}
-                async function readCsrfToken(forceRefresh) {{
-                    if (!forceRefresh && typeof window.__lindoCsrf === 'string' && window.__lindoCsrf.length > 0) {{
-                        return window.__lindoCsrf;
-                    }}
-                    try {{
-                        const r = await fetch('/session/csrf.json', {{
-                            method: 'GET',
-                            credentials: 'include',
-                            cache: 'no-store',
-                            referrer: 'https://linux.do/',
-                            headers: {{ 'Accept': 'application/json', 'X-Requested-With': 'XMLHttpRequest' }},
-                            signal: AbortSignal.timeout(5000)
-                        }});
-                        const text = await r.text();
-                        if (!r.ok) {{
-                            if (isCfChallengeResponse(r, text)) throw createHttpError('csrf -> ' + r.status, r, text);
-                            return null;
-                        }}
-                        const j = JSON.parse(text || '{{}}');
-                        const tok = j && j.csrf ? String(j.csrf) : null;
-                        if (tok) {{
-                            window.__lindoCsrf = tok;
-                            window.__lindoCsrfCooldownUntil = 0;
-                        }}
-                        return tok;
-                    }} catch (e) {{
-                        if (e && e.cfBlocked) throw e;
-                        return null;
-                    }}
-                }}
-                async function postForm(url, data) {{
-                    const params = new URLSearchParams();
-                    Object.keys(data || {{}}).forEach((k) => params.append(k, data[k] == null ? '' : String(data[k])));
-                    let csrf = await readCsrfToken(false);
-                    for (let attempt = 0; attempt < 2; attempt++) {{
-                        const headers = {{
-                            'Accept': 'application/json, text/javascript, */*; q=0.01',
-                            'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
-                            'X-Requested-With': 'XMLHttpRequest'
-                        }};
-                        if (csrf) headers['X-CSRF-Token'] = csrf;
-                        const r = await fetch(url, {{
-                            method: 'POST',
-                            credentials: 'include',
-                            cache: 'no-store',
-                            referrer: 'https://linux.do/',
-                            headers,
-                            body: params.toString(),
-                            signal: AbortSignal.timeout(6000)
-                        }});
-                        const text = await r.text();
-                        if (r.ok && !isCfChallengeResponse(r, text)) return {{ ok: true, status: r.status, csrf: csrf || '' }};
-                        if (attempt === 0 && !isCfChallengeResponse(r, text) && (r.status === 403 || r.status === 422) && /csrf|authenticity/i.test(text)) {{
-                            window.__lindoCsrf = null;
-                            csrf = await readCsrfToken(true);
-                            if (csrf) continue;
-                        }}
-                        throw createHttpError('POST ' + url + ' -> ' + r.status, r, text);
-                    }}
-                    throw new Error('exhausted');
-                }}
-                function normalizeAssetUrl(raw) {{
-                    if (!raw) return null;
-                    try {{ return new URL(String(raw).replace(/&amp;/g, '&'), appBaseUrl + '/').toString(); }} catch (_) {{ return null; }}
-                }}
-                function isPluginChunkUrl(url) {{ return url.indexOf('_chunk.') >= 0 || url.indexOf('_chunk-') >= 0; }}
-                function extractCandidatesFromHtml(html) {{
-                    const nonOfficial = [], other = [], fallback = [], seen = new Set();
-                    const push = (b, raw) => {{ const u = normalizeAssetUrl(raw); if (u && !seen.has(u)) {{ seen.add(u); b.push(u); }} }};
-                    const tagRe = /<(?:script|link)\b[^>]*>/gi;
-                    const urlAttrRe = /\b(?:src|href)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/i;
-                    const nonOffRe = /\bdata-official\s*=\s*(?:"false"|'false'|false\b)/i;
-                    let tm;
-                    while ((tm = tagRe.exec(html)) !== null) {{
-                        const tag = tm[0];
-                        if (tag.indexOf('/plugins/') < 0) continue;
-                        const am = urlAttrRe.exec(tag);
-                        if (!am) continue;
-                        const raw = am[1] || am[2] || am[3] || '';
-                        if (raw.indexOf('/assets/') < 0 || raw.indexOf('.js') < 0) continue;
-                        if (!isPluginChunkUrl(raw) && nonOffRe.test(tag)) push(nonOfficial, raw);
-                        else if (!isPluginChunkUrl(raw)) push(other, raw);
-                        else push(fallback, raw);
-                    }}
-                    const assetRe = /(https?:\/\/[^"'\s<>]+\/assets\/[^"'\s<>]*plugins\/[^"'\s<>]+?\.js(?:\?[^"'\s<>]*)?|\/assets\/[^"'\s<>]*plugins\/[^"'\s<>]+?\.js(?:\?[^"'\s<>]*)?)/g;
-                    let m;
-                    while ((m = assetRe.exec(html)) !== null) push(isPluginChunkUrl(m[1]) ? fallback : other, m[1]);
-                    return nonOfficial.concat(other, fallback);
-                }}
-                function isFingerprintPluginSource(src) {{
-                    return src.indexOf('initializers/fingerprint') >= 0 && src.indexOf('visitor_id') >= 0 &&
-                        (src.indexOf('Fingerprint') >= 0 || src.indexOf('visitorId') >= 0);
-                }}
-                async function probePluginUrl(url, fresh, signal) {{
-                    const opts = {{
-                        method: 'GET',
-                        credentials: 'omit',
-                        referrer: 'https://linux.do/',
-                        cache: (!fresh || /\.digested\.js(?:[?#]|$)/.test(url)) ? 'force-cache' : 'no-cache'
-                    }};
-                    if (signal) opts.signal = signal;
-                    try {{
-                        const r = await fetch(url, opts);
-                        if (r && r.ok) {{
-                            const src = await r.text();
-                            if (src && isFingerprintPluginSource(src)) return {{ url, source: src }};
-                        }}
-                    }} catch (_) {{}}
-                    try {{
-                        const p = new URL(url, appBaseUrl + '/');
-                        if (p.origin !== appBaseUrl && p.pathname.indexOf('/assets/') === 0) {{
-                            const r2 = await fetch(appBaseUrl + p.pathname + (p.search || ''), opts);
-                            if (r2 && r2.ok) {{
-                                const src2 = await r2.text();
-                                if (src2 && isFingerprintPluginSource(src2)) return {{ url, source: src2 }};
-                            }}
-                        }}
-                    }} catch (_) {{}}
-                    return null;
-                }}
-                function extractFingerprintRunner(source) {{
-                    const ep = source.match(/[A-Za-z_$][\w$]*\(\s*["']([^"']+)["']\s*,\s*\{{\s*type\s*:\s*["']POST["']\s*,\s*data\s*:\s*\{{\s*visitor_id\s*:/);
-                    if (!ep) throw new Error('endpoint_not_found');
-                    const esRe = /Object\.defineProperty\(\s*([A-Za-z_$][\w$]*)\s*,\s*["']__esModule["']\s*,\s*\{{\s*value\s*:\s*(?:!0|true)\s*\}}\s*\)\s*,\s*\1\s*\}}/g;
-                    let em, fp = null;
-                    while ((em = esRe.exec(source)) !== null) {{
-                        const param = em[1];
-                        const endIdx = em.index + em[0].length;
-                        if (!/^\s*\)?\s*\(\s*\{{\s*\}}\s*\)/.test(source.slice(endIdx, endIdx + 16))) continue;
-                        const prefix = source.slice(0, em.index);
-                        const startRe = new RegExp('function\\s*\\(\\s*' + param.replace(/\$/g, '\\$') + '\\s*\\)\\s*\\{{', 'g');
-                        const starts = [];
-                        let sm;
-                        while ((sm = startRe.exec(prefix)) !== null) starts.push(sm.index);
-                        for (let i = starts.length - 1; i >= 0; i--) {{
-                            const cand = source.slice(starts[i], endIdx);
-                            if (cand.indexOf('visitorId') < 0 || cand.indexOf('components') < 0) continue;
-                            try {{
-                                const fn = (0, eval)('(' + cand + ')');
-                                if (typeof fn !== 'function') continue;
-                                const exp = {{}};
-                                const ret = fn(exp);
-                                const inst = (ret && typeof ret.load === 'function') ? ret : exp;
-                                if (inst && typeof inst.load === 'function') {{ fp = inst; break; }}
-                            }} catch (_) {{}}
-                        }}
-                        if (fp) break;
-                    }}
-                    if (!fp) throw new Error('engine_not_found');
-                    return {{ endpoint: ep[1], fingerprint: fp }};
-                }}
-                try {{
-                    if (!location || location.origin !== appBaseUrl) return {{ ok: false, phase: 'origin' }};
-                    const fresh = cfg.freshPlugin === true;
-                    const lastUrl = (typeof cfg.lastPluginUrl === 'string' && cfg.lastPluginUrl.length > 0) ? cfg.lastPluginUrl : null;
-                    let plugin = null;
-                    if (!fresh && lastUrl) plugin = await probePluginUrl(lastUrl, false, null);
-                    if (!plugin) {{
-                        const hr = await fetch('/?__lindo_session_bootstrap=' + Date.now(), {{
-                            method: 'GET', credentials: 'include', cache: 'no-store', referrer: 'https://linux.do/',
-                            headers: {{ 'Accept': 'text/html,*/*' }}, signal: AbortSignal.timeout(6000)
-                        }});
-                        const html = await hr.text();
-                        if (!hr.ok || isCfChallengeResponse(hr, html)) throw createHttpError('home -> ' + hr.status, hr, html);
-                        const mm = html.match(/<meta\b[^>]*name=["']csrf-token["'][^>]*content=["']([^"']+)["']/i) ||
-                            html.match(/<meta\b[^>]*content=["']([^"']+)["'][^>]*name=["']csrf-token["']/i);
-                        if (mm && mm[1]) {{ window.__lindoCsrf = mm[1]; window.__lindoCsrfCooldownUntil = 0; }}
-                        const cands = extractCandidatesFromHtml(html).filter((u) => fresh || !lastUrl || u !== lastUrl);
-                        const ac = typeof AbortController === 'function' ? new AbortController() : null;
-                        let idx = 0;
-                        await Promise.all(Array.from({{ length: Math.min(3, cands.length) }}, async () => {{
-                            while (!plugin) {{
-                                const cur = idx++;
-                                if (cur >= cands.length) return;
-                                const hit = await probePluginUrl(cands[cur], fresh, ac ? ac.signal : null);
-                                if (hit && !plugin) {{ plugin = hit; try {{ if (ac) ac.abort(); }} catch (_) {{}} return; }}
-                            }}
-                        }}));
-                    }}
-                    if (!plugin) return {{ ok: false, phase: 'discover' }};
-                    const runner = extractFingerprintRunner(plugin.source);
-                    const agent = await runner.fingerprint.load();
-                    const fpRes = await agent.get();
-                    const data = {{}};
-                    Object.keys(fpRes.components || {{}}).forEach((k) => {{ data[k] = fpRes.components[k] && fpRes.components[k].value; }});
-                    const post = await postForm(runner.endpoint, {{
-                        visitor_id: fpRes.visitorId,
-                        version: fpRes.version,
-                        data: JSON.stringify(data)
-                    }});
-                    return {{ ok: post && post.ok === true, phase: 'post', plugin: plugin.url, status: post && post.status, csrf: post && post.csrf }};
-                }} catch (e) {{
-                    return {{ ok: false, phase: 'exception', status: (e && typeof e.status === 'number') ? e.status : null }};
-                }}
-            }})()"#,
-            cfg = cfg_json
-        );
-        let eval_res = {
-            let _nav = self.nav_lock.read().await;
-            native_call("evaluate", json!({ "script": script }), 12).await
-        };
-        let finish_ms = now_epoch_ms();
-        match eval_res {
-            Ok(val) => {
-                let ok = val.get("ok").and_then(|b| b.as_bool()) == Some(true);
-                let status = val.get("status").and_then(|n| n.as_u64()).map(|n| n as u16);
-                let phase = val.get("phase").and_then(|s| s.as_str());
-                let plugin = val.get("plugin").and_then(|s| s.as_str());
-                let csrf = val.get("csrf").and_then(|s| s.as_str()).unwrap_or("");
-                self.rt_bootstrap.lock().unwrap().record_outcome(
-                    ok,
-                    status,
-                    phase,
-                    plugin,
-                    app_token.as_deref(),
-                    finish_ms,
-                );
-                if ok {
-                    self.inner.lock().unwrap().has_browser_rt_cookie = true;
-                    if !csrf.is_empty() {
-                        self.apply_verified_csrf_to_bridge(csrf).await;
-                    }
-                    let _ = self.sync_cookies_from_webkit_verified(false, false).await;
-                }
-            }
-            Err(_) => {
-                self.rt_bootstrap.lock().unwrap().record_outcome(
-                    false,
-                    None,
-                    Some("ipc"),
-                    None,
-                    app_token.as_deref(),
-                    finish_ms,
-                );
-            }
-        }
     }
 
     fn is_unauthenticated_response(status: u16, body: &str) -> bool {
@@ -1981,27 +1591,18 @@ impl BridgeEngine {
         out
     }
 
-    async fn browser_cf_clearances(&self) -> Vec<String> {
-        let Ok(current) = native_call("cookies", json!({}), 6).await else {
-            return Vec::new();
-        };
-        current
-            .get("cookies")
-            .and_then(|c| c.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|item| {
-                        if item.get("name")?.as_str()? == "cf_clearance" {
-                            let val = item.get("value")?.as_str()?.trim().to_string();
-                            if !val.is_empty() {
-                                return Some(val);
-                            }
-                        }
-                        None
-                    })
-                    .collect()
+    fn account_cookies_to_restore(saved: &HashMap<String, String>, has_forum_session: bool) -> Vec<Value> {
+        // Runtime cookies belong to the browser profile that received them.
+        ["_t", "_forum_session"].into_iter()
+            .filter(|name| *name != "_forum_session" || !has_forum_session)
+            .filter_map(|name| {
+                let value = saved.get(name)?;
+                if value.is_empty() || value == "demo_session_token" {
+                    return None;
+                }
+                Some(json!({ "name": name, "value": value }))
             })
-            .unwrap_or_default()
+            .collect()
     }
 
     fn current_is_dark(&self) -> bool {
@@ -2009,40 +1610,6 @@ impl BridgeEngine {
             .lock()
             .map(|st| st.preferences.appearance != "light")
             .unwrap_or(true)
-    }
-
-    fn emit_net_health_diag(&self, app: &AppHandle, level: &str, trigger: &str, extra: Option<&str>) {
-        let snap = self.diag_runtime_snapshot();
-        let (inflight, waiters) = self.priority_gate.stats();
-        let mut detail = format!(
-            "trigger={trigger}\nua={}\nverify: round={} active={} fails={} cooldownMs={} ineffective={} | pacer={:.2}/s gate={inflight}/{waiters} gen={}\ncookies: _t={} _forum_session={} cf_clearance={} cfAgeSec={:?} | rlRemainMs={} fgChalMs={} bgChalMs={}",
-            if snap.bridge_ua.is_empty() { "unknown" } else { snap.bridge_ua.as_str() },
-            snap.verify_round,
-            snap.verifying,
-            snap.verify_consecutive_failures,
-            snap.verify_cooldown_remain_ms,
-            snap.verify_ineffective_breaker,
-            snap.pacer_rate_per_sec,
-            snap.session_generation,
-            snap.has_cookie_t,
-            snap.has_forum_session,
-            snap.has_cf_clearance,
-            snap.cf_clearance_age_secs,
-            snap.rate_limit_remain_ms,
-            snap.fg_challenge_remain_ms,
-            snap.bg_challenge_remain_ms,
-        );
-        if let Some(ex) = extra.filter(|s| !s.trim().is_empty()) {
-            detail.push('\n');
-            detail.push_str(ex);
-        }
-        let summary = match trigger {
-            "cf_challenge_detected" => "命中站点安全验证，已记录当前网络健康快照",
-            "ineffective_clearance_breaker" => "安全确认已通过但重放仍被拦截，已启动 60 秒熔断冷却",
-            "verify_cooldown_active" => "安全确认处于自动冷却期，已阻止重复弹窗",
-            _ => "网络与验证健康快照",
-        };
-        emit_diag(app, level, "NETWORK", "NetHealth", summary, Some(&detail));
     }
 
     fn next_nav_nonce(&self) -> String {
@@ -2277,18 +1844,8 @@ impl BridgeEngine {
         .await
         .unwrap_or(Value::Null);
         let result = read.target.classify(&reply);
-        if reply["status"] == 429 && result != ReadResult::Challenge {
-            let secs = parse_retry_after_secs(
-                reply["retryAfter"].as_str(),
-                reply["rateLimitReset"].as_str(),
-                reply["body"].as_str().unwrap_or(""),
-                (now_epoch_ms() / 1000) as i64,
-            )
-            .unwrap_or(3);
-            self.inner
-                .lock()
-                .unwrap()
-                .extend_rate_limit(Instant::now(), Duration::from_secs(secs.clamp(1, 604800)));
+        if let Some(ms) = server_wait_ms(&reply, (now_epoch_ms() / 1000) as i64) {
+            self.inner.lock().unwrap().extend_rate_limit(Instant::now(), Duration::from_millis(ms));
         }
         let detail = json!({ "round": timeline.round, "resource": read.target.label(),
             "originalRequest": read.session_generation.is_some(), "result": format!("{result:?}"),
@@ -2303,1648 +1860,6 @@ impl BridgeEngine {
             Some(&detail.to_string()),
         );
         (result, reply)
-    }
-
-    /// Only an explicit retry can show this page. The site's normal topic/feed UI owns the
-    /// interaction. Closing the panel returns to the pending state without another request.
-    async fn show_forum_confirmation(
-        &self,
-        app: &AppHandle,
-        timeline: &VerificationTimeline,
-        target: &ForumReadTarget,
-        is_dark: bool,
-    ) -> bool {
-        let nonce = self.next_nav_nonce();
-        self.stamp_leaving_nonce(&nonce).await;
-        if native_call("navigate", json!({ "url": target.page_url().as_str() }), 8)
-            .await
-            .is_err()
-            || native_call(
-                "show",
-                json!({ "dark": is_dark, "login": false, "forumConnection": true }),
-                8,
-            )
-            .await
-            .is_err()
-        {
-            return false;
-        }
-        timeline.log(app, "INFO", "用户已打开论坛页面完成确认");
-        let script = format!(
-            r#"(() => {{
-            if (location.origin !== 'https://linux.do' || window.__lindoLeavingNonce === {}
-                || document.readyState === 'loading' || location.pathname.startsWith('/challenge')) return false;
-            return !!document.querySelector('#data-preloaded, header.d-header, #main-outlet')
-                && !document.querySelector('#challenge-running, #challenge-stage, #challenge-form');
-        }})()"#,
-            json!(nonce)
-        );
-        let deadline = Instant::now() + Duration::from_secs(180);
-        let ready = loop {
-            let status = native_call("status", json!({}), 4).await;
-            if status.as_ref().ok().and_then(|v| v["cancelled"].as_bool()) != Some(false)
-                || Instant::now() >= deadline
-            {
-                break false;
-            }
-            if native_call("evaluate", json!({ "isolated": true, "script": script }), 4)
-                .await
-                .ok()
-                .and_then(|v| v.as_bool())
-                == Some(true)
-            {
-                break true;
-            }
-            tokio::time::sleep(Duration::from_millis(350)).await;
-        };
-        let _ = native_call("hide", json!({}), 5).await;
-        timeline.log(
-            app,
-            "INFO",
-            if ready {
-                "论坛确认窗口已关闭，重试原读取"
-            } else {
-                "已退出论坛确认，保留重试入口"
-            },
-        );
-        ready
-    }
-
-    /// Proactive Cloudflare precheck for cold-start, near-expiry, route changes, and background challenges:
-    /// - When main window is visible and user is not in `ComposerModal`, runs `VerifyPresentation::Proactive`:
-    ///   0 UI if browser auto-passes; promotes straight to native panel once `native_interactive` or rendered widget >= 3.5s
-    ///   is confirmed (unless in 180s dismiss snooze or typing in `ComposerModal`).
-    /// - When main window is hidden/minimized or user is typing in `ComposerModal`, runs `VerifyPresentation::Silent`
-    ///   so invisible JS still auto-heals with 0 UI while interactive challenges defer focus-stealing and surface PC's existing prompt.
-    pub(crate) async fn trigger_proactive_cf_check(
-        &self,
-        app: &AppHandle,
-        reason: &str,
-    ) -> VerifyOutcome {
-        let has_user = self
-            .state
-            .lock()
-            .map(|st| st.current_user.is_some())
-            .unwrap_or(false);
-        let visible = self.is_main_window_visible(app);
-        let (composer_open, _) = self.ui_typing_guard_state(now_epoch_ms());
-        let pres = resolve_proactive_cf_presentation(reason, has_user, visible, composer_open);
-        let is_dark = self.current_is_dark();
-        // The coordinator owns the shield for the whole round, including its followers.
-        // A failed reconnect alone gives the user nothing to verify.
-        self.coordinate_cf_verification_ext(app, pres, is_dark, false, false)
-            .await
-    }
-
-    /// Unified single-flight Cloudflare verification coordinator:
-    /// - Coalesces all concurrent callers into ONE active `/challenge` round via `tokio::sync::watch`.
-    /// - Monotonically escalates presentation (`Silent -> Proactive -> Blocking -> Manual`) mid-flight without reloading `/challenge`.
-    /// - Enforces round-deduplicated failure cooldown (3 failed rounds -> 30s), 180s user-dismiss snooze, and 2-step 60s circuit breaker.
-    /// - Explicit `Manual` clicks always bypass auto-cooldowns (and self-heal dirty channels when needed).
-    pub async fn coordinate_cf_verification(
-        &self,
-        app: &AppHandle,
-        requested: VerifyPresentation,
-        is_dark: bool,
-        is_post_pass_replay: bool,
-    ) -> VerifyOutcome {
-        self.coordinate_cf_verification_ext(app, requested, is_dark, is_post_pass_replay, false)
-            .await
-    }
-
-    fn has_unresolved_challenge_hint(&self) -> bool {
-        let rt_flag = self
-            .inner
-            .lock()
-            .map(|rt| {
-                rt.cf_attention_notified
-                    || rt.pending_interactive_challenge
-                    || rt.bootstrap_challenged
-            })
-            .unwrap_or(false);
-        rt_flag
-            || self
-                .bg_challenge_tracker
-                .lock()
-                .map(|tr| tr.has_unresolved_write_challenges())
-                .unwrap_or(false)
-            || self
-                .verify_coord
-                .lock()
-                .map(|c| {
-                    c.has_unresolved_write_challenge()
-                        || c.snapshot(Instant::now()).cooldown_is_ineffective
-                })
-                .unwrap_or(false)
-    }
-
-    pub async fn coordinate_cf_verification_ext(
-        &self,
-        app: &AppHandle,
-        requested: VerifyPresentation,
-        is_dark: bool,
-        is_post_pass_replay: bool,
-        bypass_user_dismiss: bool,
-    ) -> VerifyOutcome {
-        self.coordinate_cf_verification_with_force(
-            app,
-            requested,
-            is_dark,
-            is_post_pass_replay,
-            bypass_user_dismiss,
-            false,
-            None,
-        )
-        .await
-    }
-
-    async fn coordinate_cf_verification_with_force(
-        &self,
-        app: &AppHandle,
-        requested: VerifyPresentation,
-        is_dark: bool,
-        is_post_pass_replay: bool,
-        bypass_user_dismiss: bool,
-        force_refresh: bool,
-        original: Option<&mut RecoveryRead>,
-    ) -> VerifyOutcome {
-        // Invariant 1: strictly Manual-only & non-sticky (clamped to false for all auto paths).
-        let force_refresh = effective_force_refresh(requested, force_refresh);
-        let net_sig = crate::ech_desktop::detect_net_env().signature();
-        let join = {
-            let mut coord = self.verify_coord.lock().unwrap();
-            coord.join_or_start_with_context(
-                requested,
-                Instant::now(),
-                is_post_pass_replay,
-                bypass_user_dismiss,
-                &net_sig,
-            )
-        };
-
-        match join {
-            VerifyJoin::AwaitingConnection { round } => VerifyOutcome {
-                passed: false,
-                round,
-                ineffective_blocked: false,
-                cooldown_remain_ms: 0,
-            },
-            VerifyJoin::RecentPass { round } => VerifyOutcome {
-                passed: true,
-                round,
-                ineffective_blocked: false,
-                cooldown_remain_ms: 0,
-            },
-            VerifyJoin::BlockedByCooldown {
-                remain_ms,
-                ineffective,
-            } => {
-                if requested == VerifyPresentation::Blocking {
-                    self.emit_net_health_diag(
-                        app,
-                        "WARN",
-                        "verify_cooldown_active",
-                        Some(&format!("remainMs={remain_ms} ineffective={ineffective}")),
-                    );
-                }
-                let keep_banner = {
-                    let mut rt = self.inner.lock().unwrap();
-                    let unresolved = rt.cf_attention_notified
-                        || rt.pending_interactive_challenge
-                        || rt.bootstrap_challenged
-                        || ineffective
-                        || self
-                            .bg_challenge_tracker
-                            .lock()
-                            .unwrap()
-                            .has_unresolved_write_challenges();
-                    if unresolved {
-                        rt.cf_attention_notified = true;
-                    }
-                    unresolved
-                };
-                if keep_banner {
-                    let _ = app.emit("lindo://cf-attention-needed", true);
-                }
-                VerifyOutcome {
-                    passed: false,
-                    round: 0,
-                    ineffective_blocked: ineffective,
-                    cooldown_remain_ms: remain_ms,
-                }
-            }
-            VerifyJoin::Follower { round, mut rx } => {
-                loop {
-                    if let Some(outcome) = *rx.borrow_and_update() {
-                        return outcome;
-                    }
-                    if rx.changed().await.is_err() {
-                        return VerifyOutcome {
-                            passed: false,
-                            round,
-                            ineffective_blocked: false,
-                            cooldown_remain_ms: 0,
-                        };
-                    }
-                }
-            }
-            VerifyJoin::Leader {
-                reconnect,
-                round,
-                presentation,
-                escalate_notify,
-            } => {
-                let flight_guard = VerifyFlightGuard::new(
-                    Arc::clone(&self.verify_coord),
-                    round,
-                    Arc::clone(&presentation),
-                );
-                let _verify_guard = self.verify_lock.lock().await;
-                let mut saw_interactive_or_challenge = self.has_unresolved_challenge_hint();
-                let verifying_flag = VerifyingFlagGuard::enter(&self.inner);
-                let mut timeline = reconnect.as_ref().map(|p| p.timeline)
-                    .unwrap_or(VerificationTimeline { round, ..Default::default() });
-                let mut exited_from_active_challenge = false;
-                let disposition = if reconnect.is_some() {
-                    let _ = app.emit("lindo://verify-pill", json!({
-                        "visible": false, "round": round, "stage": "recovering",
-                    }));
-                    timeline.log(app, "INFO", "用户重试论坛连接");
-                    UnifiedVerifyDisposition::Passed
-                } else {
-                    let disposition = self.run_unified_cf_verify(
-                        app, is_dark, &mut timeline, &presentation, &escalate_notify,
-                        &mut saw_interactive_or_challenge, &mut exited_from_active_challenge, force_refresh,
-                    ).await.unwrap_or(UnifiedVerifyDisposition::Failed);
-                    if timeline.panel_closed_at_ms.is_none() {
-                        let hidden = native_call("hide", json!({}), 5).await.is_ok();
-                        if timeline.panel_shown {
-                            if hidden { timeline.panel_closed_at_ms = Some(now_epoch_ms()); }
-                            timeline.log_panel_close(app);
-                        }
-                    }
-                    disposition
-                };
-                let web_passed = disposition == UnifiedVerifyDisposition::Passed;
-                let mut passed = false;
-                if web_passed {
-                    let mut standalone;
-                    let read = match original {
-                        Some(read) => read,
-                        None => {
-                            let target = reconnect.as_ref().map(|p| p.target.clone()).unwrap_or_else(ForumReadTarget::latest);
-                            standalone = RecoveryRead::standalone(target);
-                            &mut standalone
-                        }
-                    };
-                    let _nav = self.nav_lock.write().await;
-                    if exited_from_active_challenge {
-                        let _ = self.restore_about_origin_context_after_verify(true).await;
-                    }
-                    let (result, reply) = retry_forum_read(reconnect.is_some(),
-                        || self.read_forum_for_recovery(app, &timeline, read),
-                        || self.show_forum_confirmation(app, &timeline, &read.target, is_dark),
-                    ).await;
-                    passed = result.reached_forum();
-                    let recovery = match result {
-                        ReadResult::Ready | ReadResult::SiteError => OriginRecovery::Ready,
-                        ReadResult::Challenge => OriginRecovery::Challenged,
-                        ReadResult::Unavailable => OriginRecovery::Unavailable,
-                    };
-                    // Only a genuine business response is returned to the waiting caller.
-                    if passed || (result != ReadResult::Challenge && reply["status"].as_u64().is_some_and(|n| n >= 400)) {
-                        read.response = Some(reply);
-                    }
-                    let (level, summary) = timeline.finish_recovery(recovery);
-                    timeline.log(app, level, summary);
-                    if !passed && read.session_generation.is_none_or(|generation|
-                        generation == self.session_generation.load(Ordering::Acquire)) {
-                        self.verify_coord.lock().unwrap().defer_connection(PendingForumConnection {
-                            timeline, target: read.target.clone(),
-                        });
-                    }
-                }
-                let awaiting_connection = web_passed && !passed && self.verify_coord.lock().unwrap().pending_connection().is_some();
-                let needs_attention = !web_passed &&
-                    (disposition == UnifiedVerifyDisposition::UserDismissed || saw_interactive_or_challenge);
-                if disposition == UnifiedVerifyDisposition::UserDismissed {
-                    // User closed the verification window without completing:
-                    // 1) Arm 180s auto-popup snooze bound to current network signature (clears on network change; foreground writes still pop).
-                    // 2) Preserve PC's existing `连接需安全确认 · 去验证 ›` banner intact!
-                    let cur_sig = crate::ech_desktop::detect_net_env().signature();
-                    self.verify_coord
-                        .lock()
-                        .unwrap()
-                        .record_user_dismiss(&cur_sig, Instant::now());
-                    self.inner.lock().unwrap().cf_attention_notified = true;
-                } else if web_passed || needs_attention {
-                    self.inner.lock().unwrap().cf_attention_notified = needs_attention;
-                }
-
-                let abandoned = awaiting_connection || matches!(disposition,
-                    UnifiedVerifyDisposition::Abandoned | UnifiedVerifyDisposition::UserDismissed);
-                // A follower can resume on another executor thread as soon as complete() wakes it.
-                if passed { self.mark_forum_ready(); }
-                drop(verifying_flag);
-                let outcome = if abandoned {
-                    flight_guard.abandon(Instant::now())
-                } else {
-                    flight_guard.complete(passed, Instant::now())
-                };
-                if passed {
-                    Self::announce_ready_connection(app, round, true);
-                } else {
-                    let stage = if awaiting_connection { "unavailable" } else { "done" };
-                    let _ = app.emit("lindo://verify-pill", json!({ "visible": false, "round": round, "stage": stage }));
-                    if web_passed || needs_attention {
-                        let _ = app.emit("lindo://cf-attention-needed", needs_attention);
-                    }
-                }
-                outcome
-            }
-        }
-    }
-
-    async fn confirm_fresh_cf_clearance_via_xhr(
-        &self,
-        app: &AppHandle,
-        stale_cf: &mut std::collections::HashSet<String>,
-        probed_fresh_cfs: &mut std::collections::HashSet<String>,
-        non_2xx_stage_keys: &mut std::collections::HashSet<String>,
-        candidate_transient_retries: &mut HashMap<String, u32>,
-        had_challenged_before_verify: bool,
-        candidate_post_challenge_navs: u32,
-    ) -> ConfirmFreshXhrStep {
-        let current_cfs = self.browser_cf_clearances().await;
-        let candidates: Vec<String> = {
-            let auth = self.cf_authority.lock().unwrap();
-            current_cfs
-                .into_iter()
-                .filter(|c| {
-                    let stage_key = format!("{c}#{candidate_post_challenge_navs}");
-                    !c.is_empty()
-                        && !auth.is_challenged(c)
-                        && !probed_fresh_cfs.contains(c)
-                        && !non_2xx_stage_keys.contains(&stage_key)
-                        && (!had_challenged_before_verify || !stale_cf.contains(c))
-                })
-                .collect()
-        };
-        let Some(winner) = candidates.last().cloned() else {
-            return ConfirmFreshXhrStep::NoCandidate;
-        };
-        let is_genuinely_rotated = !stale_cf.contains(&winner);
-        let attempt = candidate_transient_retries.get(&winner).copied().unwrap_or(0);
-
-        let probe_js = r#"(async () => {
-            if (location.origin !== 'https://linux.do' || document.readyState === 'loading') return { status: 0, cf: '', csrf: '', htmlChallenged: false };
-            try {
-                const r = await fetch('/session/csrf.json', {
-                    credentials: 'include',
-                    cache: 'no-store',
-                    referrer: 'https://linux.do/',
-                    referrerPolicy: 'strict-origin-when-cross-origin',
-                    headers: {
-                        'Accept': 'application/json',
-                        'X-Requested-With': 'XMLHttpRequest'
-                    },
-                    signal: AbortSignal.timeout(5000)
-                });
-                const cf = r.headers.get('cf-mitigated') || '';
-                if (r.ok && !cf.toLowerCase().includes('challenge')) {
-                    const data = await r.json().catch(() => null);
-                    const csrf = (data && typeof data.csrf === 'string') ? data.csrf.trim() : '';
-                    return { status: r.status, cf, csrf, htmlChallenged: false };
-                }
-                const errBody = await r.text().catch(() => '');
-                const htmlChallenged = r.status === 403 || r.status === 503 ||
-                    /<title>\s*(Just a moment|请稍候|Attention Required|Security Check)/i.test(errBody);
-                return { status: r.status, cf, csrf: '', htmlChallenged };
-            } catch (_) {
-                return { status: 0, cf: '', csrf: '', htmlChallenged: false };
-            }
-        })()"#;
-
-        let Ok(val) =
-            native_call("evaluate", json!({ "isolated": true, "script": probe_js }), 6).await
-        else {
-            return ConfirmFreshXhrStep::NoCandidate;
-        };
-        let status = val.get("status").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
-        let cf = val.get("cf").and_then(|v| v.as_str()).unwrap_or("");
-        let html_challenged = val
-            .get("htmlChallenged")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let challenged = cf.to_ascii_lowercase().contains("challenge") || html_challenged;
-        let outcome = evaluate_rotated_xhr_probe(
-            status,
-            challenged,
-            is_genuinely_rotated,
-            candidate_post_challenge_navs,
-            attempt,
-            1,
-        );
-        if status > 0 && (!(200..300).contains(&status) || challenged) {
-            emit_diag(
-                app,
-                "WARN",
-                "AUTH",
-                "VerifyXhrProbe",
-                "安全确认候选票据同源探针返回非 2xx",
-                Some(&format!(
-                    "status={status}, challenged={challenged}, candidateRotated={is_genuinely_rotated}, navs={candidate_post_challenge_navs}, attempt={attempt}, outcome={outcome:?}"
-                )),
-            );
-        }
-        match outcome {
-            RotatedXhrProbeOutcome::ConfirmedPass => {
-                let csrf = val
-                    .get("csrf")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
-                ConfirmFreshXhrStep::Confirmed {
-                    winner,
-                    csrf,
-                    adopted_under_429: false,
-                }
-            }
-            RotatedXhrProbeOutcome::AdoptRotatedUnderRateLimit => ConfirmFreshXhrStep::Confirmed {
-                winner,
-                csrf: None,
-                adopted_under_429: true,
-            },
-            RotatedXhrProbeOutcome::TransientAbortRetryable => {
-                if status == 429 || (500..600).contains(&status) {
-                    candidate_transient_retries.insert(winner, attempt.saturating_add(1));
-                    ConfirmFreshXhrStep::BackoffRetry
-                } else {
-                    ConfirmFreshXhrStep::NoCandidate
-                }
-            }
-            RotatedXhrProbeOutcome::RejectDoNotRepoll => {
-                non_2xx_stage_keys.insert(format!("{winner}#{candidate_post_challenge_navs}"));
-                ConfirmFreshXhrStep::StoppedNon2xx
-            }
-            RotatedXhrProbeOutcome::RejectMarkChallenged => {
-                let mut auth = self.cf_authority.lock().unwrap();
-                for c in candidates {
-                    probed_fresh_cfs.insert(c.clone());
-                    stale_cf.insert(c.clone());
-                    auth.note_challenged(Some(&c));
-                }
-                ConfirmFreshXhrStep::Rejected403
-            }
-        }
-    }
-
-    async fn probe_clean_origin_csrf_via_xhr(&self) -> (CleanIpProbeResult, Option<String>, bool, u16) {
-        let probe_js = r#"(async () => {
-            if (location.origin !== 'https://linux.do' || document.readyState === 'loading') return { status: 0, cf: '', csrf: '', challenged: false };
-            try {
-                const r = await fetch('/session/csrf.json', {
-                    credentials: 'include',
-                    cache: 'no-store',
-                    referrer: 'https://linux.do/',
-                    referrerPolicy: 'strict-origin-when-cross-origin',
-                    headers: {
-                        'Accept': 'application/json',
-                        'X-Requested-With': 'XMLHttpRequest'
-                    },
-                    signal: AbortSignal.timeout(5000)
-                });
-                const cf = r.headers.get('cf-mitigated') || '';
-                if (r.ok && !cf.toLowerCase().includes('challenge')) {
-                    const data = await r.json().catch(() => null);
-                    const csrf = (data && typeof data.csrf === 'string') ? data.csrf.trim() : '';
-                    return { status: r.status, cf, csrf, challenged: false };
-                }
-                const errBody = await r.text().catch(() => '');
-                const challenged = cf.toLowerCase().includes('challenge')
-                    || r.status === 403
-                    || r.status === 429
-                    || r.status === 503
-                    || /<title>\s*(Just a moment|请稍候|Attention Required|Security Check)/i.test(errBody);
-                return { status: r.status, cf, csrf: '', challenged };
-            } catch (_) {
-                return { status: 0, cf: '', csrf: '', challenged: false };
-            }
-        })()"#;
-        let Ok(val) =
-            native_call("evaluate", json!({ "isolated": true, "script": probe_js }), 6).await
-        else {
-            return (CleanIpProbeResult::TransientRetry, None, false, 0);
-        };
-        let status = val.get("status").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
-        let cf = val.get("cf").and_then(|v| v.as_str()).unwrap_or("");
-        let csrf = val
-            .get("csrf")
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let challenged = val
-            .get("challenged")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        (classify_clean_ip_xhr_response(status, cf), csrf, challenged, status)
-    }
-
-    async fn run_unified_cf_verify(
-        &self,
-        app: &AppHandle,
-        is_dark: bool,
-        timeline: &mut VerificationTimeline,
-        presentation: &Arc<AtomicU8>,
-        escalate_notify: &Arc<Notify>,
-        saw_interactive_or_challenge: &mut bool,
-        exited_from_active_challenge: &mut bool,
-        force_refresh: bool,
-    ) -> Result<UnifiedVerifyDisposition, String> {
-        let round = timeline.round;
-        native_call("init", json!({}), 10).await?;
-        self.inner.lock().unwrap().initialized = true;
-        let _ = self.seed_session_verified(true).await;
-
-        let effective_force = effective_force_refresh(
-            VerifyPresentation::from_u8(presentation.load(Ordering::SeqCst)),
-            force_refresh,
-        );
-        let initial_cfs = self.browser_cf_clearances().await;
-        let open_now_ms = now_epoch_ms();
-        let unresolved_challenge_hint = self.has_unresolved_challenge_hint();
-        let (
-            had_challenged_before_verify,
-            preserve_recent_rotated_cf,
-            backup_cf_value,
-            backup_was_challenged,
-        ) = {
-            let auth = self.cf_authority.lock().unwrap();
-            let any_challenged = auth.last_challenged.is_some() || unresolved_challenge_hint;
-            let preserve_healthy_or_recent = !effective_force
-                && initial_cfs.iter().any(|c| {
-                    !auth.is_challenged(c)
-                        && (auth.is_freshly_rotated_within(c, 30_000, open_now_ms)
-                            || auth.has_healthy_incumbent())
-                });
-            let backup_cf = initial_cfs
-                .last()
-                .cloned()
-                .or_else(|| auth.incumbent.clone());
-            let backup_chal = match backup_cf.as_deref() {
-                Some(cf) => auth.is_challenged(cf),
-                None => any_challenged,
-            };
-            (any_challenged, preserve_healthy_or_recent, backup_cf, backup_chal)
-        };
-        let require_fresh_ticket = had_challenged_before_verify || effective_force;
-        if had_challenged_before_verify {
-            *saw_interactive_or_challenge = true;
-        }
-        // Snapshot incumbent clearance (preserve healthy unchallenged cf_clearance unless proven 403-challenged
-        // OR explicitly requested via single-shot manual `force_refresh`; never pre-delete healthy incumbent on 429!).
-        let mut stale_cf: std::collections::HashSet<String> =
-            initial_cfs.into_iter().collect();
-        let mut kept_recent_rotated_on_open = preserve_recent_rotated_cf;
-        let mut pre_purged_on_open = false;
-        let mut stale_purged_once = false;
-        // Invariant 2: AT MOST ONE purge before the single `/challenge` navigation, setting `stale_purged_once = true`.
-        if require_fresh_ticket && !kept_recent_rotated_on_open {
-            let purged = self
-                .purge_cf_clearance_with_options(had_challenged_before_verify)
-                .await;
-            for p in purged {
-                stale_cf.insert(p);
-            }
-            stale_purged_once = true;
-            pre_purged_on_open = true;
-        }
-
-        // Drain any in-flight `evaluate()` fetches cleanly BEFORE navigating away from `/about` to `/challenge`!
-        let mut expected_leaving_nonce: Option<(String, Instant)>;
-        {
-            let _nav = self.nav_lock.write().await;
-            let cur_pres = VerifyPresentation::from_u8(presentation.load(Ordering::SeqCst));
-            if cur_pres.allows_ui() {
-                let _ = native_call(
-                    "setVerifyMask",
-                    json!({ "visible": true, "dark": is_dark, "message": "校验连接中…" }),
-                    4,
-                )
-                .await;
-            }
-            let nav_nonce = self.next_nav_nonce();
-            self.stamp_leaving_nonce(&nav_nonce).await;
-            expected_leaving_nonce = Some((nav_nonce, Instant::now()));
-            native_call("navigate", json!({ "url": "https://linux.do/challenge" }), 10).await?;
-        }
-
-        let mut mask_visible = VerifyPresentation::from_u8(presentation.load(Ordering::SeqCst)).allows_ui();
-        let mut panel_shown = false;
-        if VerifyPresentation::from_u8(presentation.load(Ordering::SeqCst)) == VerifyPresentation::Manual {
-            panel_shown = true;
-            let _ = native_call("show", json!({ "dark": is_dark, "login": false }), 8).await;
-        }
-
-        let mut challenge_ticks = 0u32;
-        let mut quiet_rounds = 0u32;
-        let mut clean_ip_settle_ticks = 0u32;
-        let mut clean_ip_probe_attempts = 0u32;
-        let mut fallback_main_site_tried = false;
-        let mut probed_fresh_cfs: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut non_2xx_stage_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut candidate_transient_retries: HashMap<String, u32> = HashMap::new();
-        let mut next_xhr_probe_at: Option<Instant> = None;
-        let mut candidate_nav_baseline = 0u32;
-        let mut rejected_403_candidates = 0u32;
-        let mut last_reload_epoch: Option<u64> = None;
-        let mut seen_challenge_in_round = false;
-        let mut prev_loading = true;
-        let mut post_challenge_navs = 0u32;
-        let mut post_challenge_nav_at: Option<Instant> = None;
-        let mut post_challenge_doc_ready_at: Option<Instant> = None;
-        let mut terminated_reloaded = false;
-        let mut pill_emitted = false;
-        let loop_started = Instant::now();
-        let mut disposition = UnifiedVerifyDisposition::Failed;
-
-        loop {
-            let cur_pres = VerifyPresentation::from_u8(presentation.load(Ordering::SeqCst));
-            let max_dur = if cur_pres == VerifyPresentation::Silent {
-                Duration::from_millis(3800)
-            } else if cur_pres == VerifyPresentation::Proactive && !panel_shown {
-                Duration::from_secs(12)
-            } else if cur_pres == VerifyPresentation::Pill && !panel_shown {
-                Duration::from_secs(20)
-            } else {
-                Duration::from_secs(180)
-            };
-            if loop_started.elapsed() >= max_dur {
-                if cur_pres == VerifyPresentation::Proactive && !panel_shown {
-                    disposition = UnifiedVerifyDisposition::Abandoned;
-                }
-                break;
-            }
-
-            // Sleep 220ms OR wake up instantaneously on native `interactive` / `origin404` push or foreground escalation!
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_millis(220)) => {}
-                _ = escalate_notify.notified() => {}
-                _ = self.verify_event_notify.notified() => {}
-            }
-
-            let cur_pres = VerifyPresentation::from_u8(presentation.load(Ordering::SeqCst));
-            // Progressive disclosure: after 2s hidden check on foreground requests, show subtle corner Pill before any modal panel!
-            if cur_pres.allows_pill_ui()
-                && !panel_shown
-                && !pill_emitted
-                && loop_started.elapsed() >= Duration::from_millis(VERIFY_PILL_DELAY_MS)
-            {
-                pill_emitted = true;
-                let _ = app.emit(
-                    "lindo://verify-pill",
-                    json!({ "visible": true, "round": round, "stage": "checking" }),
-                );
-            }
-            if cur_pres == VerifyPresentation::Manual && !panel_shown {
-                if pill_emitted {
-                    pill_emitted = false;
-                    let _ = app.emit(
-                        "lindo://verify-pill",
-                        json!({ "visible": false, "round": round, "stage": "panel" }),
-                    );
-                }
-                if !mask_visible {
-                    mask_visible = true;
-                    let _ = native_call(
-                        "setVerifyMask",
-                        json!({ "visible": true, "dark": is_dark, "message": "校验连接中…" }),
-                        4,
-                    )
-                    .await;
-                }
-                panel_shown = true;
-                let _ = native_call("show", json!({ "dark": is_dark, "login": false }), 8).await;
-            }
-
-            let Ok(status_obj) = native_call("status", json!({}), 6).await else {
-                continue;
-            };
-            let user_cancelled = status_obj.get("cancelled").and_then(|v| v.as_bool()) == Some(true);
-            let native_loading = status_obj.get("loading").and_then(|v| v.as_bool()) == Some(true);
-            let native_origin_404 = status_obj.get("origin404").and_then(|v| v.as_bool()) == Some(true);
-            let native_interactive = status_obj
-                .get("interactiveRequired")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let native_user_reloading = status_obj
-                .get("userReloading")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let native_reload_epoch = status_obj
-                .get("reloadEpoch")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            let native_post_challenge_navs = status_obj
-                .get("postChallengeNavs")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as u32;
-            let native_mask_visible = status_obj.get("maskVisible").and_then(|v| v.as_bool());
-            let native_mask_message = status_obj
-                .get("maskMessage")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let native_nav_error = status_obj
-                .get("error")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let native_terminated = status_obj
-                .get("processTerminated")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-
-            if let Some(vis) = native_mask_visible {
-                mask_visible = vis;
-            }
-            match last_reload_epoch {
-                None => last_reload_epoch = Some(native_reload_epoch),
-                Some(prev) if prev != native_reload_epoch => {
-                    last_reload_epoch = Some(native_reload_epoch);
-                    challenge_ticks = 0;
-                    quiet_rounds = 0;
-                    clean_ip_settle_ticks = 0;
-                    clean_ip_probe_attempts = 0;
-                    fallback_main_site_tried = false;
-                    kept_recent_rotated_on_open = false;
-                    expected_leaving_nonce = None;
-                    seen_challenge_in_round = false;
-                    post_challenge_navs = 0;
-                    candidate_nav_baseline = 0;
-                    rejected_403_candidates = 0;
-                    non_2xx_stage_keys.clear();
-                    candidate_transient_retries.clear();
-                    next_xhr_probe_at = None;
-                    post_challenge_nav_at = None;
-                    post_challenge_doc_ready_at = None;
-                    prev_loading = true;
-                    crate::ech_desktop::notify_network_route_changed();
-                    crate::ech_desktop::rotate_sticky_ip();
-                    let has_rotated_before_reload = {
-                        let observed = self.browser_cf_clearances().await;
-                        let auth = self.cf_authority.lock().unwrap();
-                        auth.select_rotated_verify_candidate(&observed, &stale_cf, &probed_fresh_cfs)
-                            .is_some()
-                    };
-                    if !stale_purged_once && !has_rotated_before_reload {
-                        stale_purged_once = true;
-                        let purged = self.purge_cf_clearance_for_reverify().await;
-                        for p in purged {
-                            stale_cf.insert(p);
-                        }
-                    }
-                    emit_diag(
-                        app,
-                        "INFO",
-                        "AUTH",
-                        "VerifyReload",
-                        "安全确认弹窗已手动刷新，已刷新网络通道并重新加载验证",
-                        Some(&format!("round={round}")),
-                    );
-                }
-                _ => {}
-            }
-
-            if (cur_pres.allows_ui() || panel_shown) && user_cancelled {
-                let observed_on_cancel = self.browser_cf_clearances().await;
-                let rotated_on_cancel = {
-                    let auth = self.cf_authority.lock().unwrap();
-                    auth.select_rotated_verify_candidate(
-                        &observed_on_cancel,
-                        &stale_cf,
-                        &probed_fresh_cfs,
-                    )
-                    .map(|s| s.to_string())
-                };
-                if let Some(rot_cf) = rotated_on_cancel {
-                    timeline.page_passed(app, panel_shown).await;
-                    self.cf_authority.lock().unwrap().mark_rotation_open();
-                    let _ = self.sync_cookies_from_webkit_verified(false, true).await;
-                    self.cf_authority
-                        .lock()
-                        .unwrap()
-                        .note_verify_rotated(&rot_cf, now_epoch_ms());
-                    *exited_from_active_challenge = true;
-                    disposition = UnifiedVerifyDisposition::Passed;
-                    break;
-                }
-                *saw_interactive_or_challenge = true;
-                timeline.panel_shown = panel_shown;
-                timeline.log(app, "INFO", "用户关闭了验证窗口，尚未收到网页通过结果");
-                disposition = UnifiedVerifyDisposition::UserDismissed;
-                break;
-            }
-
-            if native_terminated && !terminated_reloaded {
-                terminated_reloaded = true;
-                challenge_ticks = 0;
-                quiet_rounds = 0;
-                emit_diag(
-                    app,
-                    "WARN",
-                    "AUTH",
-                    "VerifyRecover",
-                    "安全确认 WebView 进程异常中断，自动重新加载",
-                    Some(&format!("round={round}")),
-                );
-                if cur_pres.allows_ui() || panel_shown {
-                    mask_visible = true;
-                    let _ = native_call(
-                        "setVerifyMask",
-                        json!({ "visible": true, "dark": is_dark, "message": "正在重新加载验证…" }),
-                        4,
-                    )
-                    .await;
-                }
-                let nav_nonce = self.next_nav_nonce();
-                self.stamp_leaving_nonce(&nav_nonce).await;
-                expected_leaving_nonce = Some((nav_nonce, Instant::now()));
-                let _ = native_call("navigate", json!({ "url": "https://linux.do/challenge" }), 8).await;
-                continue;
-            }
-
-            if native_user_reloading {
-                challenge_ticks = 0;
-                quiet_rounds = 0;
-                if cur_pres.allows_ui() && !panel_shown && loop_started.elapsed() >= Duration::from_millis(1200) {
-                    panel_shown = true;
-                    let _ = native_call("show", json!({ "dark": is_dark, "login": false }), 8).await;
-                }
-                continue;
-            }
-
-            if !native_nav_error.is_empty() && !native_loading {
-                *saw_interactive_or_challenge = true;
-                break;
-            }
-            // Silent probe bails immediately on `interactiveBegin` unless escalated!
-            if cur_pres == VerifyPresentation::Silent && native_interactive {
-                *saw_interactive_or_challenge = true;
-                self.inner.lock().unwrap().pending_interactive_challenge = true;
-                break;
-            }
-
-            let probe = native_call(
-                "evaluate",
-                json!({
-                    "isolated": true,
-                    "script": r#"(() => {
-                        const leavingNonce = (typeof window.__lindoLeavingNonce === 'string') ? window.__lindoLeavingNonce : '';
-                        const site = location.origin === 'https://linux.do';
-                        const complete = document.readyState === 'complete';
-                        const domReady = document.readyState === 'interactive' || complete;
-                        const csrfVal = document.querySelector('meta[name="csrf-token"]')?.content || null;
-                        const hasCsrf = !!csrfVal;
-                        const preloadedEl = document.getElementById('data-preloaded');
-                        const hasPreloaded = !!preloadedEl;
-                        const hasDiscourseDom = hasPreloaded || !!document.querySelector('header.d-header, #main-outlet .topic-list, #main-outlet #topic-title, #main-outlet .container, #d-splash');
-                        const bodyText = (document.body?.innerText || '').trim();
-                        const lowerHtml = ((document.documentElement?.innerHTML || '') + ' ' + (document.title || '')).toLowerCase();
-                        const isOrigin404 = site && (
-                            !!document.querySelector('.page-not-found, .discourse-no-results, #main-outlet .not-found-container')
-                            || lowerHtml.includes('page-not-found')
-                            || lowerHtml.includes('discourse-no-results')
-                            || lowerHtml.includes('"errortype":"notfound"')
-                            || lowerHtml.includes('404-body')
-                            || lowerHtml.includes('exist or is private')
-                            || lowerHtml.includes('page you requested')
-                            || lowerHtml.includes('该页面不存在')
-                        );
-                        const explicitChallenge = !isOrigin404 && (
-                            !!document.querySelector('#challenge-running, #challenge-stage, #challenge-form, .cf-turnstile, #turnstile-wrapper, iframe[src*="challenges.cloudflare.com"]')
-                            || /^(Just a moment|请稍候|Attention Required|Security Check)/i.test(document.title || '')
-                        );
-                        const widgetIframe = document.querySelector('iframe[src*="challenges.cloudflare.com"], #turnstile-wrapper iframe, .cf-turnstile iframe');
-                        const widgetIframeRect = widgetIframe ? widgetIframe.getBoundingClientRect() : null;
-                        const widgetHost = document.querySelector('#turnstile-wrapper, .cf-turnstile, #challenge-stage > div');
-                        const widgetHostRect = widgetHost ? widgetHost.getBoundingClientRect() : null;
-                        const hasRenderedWidget =
-                            !!(widgetIframeRect && widgetIframeRect.width >= 80 && widgetIframeRect.height >= 30)
-                            || !!(widgetHostRect && widgetHostRect.width >= 220 && widgetHostRect.height >= 55);
-                        const hasChallengeStageDom = explicitChallenge && (
-                            hasRenderedWidget
-                            || !!document.querySelector('.main-wrapper, .main-content, #challenge-body-text, #challenge-stage, .zone-name-title')
-                            || !!(document.body && document.body.children.length > 0 && document.body.scrollHeight >= 120)
-                        );
-                        const isDiscourseOops = site && complete && !explicitChallenge && /discussion forum encountered an unexpected problem/i.test(bodyText);
-                        const isCfErrorPage = site && !isOrigin404 && (
-                            /^(Something went wrong|Access denied)/i.test(document.title || '')
-                            || /error code:\s*1034\b/i.test(bodyText)
-                        );
-                        const missingDiscourseBoot = site && complete && !hasCsrf && !isOrigin404 && !isDiscourseOops && !isCfErrorPage && !bodyText.startsWith('{');
-                        let preloadedUserJson = null;
-                        if (site && domReady && hasCsrf && hasPreloaded && !explicitChallenge) {
-                            try {
-                                const raw = preloadedEl.getAttribute('data-preloaded') || preloadedEl.textContent || '';
-                                if (raw) {
-                                    const outer = JSON.parse(raw);
-                                    if (outer && typeof outer.currentUser === 'string' && outer.currentUser.length > 2) {
-                                        preloadedUserJson = JSON.stringify({ current_user: JSON.parse(outer.currentUser) });
-                                    } else if (outer && outer.currentUser && typeof outer.currentUser === 'object') {
-                                        preloadedUserJson = JSON.stringify({ current_user: outer.currentUser });
-                                    }
-                                }
-                            } catch (_) {}
-                        }
-                        return {
-                            leavingNonce,
-                            site, domReady, complete, hasCsrf, csrfVal, hasPreloaded, hasDiscourseDom,
-                            isOrigin404, isDiscourseOops, isCfErrorPage, preloadedUserJson,
-                            explicitChallenge, hasRenderedWidget, hasChallengeStageDom,
-                            challenge: !isOrigin404 && (explicitChallenge || missingDiscourseBoot)
-                        };
-                    })()"#
-                }),
-                8,
-            )
-            .await
-            .ok();
-
-            if crate::platform_bridge::CAPS.linux_webkit_quirks
-                && probe.is_none()
-                && native_loading
-                && !user_cancelled
-                && !native_origin_404
-            {
-                continue;
-            }
-
-            if let Some((ref exp_nonce, stamped_at)) = expected_leaving_nonce {
-                let obs_leaving = probe
-                    .as_ref()
-                    .and_then(|p| p.get("leavingNonce")?.as_str());
-                let (hold_wait, clear_nonce) = evaluate_leaving_nonce_guard(
-                    exp_nonce,
-                    obs_leaving,
-                    probe.is_some(),
-                    stamped_at.elapsed().as_millis() as u64,
-                    10_000,
-                );
-                if clear_nonce {
-                    expected_leaving_nonce = None;
-                }
-                if hold_wait {
-                    continue;
-                }
-            }
-
-            let is_cf_error_page = probe
-                .as_ref()
-                .and_then(|p| p.get("isCfErrorPage")?.as_bool())
-                .unwrap_or(false);
-            let is_discourse_oops = probe
-                .as_ref()
-                .and_then(|p| p.get("isDiscourseOops")?.as_bool())
-                .unwrap_or(false);
-            let dom_origin_404 = probe
-                .as_ref()
-                .and_then(|p| p.get("isOrigin404")?.as_bool())
-                .unwrap_or(false);
-            let is_origin_404 = native_origin_404 || dom_origin_404;
-            let explicit_challenge = !is_origin_404
-                && probe
-                    .as_ref()
-                    .and_then(|p| p.get("explicitChallenge")?.as_bool())
-                    .unwrap_or(false);
-            let has_rendered_widget = !is_origin_404
-                && probe
-                    .as_ref()
-                    .and_then(|p| p.get("hasRenderedWidget")?.as_bool())
-                    .unwrap_or(false);
-            let has_challenge_stage_dom = !is_origin_404
-                && probe
-                    .as_ref()
-                    .and_then(|p| p.get("hasChallengeStageDom")?.as_bool())
-                    .unwrap_or(false);
-            let in_challenge = !is_origin_404
-                && probe
-                    .as_ref()
-                    .and_then(|p| p.get("challenge")?.as_bool())
-                    .unwrap_or(false);
-            let ready = probe
-                .as_ref()
-                .map(|p| {
-                    p.get("site").and_then(|v| v.as_bool()) == Some(true)
-                        && p.get("domReady").and_then(|v| v.as_bool()) == Some(true)
-                        && p.get("hasCsrf").and_then(|v| v.as_bool()) == Some(true)
-                        && p.get("hasDiscourseDom").and_then(|v| v.as_bool()) == Some(true)
-                })
-                .unwrap_or(false);
-            let page_settled = !native_loading
-                && probe
-                    .as_ref()
-                    .map(|p| {
-                        p.get("site").and_then(|v| v.as_bool()) == Some(true)
-                            && p.get("domReady").and_then(|v| v.as_bool()) == Some(true)
-                    })
-                    .unwrap_or(false);
-
-            if panel_shown && (is_cf_error_page || is_discourse_oops) {
-                if mask_visible {
-                    mask_visible = false;
-                    let _ = native_call("setVerifyMask", json!({ "visible": false, "dark": is_dark }), 4).await;
-                }
-                continue;
-            }
-            if is_cf_error_page || is_discourse_oops {
-                *saw_interactive_or_challenge = true;
-                break;
-            }
-            if !native_user_reloading {
-                let nav_advanced = native_post_challenge_navs > post_challenge_navs
-                    || (seen_challenge_in_round && !prev_loading && native_loading);
-                if nav_advanced {
-                    post_challenge_navs = post_challenge_navs
-                        .saturating_add(1)
-                        .max(native_post_challenge_navs);
-                    post_challenge_nav_at = Some(Instant::now());
-                    post_challenge_doc_ready_at = None;
-                }
-            }
-            prev_loading = native_loading;
-
-            if in_challenge {
-                *saw_interactive_or_challenge = true;
-                seen_challenge_in_round = true;
-                kept_recent_rotated_on_open = false;
-                quiet_rounds = 0;
-                clean_ip_settle_ticks = 0;
-                clean_ip_probe_attempts = 0;
-                challenge_ticks += 1;
-                let mut effective_candidate_navs =
-                    post_challenge_navs.saturating_sub(candidate_nav_baseline);
-                let mut native_confirm_mask_active =
-                    mask_visible && native_mask_message == "正在确认验证结果…";
-                if page_settled
-                    && (effective_candidate_navs >= 1 || native_confirm_mask_active)
-                    && post_challenge_doc_ready_at.is_none()
-                {
-                    post_challenge_doc_ready_at = Some(Instant::now());
-                }
-                if native_confirm_mask_active && post_challenge_nav_at.is_none() {
-                    post_challenge_nav_at = Some(Instant::now());
-                }
-                let is_post_submit_confirm =
-                    effective_candidate_navs >= 1 || native_confirm_mask_active;
-
-                // When `/challenge` re-challenges after Turnstile already submitted (`is_post_submit_confirm`)
-                // or after 2.2s (`challenge_ticks >= 10`), confirm any rotated `cf_clearance` against
-                // `/session/csrf.json` BEFORE lifting the confirmation mask, preventing secondary shield exposure!
-                let backoff_ready = next_xhr_probe_at.is_none_or(|t| Instant::now() >= t);
-                if page_settled && backoff_ready && (is_post_submit_confirm || challenge_ticks >= 10) {
-                    match self
-                        .confirm_fresh_cf_clearance_via_xhr(
-                            app,
-                            &mut stale_cf,
-                            &mut probed_fresh_cfs,
-                            &mut non_2xx_stage_keys,
-                            &mut candidate_transient_retries,
-                            true,
-                            effective_candidate_navs,
-                        )
-                        .await
-                    {
-                        ConfirmFreshXhrStep::Confirmed {
-                            winner: rotated_cf,
-                            csrf: fresh_csrf,
-                            adopted_under_429,
-                        } => {
-                            timeline.page_passed(app, panel_shown).await;
-                            self.cf_authority.lock().unwrap().mark_rotation_open();
-                            let _ = self.sync_cookies_from_webkit_verified(false, true).await;
-                            self.cf_authority
-                                .lock()
-                                .unwrap()
-                                .note_verify_rotated(&rotated_cf, now_epoch_ms());
-                            if let Some(ref tok) = fresh_csrf {
-                                self.apply_verified_csrf_to_bridge(tok).await;
-                            }
-                            *exited_from_active_challenge = true;
-                            let outcome_label = if adopted_under_429 {
-                                "AdoptedRotatedUnder429"
-                            } else {
-                                "RotatedViaXhr"
-                            };
-                            let pass_detail = format!(
-                                "round={round}, panelShown={panel_shown}, elapsedMs={}, outcome={outcome_label}, postChallengeNavs={effective_candidate_navs}",
-                                loop_started.elapsed().as_millis()
-                            );
-                            emit_diag(
-                                app,
-                                "INFO",
-                                "AUTH",
-                                "VerifyPassed",
-                                if panel_shown {
-                                    "已通过同源会话探针确认网页验证结果"
-                                } else {
-                                    "已通过同源会话探针确认后台网页验证结果"
-                                },
-                                Some(&pass_detail),
-                            );
-                            disposition = UnifiedVerifyDisposition::Passed;
-                            break;
-                        }
-                        ConfirmFreshXhrStep::BackoffRetry => {
-                            next_xhr_probe_at = Some(Instant::now() + Duration::from_millis(1_500));
-                        }
-                        ConfirmFreshXhrStep::Rejected403 => {
-                            rejected_403_candidates = rejected_403_candidates.saturating_add(1);
-                            candidate_nav_baseline = post_challenge_navs;
-                            effective_candidate_navs = 0;
-                            post_challenge_nav_at = None;
-                            post_challenge_doc_ready_at = None;
-                            challenge_ticks = 0;
-                            next_xhr_probe_at = None;
-                            if rejected_403_candidates >= 2 {
-                                disposition = UnifiedVerifyDisposition::Failed;
-                                break;
-                            }
-                            if native_confirm_mask_active {
-                                native_confirm_mask_active = false;
-                                if native_interactive || has_rendered_widget {
-                                    mask_visible = false;
-                                    let _ = native_call(
-                                        "setVerifyMask",
-                                        json!({ "visible": false, "dark": is_dark }),
-                                        4,
-                                    )
-                                    .await;
-                                } else {
-                                    let _ = native_call(
-                                        "setVerifyMask",
-                                        json!({ "visible": true, "dark": is_dark, "message": "校验连接中…" }),
-                                        4,
-                                    )
-                                    .await;
-                                }
-                            }
-                        }
-                        ConfirmFreshXhrStep::NoCandidate | ConfirmFreshXhrStep::StoppedNon2xx => {}
-                    }
-                }
-
-                if effective_candidate_navs >= 1 || native_confirm_mask_active {
-                    let has_unfailed_candidate = {
-                        let current_cfs = self.browser_cf_clearances().await;
-                        let auth = self.cf_authority.lock().unwrap();
-                        current_cfs.iter().any(|c| {
-                            !c.is_empty()
-                                && !auth.is_challenged(c)
-                                && !probed_fresh_cfs.contains(c)
-                                && (!had_challenged_before_verify || !stale_cf.contains(c))
-                        })
-                    };
-                    let backoff_in_flight =
-                        has_unfailed_candidate && next_xhr_probe_at.is_some_and(|t| Instant::now() < t);
-                    let nav_elapsed_ms = post_challenge_nav_at
-                        .map(|t| t.elapsed().as_millis() as u64)
-                        .unwrap_or(0);
-                    let doc_elapsed_ms = post_challenge_doc_ready_at
-                        .map(|t| t.elapsed().as_millis() as u64)
-                        .unwrap_or(0);
-                    if should_hold_post_challenge_confirm_mask(
-                        effective_candidate_navs.max(1),
-                        nav_elapsed_ms,
-                        page_settled,
-                        doc_elapsed_ms,
-                        has_unfailed_candidate || backoff_in_flight,
-                    ) {
-                        continue;
-                    }
-                }
-
-                // Never close early on intermediate cookies while the challenge page is still active;
-                // wait for Turnstile to finish its form redirect and leave the challenge state (`is_origin_404 || ready`).
-                // Also NEVER treat `#challenge-stage` / `.cf-turnstile` DOM presence (`has_rendered_widget`) as
-                // interactive — every non-interactive Managed Challenge mounts Turnstile DOM immediately!
-                if cur_pres == VerifyPresentation::Proactive && !panel_shown {
-                    if native_interactive
-                        || (crate::platform_bridge::CAPS.hidden_webview_pauses_turnstile
-                            && explicit_challenge
-                            && challenge_ticks >= 3)
-                    {
-                        self.inner.lock().unwrap().pending_interactive_challenge = true;
-                        disposition = UnifiedVerifyDisposition::Abandoned;
-                        break;
-                    }
-                    continue;
-                }
-
-                if !cur_pres.allows_panel_ui() && !panel_shown {
-                    // Silent or Pill-only check: never pop modal on its own; when hidden WebView pauses Turnstile, bail fast in Silent mode.
-                    if cur_pres == VerifyPresentation::Silent
-                        && crate::platform_bridge::CAPS.hidden_webview_pauses_turnstile
-                        && explicit_challenge
-                        && challenge_ticks >= 3
-                    {
-                        self.inner.lock().unwrap().pending_interactive_challenge = true;
-                        break;
-                    }
-                    continue;
-                }
-
-                // Wait ~8s (36 * 220ms) for non-interactive Turnstile to auto-pass offscreen,
-                // escalating immediately ONLY when Turnstile emits `interactiveBegin` (`native_interactive`) or on Linux hidden-webview quirk.
-                let show_panel_tick = if crate::platform_bridge::CAPS.hidden_webview_pauses_turnstile {
-                    2
-                } else {
-                    36
-                };
-                let reveal_mask_tick = if crate::platform_bridge::CAPS.hidden_webview_pauses_turnstile {
-                    3
-                } else {
-                    14
-                };
-                let ready_to_reveal = native_interactive
-                    || has_rendered_widget
-                    || (has_challenge_stage_dom && challenge_ticks >= 3)
-                    || (explicit_challenge && challenge_ticks >= reveal_mask_tick)
-                    || challenge_ticks >= 24;
-                if (native_interactive || (explicit_challenge && challenge_ticks >= show_panel_tick))
-                    && !panel_shown
-                {
-                    if pill_emitted {
-                        pill_emitted = false;
-                        let _ = app.emit(
-                            "lindo://verify-pill",
-                            json!({ "visible": false, "round": round, "stage": "panel" }),
-                        );
-                    }
-                    if !ready_to_reveal && !mask_visible {
-                        mask_visible = true;
-                        let _ = native_call(
-                            "setVerifyMask",
-                            json!({ "visible": true, "dark": is_dark, "message": "校验连接中…" }),
-                            4,
-                        )
-                        .await;
-                    }
-                    panel_shown = true;
-                    let _ = native_call("show", json!({ "dark": is_dark, "login": false }), 8).await;
-                }
-                if ready_to_reveal && mask_visible {
-                    mask_visible = false;
-                    let _ = native_call("setVerifyMask", json!({ "visible": false, "dark": is_dark }), 4).await;
-                } else if mask_visible && native_mask_message == "正在确认验证结果…" {
-                    let _ = native_call(
-                        "setVerifyMask",
-                        json!({ "visible": true, "dark": is_dark, "message": "校验连接中…" }),
-                        4,
-                    )
-                    .await;
-                }
-                continue;
-            }
-            challenge_ticks = 0;
-
-            if (cur_pres.allows_ui() || panel_shown) && !mask_visible && (is_origin_404 || ready) {
-                mask_visible = true;
-                let _ = native_call(
-                    "setVerifyMask",
-                    json!({ "visible": true, "dark": is_dark, "message": "正在确认验证结果…" }),
-                    4,
-                )
-                .await;
-            }
-
-            let current_cfs = self.browser_cf_clearances().await;
-            let has_fresh_cf = {
-                let auth = self.cf_authority.lock().unwrap();
-                current_cfs
-                    .iter()
-                    .any(|c| !stale_cf.contains(c) && !auth.is_challenged(c))
-            };
-
-            if has_fresh_cf || is_origin_404 || ready {
-                quiet_rounds += 1;
-            } else {
-                quiet_rounds = 0;
-                if cur_pres.allows_panel_ui() && !panel_shown && loop_started.elapsed() >= Duration::from_millis(5500) {
-                    if pill_emitted {
-                        pill_emitted = false;
-                        let _ = app.emit(
-                            "lindo://verify-pill",
-                            json!({ "visible": false, "round": round, "stage": "panel" }),
-                        );
-                    }
-                    panel_shown = true;
-                    let _ = native_call("show", json!({ "dark": is_dark, "login": false }), 8).await;
-                }
-                if (cur_pres.allows_ui() || panel_shown) && mask_visible && native_mask_message == "正在确认验证结果…" {
-                    mask_visible = false;
-                    let _ = native_call("setVerifyMask", json!({ "visible": false, "dark": is_dark }), 4).await;
-                }
-                continue;
-            }
-
-            let needed_rounds = if native_origin_404 || has_fresh_cf || ready { 1 } else { 2 };
-            if quiet_rounds < needed_rounds {
-                continue;
-            }
-
-            let ticket_outcome = {
-                let auth = self.cf_authority.lock().unwrap();
-                auth.evaluate_verify_outcome(
-                    &stale_cf,
-                    &current_cfs,
-                    require_fresh_ticket && !kept_recent_rotated_on_open,
-                    is_origin_404 || ready,
-                )
-            };
-
-            // Invariant 3 (Clean-IP & Bare-404 Verification with WKWebView settle guard — aligned 1:1 with Mobile):
-            // Run `/session/csrf.json` XHR confirmation across BOTH `effective_force` AND regular passive verify
-            // whenever `/challenge` lands on 404 with `VerifyTicketOutcome::Absent` (or with a <=30s preserved recent ticket).
-            let should_probe_origin_csrf = (matches!(ticket_outcome, VerifyTicketOutcome::Absent)
-                || (kept_recent_rotated_on_open
-                    && !matches!(ticket_outcome, VerifyTicketOutcome::Rotated)))
-                && !has_rendered_widget
-                && !in_challenge;
-            let mut clean_ip_probe_challenged = false;
-            let mut clean_ip_probe_status = 0u16;
-            let mut probed_origin_csrf: Option<String> = None;
-            let clean_ip_csrf_ok = if should_probe_origin_csrf {
-                clean_ip_settle_ticks = clean_ip_settle_ticks.saturating_add(1);
-                let probe_result = if page_settled {
-                    clean_ip_probe_attempts = clean_ip_probe_attempts.saturating_add(1);
-                    let (res, csrf_opt, is_chal, st_code) = self.probe_clean_origin_csrf_via_xhr().await;
-                    clean_ip_probe_challenged = is_chal;
-                    clean_ip_probe_status = st_code;
-                    probed_origin_csrf = csrf_opt;
-                    Some(res)
-                } else {
-                    None
-                };
-                match decide_clean_ip_settle_action(
-                    page_settled,
-                    clean_ip_settle_ticks,
-                    probe_result,
-                    clean_ip_probe_attempts,
-                ) {
-                    CleanIpSettleAction::WaitNoReload => {
-                        continue;
-                    }
-                    CleanIpSettleAction::Proceed {
-                        clean_ip_csrf_200_ok,
-                    } => clean_ip_csrf_200_ok,
-                }
-            } else {
-                false
-            };
-
-            if clean_ip_csrf_ok {
-                if let Some(ref tok) = probed_origin_csrf {
-                    self.apply_verified_csrf_to_bridge(tok).await;
-                }
-            }
-
-            let decision = if kept_recent_rotated_on_open
-                && !matches!(ticket_outcome, VerifyTicketOutcome::Rotated)
-            {
-                kept_recent_rotated_on_open = false;
-                if clean_ip_csrf_ok
-                    || clean_ip_probe_status == 429
-                    || ((500..600).contains(&clean_ip_probe_status) && !clean_ip_probe_challenged)
-                {
-                    // Preserve unchallenged healthy clearance when `/challenge` reached origin 404
-                    // and `/session/csrf.json` returned 200 OK, 429 rate-limit, or non-challenged 5xx (NOT 403!).
-                    ForceRefreshOutcomeDecision::PassExistingValid
-                } else if !stale_purged_once {
-                    ForceRefreshOutcomeDecision::PurgeOnceAndNavigate
-                } else {
-                    ForceRefreshOutcomeDecision::FailNoLoop
-                }
-            } else {
-                evaluate_force_refresh_decision(
-                    ticket_outcome,
-                    effective_force,
-                    had_challenged_before_verify,
-                    stale_purged_once,
-                    clean_ip_csrf_ok,
-                    matches!(cur_pres, VerifyPresentation::Silent | VerifyPresentation::Proactive),
-                )
-            };
-
-            let mut clean_ip_passed = false;
-            match decision {
-                ForceRefreshOutcomeDecision::PurgeOnceAndNavigate => {
-                    stale_purged_once = true;
-                    quiet_rounds = 0;
-                    clean_ip_settle_ticks = 0;
-                    clean_ip_probe_attempts = 0;
-                    let purged = self.purge_cf_clearance_for_reverify().await;
-                    for p in purged {
-                        stale_cf.insert(p);
-                    }
-                    emit_diag(
-                        app,
-                        "INFO",
-                        "AUTH",
-                        "VerifyPurgeStale",
-                        "检测到陈旧 cf_clearance 未轮换即落入 404，已清理失效票据并重拉验证",
-                        Some(&format!("round={round}")),
-                    );
-                    let nav_nonce = self.next_nav_nonce();
-                    self.stamp_leaving_nonce(&nav_nonce).await;
-                    expected_leaving_nonce = Some((nav_nonce, Instant::now()));
-                    let _ = native_call("navigate", json!({ "url": "https://linux.do/challenge" }), 8).await;
-                    continue;
-                }
-                ForceRefreshOutcomeDecision::FailNoLoop => {
-                    if matches!(ticket_outcome, VerifyTicketOutcome::Absent)
-                        && clean_ip_probe_challenged
-                        && !fallback_main_site_tried
-                    {
-                        fallback_main_site_tried = true;
-                        quiet_rounds = 0;
-                        clean_ip_settle_ticks = 0;
-                        clean_ip_probe_attempts = 0;
-                        emit_diag(
-                            app,
-                            "INFO",
-                            "AUTH",
-                            "VerifyMainSiteFallback",
-                            "检测到 /challenge 裸 404 下同源接口仍受挑战拦截，已单次回退主站触发真实挑战",
-                            Some(&format!("round={round}")),
-                        );
-                        let nav_nonce = self.next_nav_nonce();
-                        self.stamp_leaving_nonce(&nav_nonce).await;
-                        expected_leaving_nonce = Some((nav_nonce, Instant::now()));
-                        let _ = native_call("navigate", json!({ "url": "https://linux.do/" }), 8).await;
-                        continue;
-                    }
-                    // Already purged once, stale cookie unchanged, or clean-IP probe still challenged:
-                    // NEVER loop-reload `/challenge` and NEVER wash `last_challenged` clean!
-                    let _ = self.sync_cookies_from_webkit_verified(false, false).await;
-                    disposition = if matches!(cur_pres, VerifyPresentation::Silent | VerifyPresentation::Proactive)
-                        && !had_challenged_before_verify
-                    {
-                        UnifiedVerifyDisposition::Abandoned
-                    } else {
-                        UnifiedVerifyDisposition::Failed
-                    };
-                    break;
-                }
-                ForceRefreshOutcomeDecision::PassCleanIpNoCookie => {
-                    clean_ip_passed = clean_ip_csrf_ok;
-                    if clean_ip_passed {
-                        self.cf_authority.lock().unwrap().mark_rotation_open();
-                    }
-                }
-                ForceRefreshOutcomeDecision::PassRotated
-                | ForceRefreshOutcomeDecision::PassExistingValid => {}
-            }
-
-            if probed_origin_csrf.is_none() {
-                if let Some(dom_csrf) = probe
-                    .as_ref()
-                    .and_then(|p| p.get("csrfVal")?.as_str())
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
-                {
-                    self.apply_verified_csrf_to_bridge(dom_csrf).await;
-                }
-            }
-
-            timeline.page_passed(app, panel_shown).await;
-            let mut restored_unchallenged_backup = false;
-            if matches!(decision, ForceRefreshOutcomeDecision::PassCleanIpNoCookie) {
-                if !effective_force
-                    && pre_purged_on_open
-                    && !backup_was_challenged
-                    && current_cfs.is_empty()
-                {
-                    self.restore_unchallenged_backup_cf_clearance(
-                        backup_cf_value.as_deref(),
-                        backup_was_challenged,
-                    )
-                    .await;
-                    restored_unchallenged_backup = backup_cf_value
-                        .as_deref()
-                        .is_some_and(|s| !s.trim().is_empty());
-                } else {
-                    let _ = self.sync_cookies_from_webkit_verified(false, false).await;
-                }
-            }
-            let ticket_verified = restored_unchallenged_backup
-                || matches!(
-                    decision,
-                    ForceRefreshOutcomeDecision::PassRotated
-                        | ForceRefreshOutcomeDecision::PassExistingValid
-                );
-
-            // Self-heal zombie local session if Discourse `data-preloaded` proves `_t` expired
-            let has_preloaded = probe
-                .as_ref()
-                .and_then(|p| p.get("hasPreloaded")?.as_bool())
-                .unwrap_or(false);
-            let preloaded_user = probe
-                .as_ref()
-                .and_then(|p| p.get("preloadedUserJson")?.as_str())
-                .and_then(Self::extract_current_user);
-
-            if has_preloaded && preloaded_user.is_none() {
-                let mut expired_changed = false;
-                {
-                    let mut st = self.state.lock().unwrap();
-                    if let Some(prev) = st.current_user.take() {
-                        st.expired_username = Some(prev.username.clone());
-                        Self::upsert_saved_account(&mut st, prev, String::new(), true);
-                        let cf_only: Vec<String> = st
-                            .raw_cookies
-                            .split(';')
-                            .map(|s| s.trim())
-                            .filter(|s| !s.is_empty() && !s.starts_with("_t=") && !s.starts_with("_forum_session=") && !s.starts_with("_rt="))
-                            .map(|s| s.to_string())
-                            .collect();
-                        st.raw_cookies = cf_only.join("; ");
-                        st.unread_notifications = 0;
-                        save_state(&st);
-                        expired_changed = true;
-                    }
-                }
-                if expired_changed {
-                    self.sweep_auth_cookies(true, None).await;
-                    let mut rt = self.inner.lock().unwrap();
-                    rt.last_seeded_token = String::new();
-                    rt.has_browser_rt_cookie = false;
-                    rt.pending_verified_csrf = None;
-                    drop(rt);
-                    self.rt_bootstrap.lock().unwrap().reset();
-                    let _ = app.emit("lindo://state-updated", ());
-                }
-            } else if let Some(profile) = preloaded_user {
-                if ticket_verified {
-                    self.cf_authority.lock().unwrap().mark_rotation_open();
-                }
-                let _ = self
-                    .sync_cookies_from_webkit_verified(true, ticket_verified)
-                    .await;
-                self.commit_authenticated_user(app, profile);
-            }
-
-            if ticket_verified {
-                self.cf_authority.lock().unwrap().mark_rotation_open();
-            }
-            let _ = self
-                .sync_cookies_from_webkit_verified(false, ticket_verified)
-                .await;
-            if matches!(decision, ForceRefreshOutcomeDecision::PassRotated) {
-                let rot_candidate = {
-                    let auth = self.cf_authority.lock().unwrap();
-                    auth.select_rotated_verify_candidate(&current_cfs, &stale_cf, &probed_fresh_cfs)
-                        .map(|s| s.to_string())
-                        .or_else(|| auth.incumbent.clone())
-                };
-                if let Some(ref rot_cf) = rot_candidate {
-                    self.cf_authority
-                        .lock()
-                        .unwrap()
-                        .note_verify_rotated(rot_cf, now_epoch_ms());
-                }
-            }
-            let pass_detail = format!(
-                "round={round}, panelShown={panel_shown}, elapsedMs={}, outcome={ticket_outcome:?}, forceRefresh={effective_force}, cleanIpPass={clean_ip_passed}, hasFreshCf={has_fresh_cf}, origin404={is_origin_404}, ready={ready}",
-                loop_started.elapsed().as_millis()
-            );
-            emit_diag(
-                app,
-                "INFO",
-                "AUTH",
-                "VerifyPassed",
-                if panel_shown {
-                    "已识别网页验证结果"
-                } else {
-                    "已识别后台网页验证结果"
-                },
-                Some(&pass_detail),
-            );
-            disposition = UnifiedVerifyDisposition::Passed;
-            break;
-        }
-
-        if disposition != UnifiedVerifyDisposition::Passed
-            && pre_purged_on_open
-            && !effective_force
-        {
-            self.restore_unchallenged_backup_cf_clearance(
-                backup_cf_value.as_deref(),
-                backup_was_challenged,
-            )
-            .await;
-        }
-
-        timeline.panel_shown = panel_shown;
-        Ok(disposition)
     }
 
     async fn ensure_ready(&self, force_reload: bool) -> Result<(), String> {
@@ -4000,49 +1915,12 @@ impl BridgeEngine {
             .to_string();
 
         // Cloudflare binds `cf_clearance` to the exact User-Agent string.
-        // Whenever a PREVIOUSLY RECORDED non-empty bridge UA changes (e.g. upgrading Safari/WebView engine),
-        // purge any UA-mismatched `cf_clearance` once; on initial boot (`last_bridge_ua` empty), simply record it
-        // without deleting freshly minted `cf_clearance`!
         if !bridge_ua.is_empty() {
             self.inner.lock().unwrap().bridge_ua = bridge_ua.clone();
-            let ua_changed = {
-                let mut st = self.state.lock().unwrap();
-                if crate::platform_bridge::CAPS.linux_webkit_quirks && st.last_bridge_ua.is_empty() {
-                    st.last_bridge_ua = bridge_ua.clone();
-                    save_state(&st);
-                    false
-                } else {
-                    st.last_bridge_ua != bridge_ua
-                }
-            };
-            if ua_changed {
-                let _ = self.purge_cf_clearance_for_reverify().await;
-                self.cf_authority.lock().unwrap().reset();
-                self.verify_coord.lock().unwrap().reset_on_session_change();
-                {
-                    let mut st = self.state.lock().unwrap();
-                    let cleaned: Vec<String> = st
-                        .raw_cookies
-                        .split(';')
-                        .map(|s| s.trim())
-                        .filter(|s| !s.is_empty() && !s.starts_with("cf_clearance="))
-                        .map(|s| s.to_string())
-                        .collect();
-                    st.raw_cookies = cleaned.join("; ");
-                    st.cf_clearance_updated_at_ms = 0;
-                    st.last_bridge_ua = bridge_ua.clone();
-                    save_state(&st);
-                }
-                if let Some(app) = GLOBAL_APP_HANDLE.get() {
-                    emit_diag(
-                        app,
-                        "INFO",
-                        "AUTH",
-                        "UaMigration",
-                        "检测到浏览器指纹版本更新，已清理旧 cf_clearance 以重新建立可信会话",
-                        Some(&format!("bridgeUa={bridge_ua}")),
-                    );
-                }
+            let mut state = self.state.lock().unwrap();
+            if state.last_bridge_ua != bridge_ua {
+                state.last_bridge_ua = bridge_ua;
+                save_state(&state);
             }
         }
 
@@ -4346,50 +2224,15 @@ impl BridgeEngine {
         // Preserve WebKit/WebView2's live rotated `_t` when present; otherwise reliably restore `_t` from persisted session!
         if let Some(bt) = browser_token {
             self.inner.lock().unwrap().last_seeded_token = bt.clone();
-            if !browser_has_rt {
-                if let Some(rt_val) = saved_map.get("_rt").filter(|v| !v.is_empty()) {
-                    let _ = native_call(
-                        "setCookies",
-                        json!({ "cookies": [{ "name": "_rt", "value": rt_val }] }),
-                        8,
-                    )
-                    .await;
-                    self.inner.lock().unwrap().has_browser_rt_cookie = true;
-                }
-            }
             if app_token.as_deref() != Some(bt.as_str()) || browser_has_cf {
                 let _ = self.sync_cookies_from_webkit_inner(false, false).await;
             }
             return Ok(());
         }
 
-        let mut to_set = Vec::new();
-        if let Some(val) = saved_map.get("_t") {
-            if !val.is_empty() && val != "demo_session_token" {
-                to_set.push(json!({ "name": "_t", "value": val }));
-            }
-        }
-        // Only seed persisted `_forum_session` when WKHTTPCookieStore has no live `_forum_session` yet,
-        // avoiding overwriting a fresh Turnstile/CSRF session cookie with an older disk copy!
-        if fs_count == 0 {
-            if let Some(val) = saved_map.get("_forum_session") {
-                if !val.is_empty() && val != "demo_session_token" {
-                    to_set.push(json!({ "name": "_forum_session", "value": val }));
-                }
-            }
-        }
-        if !browser_has_rt {
-            if let Some(val) = saved_map.get("_rt") {
-                if !val.is_empty() && val != "demo_session_token" {
-                    to_set.push(json!({ "name": "_rt", "value": val }));
-                }
-            }
-        }
+        let to_set = Self::account_cookies_to_restore(&saved_map, fs_count > 0);
         if !to_set.is_empty() {
             native_call("setCookies", json!({ "cookies": to_set }), 10).await?;
-            if saved_map.get("_rt").is_some_and(|v| !v.is_empty()) {
-                self.inner.lock().unwrap().has_browser_rt_cookie = true;
-            }
         }
         self.inner.lock().unwrap().last_seeded_token = app_token.unwrap_or_default();
         Ok(())
@@ -4504,7 +2347,7 @@ impl BridgeEngine {
         for name in allowed {
             if let Some((value, _)) = deduped.get(name) {
                 pairs.push(format!("{name}={value}"));
-                if matches!(name, "_t" | "_forum_session" | "_rt") {
+                if matches!(name, "_t" | "_forum_session") {
                     auth_pairs.push(format!("{name}={value}"));
                 }
             }
@@ -4556,6 +2399,35 @@ impl BridgeEngine {
         Ok(found_t.is_some())
     }
 
+    async fn log_reply_session(&self, app: &AppHandle, generation: u64) {
+        let baseline = self.inner.lock().unwrap().last_user_window.clone();
+        let Some(baseline) = baseline.filter(|s| s.generation == generation) else {
+            emit_diag(app, "INFO", "AUTH", "ReplySession", "回复即将发送，本账号还没有验证窗口记录", None);
+            return;
+        };
+        let marker = native_call("evaluate", json!({"isolated":true,
+            "script":"(() => {try { return sessionStorage.getItem('__lindoUserWindow'); } catch (_) { return null; }})()"}), 4).await;
+        let tab = match marker {
+            Ok(Value::String(id)) if id == baseline.window => "same",
+            Ok(Value::String(_)) => "different",
+            _ => "unknown",
+        };
+        let current = native_call("cookies", json!({}), 5).await.ok().and_then(|v| reply_cookie_digests(&v));
+        let state = |name: &str| match (&baseline.cookies, &current) {
+            (Some(before), Some(after)) => match (before.get(name), after.get(name)) {
+                (Some(a), Some(b)) if a == b => "same",
+                (Some(_), Some(_)) => "changed",
+                (Some(_), None) => "missing",
+                (None, Some(_)) => "appeared",
+                (None, None) => "absent",
+            },
+            _ => "unknown",
+        };
+        emit_diag(app, "INFO", "AUTH", "ReplySession", "回复发送前的浏览器会话",
+            Some(&format!("window={} tab={tab} accountGen={generation} _t={} _forum_session={} _rt={} cf_clearance={}",
+            baseline.window, state("_t"), state("_forum_session"), state("_rt"), state("cf_clearance"))));
+    }
+
     fn upsert_saved_account(
         st: &mut PersistedState,
         profile: UserProfile,
@@ -4595,7 +2467,7 @@ impl BridgeEngine {
         headers: Option<HashMap<String, String>>,
     ) -> Result<SiteHttpResponse, String> {
         let response = self.request_unlocked(app, url, method, form, headers, false).await?;
-        if response.is_challenge && self.verify_coord.lock().unwrap().pending_connection().is_some() {
+        if response.status != 429 && response.is_challenge && self.verify_coord.lock().unwrap().pending_connection().is_some() {
             return Err(FORUM_CONNECTION_PENDING.into());
         }
         Ok(response)
@@ -4630,13 +2502,11 @@ impl BridgeEngine {
         );
         let mut is_background = false;
         let mut expects_html = false;
-        let mut force_retry = false;
         let mut custom_referrer = "https://linux.do/".to_string();
         if let Some(h) = headers {
             for (k, v) in h {
                 let lower = k.to_lowercase();
                 if lower == "x-lindo-force-retry" {
-                    force_retry = v == "1" || v.eq_ignore_ascii_case("true");
                     continue;
                 }
                 if lower == "x-lindo-referer" {
@@ -4675,11 +2545,11 @@ impl BridgeEngine {
         let cooldown_wait_ms: u64 = 0;
         let mut pace_wait_ms: u64 = 0;
         let mut retried = false;
-        let mut silent_cf_revalidated = false;
-        let mut verify_attempted = false;
-        let mut verify_round: Option<u64> = None;
-        let mut verify_cooldown_ms: u64 = 0;
-        let mut ineffective_clearance = false;
+        let silent_cf_revalidated = false;
+        let verify_attempted = false;
+        let verify_round: Option<u64> = None;
+        let verify_cooldown_ms: u64 = 0;
+        let ineffective_clearance = false;
         let mut joined_active_verify = false;
 
         {
@@ -4721,49 +2591,8 @@ impl BridgeEngine {
             }
         }
 
-        // Foreground writes (and explicit manual retry clicks) ALWAYS bypass the 180s user-dismiss auto-popup snooze!
-        let bypass_user_dismiss = !is_background && (is_write || force_retry);
-
-        // Foreground request arrived while another round is verifying: join the single-flight round
-        // (monotonically escalating Silent/Proactive -> Blocking if needed) instead of failing immediately!
         if joined_active_verify {
-            if is_write {
-                self.verify_coord.lock().unwrap().note_write_challenge();
-            }
-            let is_dark = self.current_is_dark();
-            let outcome = self
-                .coordinate_cf_verification_ext(
-                    app,
-                    VerifyPresentation::Blocking,
-                    is_dark,
-                    false,
-                    bypass_user_dismiss,
-                )
-                .await;
-            verify_attempted = true;
-            if outcome.round > 0 {
-                verify_round = Some(outcome.round);
-            }
-            if !outcome.passed {
-                return Ok(SiteHttpResponse {
-                    status: 403,
-                    body: format!("{CF_CHALLENGE_PREFIX}verifying"),
-                    is_challenge: true,
-                    is_unauthenticated: false,
-                    rate_limited_ms: None,
-                    diag: Some(SiteHttpDiag {
-                        local_cooldown: true,
-                        verify_attempted: true,
-                        verify_round,
-                        verify_cooldown_ms: outcome.cooldown_remain_ms,
-                        ineffective_clearance: outcome.ineffective_blocked,
-                        ..Default::default()
-                    }),
-                });
-            }
-            if self.session_generation.load(Ordering::Acquire) != session_gen {
-                return Err("账号会话已切换，请求已取消".to_string());
-            }
+            return Err("请先完成已打开的站点验证，再重试操作".into());
         }
 
         if !expects_html {
@@ -4816,9 +2645,6 @@ impl BridgeEngine {
         let mut call_deadline = CallDeadline::for_request(idempotent, is_background, Instant::now());
         let mut auth_replayed = false;
         let mut force_no_store_replay = false;
-        let mut cf_429_burst_retried = false;
-        let mut pre_verify_stale_cf: Option<String> = None;
-        let mut preserve_rotated_cf_on_ineffective = false;
 
         // Execute fetch inside scoped `account_lock.read()` + `PriorityGate` (always released before verification!)
         let eval_res: Value = loop {
@@ -4887,62 +2713,6 @@ impl BridgeEngine {
                             self.inner.lock().unwrap().last_challenge_url = Some(url.to_string());
                         }
                     }
-                    if !is_background && !is_timings_req && !url.contains("/session/otp/") && budget.try_consume_cf() {
-                        if is_write {
-                            self.verify_coord.lock().unwrap().note_write_challenge();
-                        }
-                        // Drop concurrency permit & account lock before coordinating verification!
-                        drop(_fg_guard);
-                        drop(_permit);
-                        drop(_acct);
-                        let is_dark = self.current_is_dark();
-                        self.emit_net_health_diag(
-                            app,
-                            "WARN",
-                            "cf_challenge_detected",
-                            Some(&format!("phase=bootstrap method={method_upper} url={url}")),
-                        );
-                        call_deadline.pause(Instant::now());
-                        let mut original = original_read();
-                        let outcome = self
-                            .coordinate_cf_verification_with_force(app, VerifyPresentation::Blocking,
-                                is_dark, false, bypass_user_dismiss, false, original.as_mut())
-                            .await;
-                        call_deadline.resume(Instant::now());
-                        verify_attempted = true;
-                        if outcome.round > 0 {
-                            verify_round = Some(outcome.round);
-                        }
-                        if let Some(reply) = original.and_then(|read| read.response) {
-                            if self.session_generation.load(Ordering::Acquire) != session_gen {
-                                return Err("账号会话已切换，请求已取消".into());
-                            }
-                            silent_cf_revalidated = outcome.passed;
-                            retried = true;
-                            break reply;
-                        }
-                        if outcome.passed {
-                            silent_cf_revalidated = true;
-                            continue;
-                        }
-                        return Ok(SiteHttpResponse {
-                            status: 403,
-                            body: format!("{CF_CHALLENGE_PREFIX}bootstrap"),
-                            is_challenge: true,
-                            is_unauthenticated: false,
-                            rate_limited_ms: None,
-                            diag: Some(SiteHttpDiag {
-                                local_cooldown: true,
-                                pace_wait_ms,
-                                cooldown_wait_ms,
-                                verify_attempted: true,
-                                verify_round,
-                                verify_cooldown_ms: outcome.cooldown_remain_ms,
-                                ineffective_clearance: outcome.ineffective_blocked,
-                                ..Default::default()
-                            }),
-                        });
-                    }
                     let _ = (is_timings_req, boot_challenged, verifying_now);
                     return Ok(SiteHttpResponse {
                         status: 403,
@@ -4959,14 +2729,7 @@ impl BridgeEngine {
                     });
                 }
 
-                if is_logged_in
-                    && !is_background
-                    && is_write
-                    && !is_timings_req
-                    && !is_logout_exempt_from_session_recovery(&method_upper, url)
-                {
-                    self.ensure_rt_cookie_for_write(false).await;
-                }
+
             }
 
             let script = build_script(force_no_store_replay);
@@ -4979,6 +2742,9 @@ impl BridgeEngine {
                 .await
             } else {
                 let _nav = self.nav_lock.read().await;
+                if method_upper == "POST" && url == "https://linux.do/posts.json" && form.as_ref().is_some_and(|f| f.contains_key("topic_id")) {
+                    self.log_reply_session(app, session_gen).await;
+                }
                 native_call(
                     "evaluate",
                     json!({ "script": script }),
@@ -5060,162 +2826,7 @@ impl BridgeEngine {
                 return Err(format!("网络请求超时或中断: {net_err}"));
             }
 
-            // Unified single-flight foreground CF challenge recovery (Silent -> seamless Blocking escalation on the SAME `/challenge` page!)
-            if !in_verification && !is_background && !is_timings_req && !url.contains("/session/otp/") {
-                let st = val.get("status").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
-                let cf = val.get("challenge").and_then(|v| v.as_str()).unwrap_or("");
-                let ct = val.get("contentType").and_then(|v| v.as_str()).unwrap_or("");
-                let bd = val.get("body").and_then(|v| v.as_str()).unwrap_or("");
-                if Self::is_cf_challenge_response(st, cf, ct, bd) && (!is_write || cf.eq_ignore_ascii_case("challenge")) {
-                    if st == 429 && !cf_429_burst_retried {
-                        let in_cooldown = self
-                            .verify_coord
-                            .lock()
-                            .unwrap()
-                            .snapshot(Instant::now())
-                            .cooldown_remain_ms
-                            > 0;
-                        let verifying_active = self.inner.lock().unwrap().verifying;
-                        if !in_cooldown && !verifying_active {
-                            let has_healthy_incumbent =
-                                self.cf_authority.lock().unwrap().has_healthy_incumbent();
-                            let decision = self
-                                .cf_429_classifier
-                                .lock()
-                                .unwrap()
-                                .classify(has_healthy_incumbent, Instant::now());
-                            if let Cf429Decision::ShortCooldown { cooldown_ms } = decision {
-                                self.api_pacer.lock().unwrap().on_rate_limit(Instant::now());
-                                let retry_after_hdr =
-                                    val.get("retryAfter").and_then(|v| v.as_str());
-                                let now_secs = (now_epoch_ms() / 1000) as i64;
-                                let header_wait_ms =
-                                    parse_retry_after_secs(retry_after_hdr, None, "", now_secs)
-                                        .map(|s| (s * 1000).clamp(1_000, 5_000))
-                                        .unwrap_or(0);
-                                let wait_ms = cooldown_ms.max(header_wait_ms);
-                                drop(_fg_guard);
-                                drop(_permit);
-                                drop(_acct);
-                                call_deadline.pause(Instant::now());
-                                tokio::time::sleep(Duration::from_millis(wait_ms)).await;
-                                call_deadline.resume(Instant::now());
-                                if self.session_generation.load(Ordering::Acquire) != session_gen {
-                                    return Err("账号会话已切换，请求已取消".to_string());
-                                }
-                                cf_429_burst_retried = true;
-                                retried = true;
-                                force_no_store_replay = true;
-                                continue;
-                            }
-                        }
-                    }
-                    if is_write && st != 429 {
-                        self.verify_coord.lock().unwrap().note_write_challenge();
-                    }
-                    let carried_cf = {
-                        let raw = self.state.lock().unwrap().raw_cookies.clone();
-                        Self::parse_cookie_map(&raw).remove("cf_clearance")
-                    };
-
-                    if budget.try_consume_cf() {
-                        pre_verify_stale_cf = carried_cf.clone();
-                        let in_ineffective_cooldown = self
-                            .verify_coord
-                            .lock()
-                            .unwrap()
-                            .snapshot(Instant::now())
-                            .cooldown_is_ineffective;
-                        if !in_ineffective_cooldown && st != 429 {
-                            self.cf_authority
-                                .lock()
-                                .unwrap()
-                                .note_challenged(carried_cf.as_deref());
-                        }
-                        // Drop concurrency permit & account lock BEFORE waiting on verification!
-                        drop(_fg_guard);
-                        drop(_permit);
-                        drop(_acct);
-
-                        self.emit_net_health_diag(
-                            app,
-                            "WARN",
-                            "cf_challenge_detected",
-                            Some(&format!("method={method_upper} url={url} status={st} cf={cf}")),
-                        );
-                        let is_dark = self.current_is_dark();
-                        call_deadline.pause(Instant::now());
-                        let mut original = original_read();
-                        let outcome = self
-                            .coordinate_cf_verification_with_force(app, VerifyPresentation::Blocking,
-                                is_dark, false, bypass_user_dismiss, false, original.as_mut())
-                            .await;
-                        call_deadline.resume(Instant::now());
-                        verify_attempted = true;
-                        if outcome.round > 0 {
-                            verify_round = Some(outcome.round);
-                        }
-                        if let Some(reply) = original.and_then(|read| read.response) {
-                            if self.session_generation.load(Ordering::Acquire) != session_gen {
-                                return Err("账号会话已切换，请求已取消".into());
-                            }
-                            silent_cf_revalidated = outcome.passed;
-                            retried = true;
-                            break reply;
-                        }
-                        if outcome.passed {
-                            if is_write {
-                                if is_logged_in
-                                    && !is_logout_exempt_from_session_recovery(&method_upper, url)
-                                {
-                                    self.ensure_rt_cookie_for_write(true).await;
-                                }
-                                return Err("论坛连接已恢复，请确认后重新提交".into());
-                            }
-                            silent_cf_revalidated = true;
-                            force_no_store_replay = true;
-                            if self.session_generation.load(Ordering::Acquire) != session_gen {
-                                return Err("账号会话已切换，请求已取消".to_string());
-                            }
-                            let _ = native_call(
-                                "evaluate",
-                                json!({ "script": "(() => { window.__lindoCsrfCooldownUntil = 0; window.__lindoCsrfPromise = null; return true; })()" }),
-                                4,
-                            )
-                            .await;
-                            continue;
-                        } else {
-                            verify_cooldown_ms = outcome.cooldown_remain_ms;
-                            ineffective_clearance = outcome.ineffective_blocked;
-                            break val;
-                        }
-                    } else if let Some(passed_round) = verify_round {
-                        let freshly_rotated_in_round = carried_cf
-                            .as_deref()
-                            .is_some_and(|cf_val| !cf_val.is_empty() && pre_verify_stale_cf.as_deref() != Some(cf_val));
-                        if freshly_rotated_in_round || st == 429 {
-                            preserve_rotated_cf_on_ineffective = true;
-                        } else {
-                            self.cf_authority
-                                .lock()
-                                .unwrap()
-                                .note_challenged(carried_cf.as_deref());
-                        }
-                        let mut coord = self.verify_coord.lock().unwrap();
-                        if is_write && st != 429 {
-                            coord.note_write_challenge();
-                        }
-                        verify_cooldown_ms = coord.record_ineffective_clearance(passed_round, Instant::now());
-                        ineffective_clearance = true;
-                        break val;
-                    }
-                }
-            }
-
-            // Synchronous self-healing & single transparent replay on transient unauthenticated cookie hiccups:
-            // - Discourse returns 403 `not_logged_in` for unauthenticated writes/notifications,
-            // - and 404 `not_found` (with empty `X-Discourse-Username`) for unauthenticated Private Messages / restricted topics or `/session/current.json`!
-            if !in_verification
+            if idempotent
                 && !auth_replayed
                 && is_logged_in
                 && !is_timings_req
@@ -5347,11 +2958,6 @@ impl BridgeEngine {
             if is_write && !is_challenge_429 {
                 self.verify_coord.lock().unwrap().note_write_challenge();
             }
-            let lower_body = body.to_ascii_lowercase();
-            if lower_body.contains("<title>something went wrong</title>") || lower_body.contains("error code: 1034") {
-                crate::ech_desktop::rotate_sticky_ip();
-                let _ = self.purge_cf_clearance_for_reverify().await;
-            }
             let had_healthy_cf = self.cf_authority.lock().unwrap().has_healthy_incumbent();
             let carried_cf = {
                 let raw = self.state.lock().unwrap().raw_cookies.clone();
@@ -5378,14 +2984,14 @@ impl BridgeEngine {
                 };
                 rt.bg_challenge_until = Some(now + Duration::from_secs(bg_cool_secs));
             } else {
-                if !is_challenge_429 && !preserve_rotated_cf_on_ineffective && !ineffective_clearance {
+                if !is_challenge_429 {
                     self.cf_authority
                         .lock()
                         .unwrap()
                         .note_challenged(carried_cf.as_deref());
                 }
                 if !in_verification
-                    && ineffective_clearance
+                    && !is_challenge_429
                     && self.verify_coord.lock().unwrap().pending_connection().is_none()
                 {
                     self.inner.lock().unwrap().cf_attention_notified = true;
@@ -5466,23 +3072,23 @@ impl BridgeEngine {
                 }
             }
         }
-        if status == 429 {
-            let retry_after_hdr = eval_res.get("retryAfter").and_then(|v| v.as_str());
-            let reset_hdr = eval_res.get("rateLimitReset").and_then(|v| v.as_str());
-            let now_epoch_secs = (now_epoch_ms() / 1000) as i64;
-            let retry_after_secs =
-                parse_retry_after_secs(retry_after_hdr, reset_hdr, &body, now_epoch_secs).map(|secs| secs.min(604_800));
-            if !is_timings_req {
-                self.api_pacer.lock().unwrap().on_rate_limit(Instant::now());
-                if !is_challenge {
-                    rate_limited_ms = retry_after_secs.map(|secs| secs.max(1) * 1000);
-                }
+        if status == 429 && !is_timings_req {
+            self.api_pacer.lock().unwrap().on_rate_limit(Instant::now());
+            rate_limited_ms = server_wait_ms(&eval_res, (now_epoch_ms() / 1000) as i64);
+            if let Some(ms) = rate_limited_ms {
+                self.inner.lock().unwrap().extend_rate_limit(Instant::now(), Duration::from_millis(ms));
             }
         }
 
         if !in_verification && !is_background && is_challenge && method_upper == "GET" {
             if !url.contains("/session/") && !url.contains("/user-api-key/") {
                 self.inner.lock().unwrap().last_challenge_url = Some(url.to_string());
+            }
+        }
+
+        if !in_verification && is_challenge && method_upper == "POST" && url == "https://linux.do/posts.json" {
+            if let Some(id) = form.as_ref().and_then(|f| f.get("topic_id")).and_then(|id| id.parse::<u64>().ok()) {
+                self.inner.lock().unwrap().last_challenge_url = Some(format!("https://linux.do/t/{id}"));
             }
         }
 
@@ -5916,11 +3522,10 @@ impl BridgeEngine {
             }}))()"#
         );
 
-        let mut budget = AttemptBudget::for_request(false);
-        let mut verify_attempted = false;
-        let mut verify_round: Option<u64> = None;
-        let mut verify_cooldown_ms: u64 = 0;
-        let mut ineffective_clearance = false;
+        let verify_attempted = false;
+        let verify_round: Option<u64> = None;
+        let verify_cooldown_ms: u64 = 0;
+        let ineffective_clearance = false;
         let mut origin_reloaded_once = false;
 
         let res: Value = loop {
@@ -5931,7 +3536,6 @@ impl BridgeEngine {
             let _permit = self.priority_gate.acquire(RequestPriority::High).await;
             let _fg = FgRequestGuard::enter(&self.active_fg_requests);
             self.ensure_ready(false).await?;
-            self.ensure_rt_cookie_for_write(false).await;
 
             let eval_val = {
                 let _nav = self.nav_lock.read().await;
@@ -5949,86 +3553,6 @@ impl BridgeEngine {
             if let Some(net_err) = eval_val.get("netErr").and_then(|v| v.as_str()) {
                 return Err(format!("上传请求超时或中断: {net_err}"));
             }
-            let st = eval_val.get("status").and_then(|v| v.as_u64()).unwrap_or(500) as u16;
-            let bd = eval_val.get("body").and_then(|v| v.as_str()).unwrap_or("");
-            let cf = eval_val.get("challenge").and_then(|v| v.as_str()).unwrap_or("");
-            let ct = eval_val.get("contentType").and_then(|v| v.as_str()).unwrap_or("");
-            let is_cf = Self::is_cf_challenge_response(st, cf, ct, bd);
-
-            if is_cf && cf.eq_ignore_ascii_case("challenge") {
-                if st != 429 {
-                    self.verify_coord.lock().unwrap().note_write_challenge();
-                }
-                let carried_cf = {
-                    let raw = self.state.lock().unwrap().raw_cookies.clone();
-                    Self::parse_cookie_map(&raw).remove("cf_clearance")
-                };
-                if budget.try_consume_cf() {
-                    let in_ineffective_cooldown = self
-                        .verify_coord
-                        .lock()
-                        .unwrap()
-                        .snapshot(Instant::now())
-                        .cooldown_is_ineffective;
-                    if !in_ineffective_cooldown && st != 429 {
-                        self.cf_authority
-                            .lock()
-                            .unwrap()
-                            .note_challenged(carried_cf.as_deref());
-                    }
-                    drop(_fg);
-                    drop(_permit);
-                    drop(_acct);
-                    self.emit_net_health_diag(
-                        app,
-                        "WARN",
-                        "cf_challenge_detected",
-                        Some(&format!("method=POST url=https://linux.do/uploads.json status={st}")),
-                    );
-                    let is_dark = self.current_is_dark();
-                    let outcome = self
-                        .coordinate_cf_verification_ext(
-                            app,
-                            VerifyPresentation::Blocking,
-                            is_dark,
-                            false,
-                            true,
-                        )
-                        .await;
-                    verify_attempted = true;
-                    if outcome.round > 0 {
-                        verify_round = Some(outcome.round);
-                    }
-                    if outcome.passed {
-                        self.ensure_rt_cookie_for_write(true).await;
-                        return Err("论坛连接已恢复，请重新选择要上传的文件".into());
-                    }
-                    verify_cooldown_ms = outcome.cooldown_remain_ms;
-                    ineffective_clearance = outcome.ineffective_blocked;
-                    break eval_val;
-                } else if let Some(passed_round) = verify_round {
-                    let now_ms = now_epoch_ms();
-                    let freshly_rotated = carried_cf.as_deref().is_some_and(|cf_val| {
-                        self.cf_authority
-                            .lock()
-                            .unwrap()
-                            .is_freshly_rotated_within(cf_val, 30_000, now_ms)
-                    });
-                    if !freshly_rotated && st != 429 {
-                        self.cf_authority
-                            .lock()
-                            .unwrap()
-                            .note_challenged(carried_cf.as_deref());
-                    }
-                    let mut coord = self.verify_coord.lock().unwrap();
-                    if st != 429 {
-                        coord.note_write_challenge();
-                    }
-                    verify_cooldown_ms = coord.record_ineffective_clearance(passed_round, Instant::now());
-                    ineffective_clearance = true;
-                    break eval_val;
-                }
-            }
             break eval_val;
         };
 
@@ -6038,7 +3562,7 @@ impl BridgeEngine {
         let ct_hdr = res.get("contentType").and_then(|v| v.as_str()).unwrap_or("");
         let is_challenge = Self::is_cf_challenge_response(status, cf_hdr, ct_hdr, &body);
         let is_unauthenticated = Self::is_unauthenticated_response(status, &body);
-        if is_challenge && self.verify_coord.lock().unwrap().pending_connection().is_none() {
+        if is_challenge && status != 429 && self.verify_coord.lock().unwrap().pending_connection().is_none() {
             self.inner.lock().unwrap().cf_attention_notified = true;
             let _ = app.emit("lindo://cf-attention-needed", true);
         } else if (200..300).contains(&status) && !is_challenge {
@@ -6069,11 +3593,7 @@ impl BridgeEngine {
                 }
             }
         }
-        let rate_limited_ms = if status == 429 && !is_challenge {
-            let seconds = parse_retry_after_secs(res.get("retryAfter").and_then(|v| v.as_str()), None, &body,
-                (now_epoch_ms() / 1000) as i64).unwrap_or(5).clamp(1, 604_800);
-            Some(seconds * 1000)
-        } else { None };
+        let rate_limited_ms = server_wait_ms(&res, (now_epoch_ms() / 1000) as i64);
         let body_bytes = body.len();
         Ok(SiteHttpResponse {
             status,
@@ -6205,6 +3725,7 @@ impl BridgeEngine {
         let ech_mode_pref = self.state.lock().unwrap().preferences.ech_routing_mode.clone();
         let ech_state = crate::ech_desktop::refresh_status_snapshot(&ech_mode_pref);
         DiagRuntimeSnapshot {
+            startup_log: String::new(),
             os: std::env::consts::OS.to_string(),
             arch: std::env::consts::ARCH.to_string(),
             bridge_ua,
@@ -6426,18 +3947,8 @@ impl BridgeEngine {
         manual: bool,
         force_refresh: bool,
     ) -> Result<bool, String> {
-        if !login {
-            let pres = if manual {
-                VerifyPresentation::Manual
-            } else {
-                VerifyPresentation::Blocking
-            };
-            let outcome = self
-                .coordinate_cf_verification_with_force(app, pres, is_dark, false, false, force_refresh, None)
-                .await;
-            return Ok(outcome.passed);
-        }
-        self.verify_internal(app, true, is_dark, None).await
+        let _ = (manual, force_refresh);
+        self.verify_internal(app, login, is_dark, None).await
     }
 
     pub async fn verify_with_otp(
@@ -6507,30 +4018,10 @@ impl BridgeEngine {
         None
     }
 
-    pub(crate) fn challenge_url_to_html_url(_challenge_url: &str) -> String {
-        // Dedicated Cloudflare verification endpoint:
-        // - Always intercepted by Cloudflare to issue/refresh `cf_clearance` (unlike `/` which often skips GET challenges);
-        // - Returns lightweight Discourse origin 404 once cleared (never loading heavy feeds, `Log In` guest chrome, or Rails 500 `Oops`!).
-        "https://linux.do/challenge".to_string()
-    }
-
-    pub(crate) fn challenge_url_to_probe_get_url(challenge_url: &str) -> String {
-        if let Some(tid) = Self::extract_topic_id_from_url(challenge_url) {
-            return format!("https://linux.do/t/{tid}.json?track_visit=false");
-        }
-        let clean_path = challenge_url
-            .split(['?', '#'])
-            .next()
-            .unwrap_or("");
-        if clean_path.starts_with("https://linux.do/")
-            && clean_path.ends_with(".json")
-            && !clean_path.ends_with("/posts.json")
-            && !clean_path.contains("/post_actions")
-            && !clean_path.contains("/timings")
-        {
-            return challenge_url.to_string();
-        }
-        "https://linux.do/latest.json?no_definitions=true".to_string()
+    fn verification_page(challenged_url: Option<&str>) -> String {
+        challenged_url.and_then(Self::extract_topic_id_from_url)
+            .map(|id| format!("https://linux.do/t/{id}"))
+            .unwrap_or_else(|| "https://linux.do/".to_string())
     }
 
     async fn run_verify_loop(
@@ -6540,1097 +4031,66 @@ impl BridgeEngine {
         is_dark: bool,
         otp_token: Option<&str>,
     ) -> Result<bool, String> {
+        let _navigation = self.nav_lock.write().await;
         native_call("init", json!({}), 10).await?;
         self.inner.lock().unwrap().initialized = true;
-
-        let is_otp_flow = otp_token.is_some();
-        if login {
-            // Clear stale Discourse `_t` / `_forum_session` before fresh interactive login while keeping Cloudflare cookies untouched.
+        if login || otp_token.is_some() {
             self.sweep_auth_cookies(true, None).await;
-            self.inner.lock().unwrap().last_seeded_token = String::new();
-        } else if !is_otp_flow {
-            self.seed_session_verified(true).await?;
         }
-        let recovery_url = {
-            let rt = self.inner.lock().unwrap();
-            if login || is_otp_flow {
-                "https://linux.do/session/current.json".to_string()
-            } else {
-                rt.last_challenge_url
-                    .clone()
-                    .unwrap_or_else(|| "https://linux.do/latest.json".to_string())
+        let target = match otp_token {
+            Some(token) => {
+                let mut url = url::Url::parse("https://linux.do/session/otp/").unwrap();
+                url.path_segments_mut().unwrap().pop_if_empty().push(token);
+                url.to_string()
             }
+            None if login => "https://linux.do/login".to_string(),
+            None => Self::verification_page(self.inner.lock().unwrap().last_challenge_url.as_deref()),
         };
-        let initial_url = if let Some(otp) = otp_token {
-            format!("https://linux.do/session/otp/{otp}")
-        } else if login {
-            "https://linux.do/login".to_string()
-        } else {
-            Self::challenge_url_to_html_url(&recovery_url)
-        };
-        let probe_get_url = Self::challenge_url_to_probe_get_url(&recovery_url);
-
-        let had_challenged_before_verify = if !login && !is_otp_flow {
-            self.cf_authority
-                .lock()
-                .map(|a| a.last_challenged.is_some())
-                .unwrap_or(false)
-        } else {
-            false
-        };
-        let mut stale_cf: std::collections::HashSet<String> =
-            self.browser_cf_clearances().await.into_iter().collect();
-        let mut stale_purged_once = false;
-        if had_challenged_before_verify {
-            let purged = self.purge_cf_clearance_for_reverify().await;
-            for p in purged {
-                stale_cf.insert(p);
-            }
-            stale_purged_once = true;
-        }
-
-        let mut mask_visible = false;
-        if !login && !is_otp_flow {
-            mask_visible = true;
-            let _ = native_call(
-                "setVerifyMask",
-                json!({
-                    "visible": true,
-                    "dark": is_dark,
-                    "message": "校验连接中…"
-                }),
-                4,
-            )
-            .await;
-        } else {
-            let _ = native_call("setVerifyMask", json!({ "visible": false, "dark": is_dark }), 4).await;
-        }
-
-        let mut expected_leaving_nonce: Option<(String, Instant)> = {
-            let nav_nonce = self.next_nav_nonce();
-            self.stamp_leaving_nonce(&nav_nonce).await;
-            Some((nav_nonce, Instant::now()))
-        };
-        native_call("navigate", json!({ "url": initial_url }), 10).await?;
-        let mut panel_shown = false;
-        if login {
-            panel_shown = true;
-            native_call("show", json!({ "dark": is_dark, "login": true }), 8).await?;
-        }
-
-        let mut requested_login = login || is_otp_flow;
-        let mut otp_submitted = false;
-        let mut challenge_ticks = 0u32;
-        let mut quiet_rounds = 0u32;
-        let mut clean_ip_settle_ticks = 0u32;
-        let mut clean_ip_probe_attempts = 0u32;
-        let mut fallback_main_site_tried = false;
-        let mut probed_fresh_cfs: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut non_2xx_stage_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut candidate_transient_retries: HashMap<String, u32> = HashMap::new();
-        let mut next_xhr_probe_at: Option<Instant> = None;
-        let mut seen_challenge_in_round = false;
-        let mut prev_loading = true;
-        let mut post_challenge_navs = 0u32;
-        let mut candidate_nav_baseline = 0u32;
-        let mut rejected_403_candidates = 0u32;
-        let mut post_challenge_nav_at: Option<Instant> = None;
-        let mut post_challenge_doc_ready_at: Option<Instant> = None;
-        let mut last_reload_epoch: Option<u64> = None;
-        let mut terminated_reloaded = false;
-        let mut last_current_session_poll: Option<Instant> = None;
-        let loop_started = Instant::now();
-        let deadline = loop_started + Duration::from_secs(180);
-
+        let needs_user = login || otp_token.is_some();
+        let leaving = self.next_nav_nonce();
+        self.stamp_leaving_nonce(&leaving).await;
+        native_call("navigate", json!({ "url": target }), 10).await?;
+        native_call("show", json!({ "dark": is_dark, "login": needs_user, "forumConnection": !needs_user }), 8).await?;
+        let forum_page = include_str!("../../../composeApp/src/androidMain/assets/visible-forum-page.js");
+        let check = format!("window.__lindoLeavingNonce === {} ? null : ({})", json!(leaving), forum_page.trim());
+        let mut saw_challenge = false;
+        let mut forum_ready = false;
+        emit_diag(app, "INFO", "AUTH", "SiteWindow", "已打开站点页面，等待用户完成操作", None);
+        let deadline = Instant::now() + Duration::from_secs(300);
         while Instant::now() < deadline {
-            let poll_sleep = if requested_login { 500 } else { 220 };
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_millis(poll_sleep)) => {}
-                _ = self.verify_event_notify.notified() => {}
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let status = native_call("status", json!({}), 5).await?;
+            let closed = status["cancelled"] == true;
+            if closed && (needs_user || !forum_ready) { return Ok(false); }
+            if status["loading"] == true { continue; }
+            let page = native_call("evaluate", json!({ "isolated": true, "script": check }), 5).await?;
+            if page["challenge"] == true { saw_challenge = true; }
+            forum_ready = page["forum"] == true;
+            if !forum_ready || (!needs_user && !saw_challenge && !closed) { continue; }
+            let user = Self::extract_current_user(&page.to_string());
+            if needs_user && user.is_none() { continue; }
+            if !self.sync_cookies_from_webkit(false).await? && needs_user { continue; }
+            if let Some(profile) = user.filter(|_| needs_user) {
+                self.commit_authenticated_user(app, profile);
             }
-
-            let status_obj = native_call("status", json!({}), 6).await?;
-            let user_cancelled = status_obj.get("cancelled").and_then(|v| v.as_bool()) == Some(true);
-            let native_loading = status_obj.get("loading").and_then(|v| v.as_bool()) == Some(true);
-            let native_origin_404 = status_obj.get("origin404").and_then(|v| v.as_bool()) == Some(true);
-            let native_interactive = status_obj
-                .get("interactiveRequired")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let native_user_reloading = status_obj
-                .get("userReloading")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let native_reload_epoch = status_obj
-                .get("reloadEpoch")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            let native_post_challenge_navs = status_obj
-                .get("postChallengeNavs")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as u32;
-            let native_mask_visible = status_obj.get("maskVisible").and_then(|v| v.as_bool());
-            let native_mask_message = status_obj
-                .get("maskMessage")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let native_nav_error = status_obj
-                .get("error")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let native_terminated = status_obj
-                .get("processTerminated")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-
-            // Always sync Rust's mask flag with native WKWebView truth so manual reload or native callbacks never desync!
-            if let Some(vis) = native_mask_visible {
-                mask_visible = vis;
-            }
-            match last_reload_epoch {
-                None => {
-                    last_reload_epoch = Some(native_reload_epoch);
-                }
-                Some(prev) if prev != native_reload_epoch => {
-                    last_reload_epoch = Some(native_reload_epoch);
-                    challenge_ticks = 0;
-                    quiet_rounds = 0;
-                    clean_ip_settle_ticks = 0;
-                    clean_ip_probe_attempts = 0;
-                    fallback_main_site_tried = false;
-                    seen_challenge_in_round = false;
-                    post_challenge_navs = 0;
-                    candidate_nav_baseline = 0;
-                    rejected_403_candidates = 0;
-                    non_2xx_stage_keys.clear();
-                    candidate_transient_retries.clear();
-                    next_xhr_probe_at = None;
-                    post_challenge_nav_at = None;
-                    post_challenge_doc_ready_at = None;
-                    prev_loading = true;
-                    expected_leaving_nonce = None;
-                    emit_diag(
-                        app,
-                        "INFO",
-                        "AUTH",
-                        "VerifyReload",
-                        "安全确认弹窗已手动刷新，重新加载验证",
-                        None,
-                    );
-                }
-                _ => {}
-            }
-            if user_cancelled {
-                let observed_on_cancel = self.browser_cf_clearances().await;
-                let rotated_on_cancel = {
-                    let auth = self.cf_authority.lock().unwrap();
-                    auth.select_rotated_verify_candidate(
-                        &observed_on_cancel,
-                        &stale_cf,
-                        &probed_fresh_cfs,
-                    )
-                    .map(|s| s.to_string())
-                };
-                if let Some(rot_cf) = rotated_on_cancel {
-                    self.cf_authority.lock().unwrap().mark_rotation_open();
-                    let _ = self.sync_cookies_from_webkit_verified(false, true).await;
-                    self.cf_authority
-                        .lock()
-                        .unwrap()
-                        .note_verify_rotated(&rot_cf, now_epoch_ms());
-                    if !login && !requested_login && !is_otp_flow {
-                        let _ = native_call("hide", json!({}), 5).await;
-                        self.bg_challenge_tracker.lock().unwrap().reset();
-                        {
-                            let mut rt = self.inner.lock().unwrap();
-                            rt.last_challenge_url = None;
-                            rt.fg_challenge_until = None;
-                            rt.bg_challenge_until = None;
-                            rt.bootstrap_challenged = false;
-                            rt.challenge_429_streak = 0;
-                            rt.cf_attention_notified = false;
-                        }
-                        {
-                            let _nav = self.nav_lock.write().await;
-                            let _ = self.restore_about_origin_context_after_verify(true).await;
-                        }
-                        let _ = app.emit("lindo://cf-attention-needed", false);
-                        let _ = app.emit("lindo://verified", ());
-                        return Ok(true);
-                    }
-                }
-                return Ok(false);
-            }
-            if !login && !requested_login && native_terminated && !terminated_reloaded {
-                terminated_reloaded = true;
-                challenge_ticks = 0;
-                quiet_rounds = 0;
-                clean_ip_settle_ticks = 0;
-                clean_ip_probe_attempts = 0;
-                emit_diag(
-                    app,
-                    "WARN",
-                    "AUTH",
-                    "VerifyRecover",
-                    "安全确认 WebView 进程异常中断，自动重新加载",
-                    None,
-                );
-                mask_visible = true;
-                let _ = native_call(
-                    "setVerifyMask",
-                    json!({ "visible": true, "dark": is_dark, "message": "正在重新加载验证…" }),
-                    4,
-                )
-                .await;
-                let nav_nonce = self.next_nav_nonce();
-                self.stamp_leaving_nonce(&nav_nonce).await;
-                expected_leaving_nonce = Some((nav_nonce, Instant::now()));
-                let _ = native_call("navigate", json!({ "url": "https://linux.do/challenge" }), 8).await;
-                continue;
-            }
-            if !login && !requested_login && native_user_reloading {
-                challenge_ticks = 0;
-                quiet_rounds = 0;
-                if !panel_shown && loop_started.elapsed() >= Duration::from_millis(1200) {
-                    panel_shown = true;
-                    let _ = native_call("show", json!({ "dark": is_dark, "login": false }), 8).await;
-                }
-                continue;
-            }
-
-            if !native_nav_error.is_empty() && !native_loading {
-                return Err("页面连接中断，请检查网络后重试".to_string());
-            }
-            // NEVER include `script[src*="challenge-platform"]` (present passively on normal & 404 Discourse pages!),
-            // and ALWAYS evaluate `isOrigin404` BEFORE `explicitChallenge` so `/challenge` -> 404 closes reliably!
-            let probe = native_call(
-                "evaluate",
-                json!({
-                    "isolated": true,
-                    "script": r#"(() => {
-                        const leavingNonce = (typeof window.__lindoLeavingNonce === 'string') ? window.__lindoLeavingNonce : '';
-                        const site = location.origin === 'https://linux.do';
-                        const complete = document.readyState === 'complete';
-                        const domReady = document.readyState === 'interactive' || complete;
-                        const csrfVal = document.querySelector('meta[name="csrf-token"]')?.content || null;
-                        const hasCsrf = !!csrfVal;
-                        const preloadedEl = document.getElementById('data-preloaded');
-                        const hasPreloaded = !!preloadedEl;
-                        const hasDiscourseDom = hasPreloaded || !!document.querySelector('header.d-header, #main-outlet .topic-list, #main-outlet #topic-title, #main-outlet .container, #d-splash');
-                        const isOtpPage = location.pathname.indexOf('/session/otp/') === 0;
-                        const isChallengePath = location.pathname === '/challenge';
-                        const isLoginPage = location.pathname === '/login'
-                            || location.pathname.indexOf('/login/') === 0
-                            || location.pathname.indexOf('/signup') === 0
-                            || location.pathname.indexOf('/u/email-login') === 0
-                            || location.pathname.indexOf('/session/email-login') === 0
-                            || location.pathname.indexOf('/auth/') === 0;
-                        const bodyText = (document.body?.innerText || '').trim();
-                        const lowerHtml = ((document.documentElement?.innerHTML || '') + ' ' + (document.title || '')).toLowerCase();
-                        const isOrigin404 = site && (
-                            !!document.querySelector('.page-not-found, .discourse-no-results, #main-outlet .not-found-container')
-                            || lowerHtml.includes('page-not-found')
-                            || lowerHtml.includes('discourse-no-results')
-                            || lowerHtml.includes('"errortype":"notfound"')
-                            || lowerHtml.includes('404-body')
-                            || lowerHtml.includes('exist or is private')
-                            || lowerHtml.includes('page you requested')
-                            || lowerHtml.includes('该页面不存在')
-                        );
-                        const explicitChallenge = !isOrigin404 && (
-                            !!document.querySelector('#challenge-running, #challenge-stage, #challenge-form, .cf-turnstile, #turnstile-wrapper, iframe[src*="challenges.cloudflare.com"]')
-                            || /^(Just a moment|请稍候|Attention Required|Security Check)/i.test(document.title || '')
-                        );
-                        const widgetIframe = document.querySelector('iframe[src*="challenges.cloudflare.com"], #turnstile-wrapper iframe, .cf-turnstile iframe');
-                        const widgetIframeRect = widgetIframe ? widgetIframe.getBoundingClientRect() : null;
-                        const widgetHost = document.querySelector('#turnstile-wrapper, .cf-turnstile, #challenge-stage > div');
-                        const widgetHostRect = widgetHost ? widgetHost.getBoundingClientRect() : null;
-                        const hasRenderedWidget =
-                            !!(widgetIframeRect && widgetIframeRect.width >= 80 && widgetIframeRect.height >= 30)
-                            || !!(widgetHostRect && widgetHostRect.width >= 220 && widgetHostRect.height >= 55);
-                        const isDiscourseOops = site && complete && !explicitChallenge && /discussion forum encountered an unexpected problem/i.test(bodyText);
-                        const isCfErrorPage = site && !isOrigin404 && (
-                            /^(Something went wrong|Access denied)/i.test(document.title || '')
-                            || /error code:\s*1034\b/i.test(bodyText)
-                        );
-                        const missingDiscourseBoot = site && complete && !hasCsrf && !isOrigin404 && !isDiscourseOops && !isCfErrorPage && !bodyText.startsWith('{');
-                        let preloadedUserJson = null;
-                        if (site && domReady && hasCsrf && hasPreloaded && !explicitChallenge) {
-                            try {
-                                const raw = preloadedEl.getAttribute('data-preloaded') || preloadedEl.textContent || '';
-                                if (raw) {
-                                    const outer = JSON.parse(raw);
-                                    if (outer && typeof outer.currentUser === 'string' && outer.currentUser.length > 2) {
-                                        preloadedUserJson = JSON.stringify({ current_user: JSON.parse(outer.currentUser) });
-                                    } else if (outer && outer.currentUser && typeof outer.currentUser === 'object') {
-                                        preloadedUserJson = JSON.stringify({ current_user: outer.currentUser });
-                                    }
-                                }
-                            } catch (_) {}
-                        }
-                        return {
-                            leavingNonce,
-                            site,
-                            domReady,
-                            complete,
-                            hasCsrf,
-                            csrfVal,
-                            hasPreloaded,
-                            hasDiscourseDom,
-                            isOtpPage,
-                            isChallengePath,
-                            isOrigin404,
-                            isLoginPage,
-                            isDiscourseOops,
-                            isCfErrorPage,
-                            preloadedUserJson,
-                            explicitChallenge,
-                            hasRenderedWidget,
-                            challenge: !isOrigin404 && (explicitChallenge || missingDiscourseBoot)
-                        };
-                    })()"#
-                }),
-                8,
-            )
-            .await
-            .ok();
-
-            if crate::platform_bridge::CAPS.linux_webkit_quirks
-                && probe.is_none()
-                && native_loading
-                && !user_cancelled
-                && !native_origin_404
             {
-                continue;
+                let mut rt = self.inner.lock().unwrap();
+                rt.origin_ready = true;
+                rt.bootstrap_challenged = false;
+                rt.cf_attention_notified = false;
+                rt.fg_challenge_until = None;
+                rt.bg_challenge_until = None;
             }
-
-            if let Some((ref exp_nonce, stamped_at)) = expected_leaving_nonce {
-                let obs_leaving = probe
-                    .as_ref()
-                    .and_then(|p| p.get("leavingNonce")?.as_str());
-                let (hold_wait, clear_nonce) = evaluate_leaving_nonce_guard(
-                    exp_nonce,
-                    obs_leaving,
-                    probe.is_some(),
-                    stamped_at.elapsed().as_millis() as u64,
-                    10_000,
-                );
-                if clear_nonce {
-                    expected_leaving_nonce = None;
-                }
-                if hold_wait {
-                    continue;
-                }
-            }
-
-            let page_settled = !native_loading
-                && probe
-                    .as_ref()
-                    .map(|p| {
-                        p.get("site").and_then(|v| v.as_bool()) == Some(true)
-                            && p.get("domReady").and_then(|v| v.as_bool()) == Some(true)
-                    })
-                    .unwrap_or(false);
-
-            let is_cf_error_page = probe
-                .as_ref()
-                .and_then(|p| p.get("isCfErrorPage")?.as_bool())
-                .unwrap_or(false);
-            let is_discourse_oops = probe
-                .as_ref()
-                .and_then(|p| p.get("isDiscourseOops")?.as_bool())
-                .unwrap_or(false);
-            let dom_origin_404 = probe
-                .as_ref()
-                .and_then(|p| p.get("isOrigin404")?.as_bool())
-                .unwrap_or(false);
-            let is_origin_404 = native_origin_404 || dom_origin_404;
-            let explicit_challenge = !is_origin_404
-                && probe
-                    .as_ref()
-                    .and_then(|p| p.get("explicitChallenge")?.as_bool())
-                    .unwrap_or(false);
-            let has_rendered_widget = !is_origin_404
-                && probe
-                    .as_ref()
-                    .and_then(|p| p.get("hasRenderedWidget")?.as_bool())
-                    .unwrap_or(false);
-            let in_challenge = !is_origin_404
-                && probe
-                    .as_ref()
-                    .and_then(|p| p.get("challenge")?.as_bool())
-                    .unwrap_or(false);
-            let ready = probe
-                .as_ref()
-                .map(|p| {
-                    p.get("site").and_then(|v| v.as_bool()) == Some(true)
-                        && p.get("domReady").and_then(|v| v.as_bool()) == Some(true)
-                        && p.get("hasCsrf").and_then(|v| v.as_bool()) == Some(true)
-                        && p.get("hasDiscourseDom").and_then(|v| v.as_bool()) == Some(true)
-                        && p.get("isOtpPage").and_then(|v| v.as_bool()) != Some(true)
-                })
-                .unwrap_or(false);
-
-            if is_cf_error_page || is_discourse_oops {
-                if panel_shown {
-                    if mask_visible {
-                        mask_visible = false;
-                        let _ = native_call("setVerifyMask", json!({ "visible": false, "dark": is_dark }), 4).await;
-                    }
-                    continue;
-                }
-                break;
-            }
-
-            if !native_user_reloading {
-                let nav_advanced = native_post_challenge_navs > post_challenge_navs
-                    || (seen_challenge_in_round && !prev_loading && native_loading);
-                if nav_advanced {
-                    post_challenge_navs = post_challenge_navs
-                        .saturating_add(1)
-                        .max(native_post_challenge_navs);
-                    post_challenge_nav_at = Some(Instant::now());
-                    post_challenge_doc_ready_at = None;
-                }
-            }
-            prev_loading = native_loading;
-
-            if in_challenge {
-                seen_challenge_in_round = true;
-                quiet_rounds = 0;
-                challenge_ticks += 1;
-
-                let mut effective_candidate_navs =
-                    post_challenge_navs.saturating_sub(candidate_nav_baseline);
-                let mut native_confirm_mask_active =
-                    mask_visible && native_mask_message == "正在确认验证结果…";
-                if page_settled
-                    && (effective_candidate_navs >= 1 || native_confirm_mask_active)
-                    && post_challenge_doc_ready_at.is_none()
-                {
-                    post_challenge_doc_ready_at = Some(Instant::now());
-                }
-                if native_confirm_mask_active && post_challenge_nav_at.is_none() {
-                    post_challenge_nav_at = Some(Instant::now());
-                }
-                let is_post_submit_confirm =
-                    effective_candidate_navs >= 1 || native_confirm_mask_active;
-                let backoff_ready = next_xhr_probe_at.is_none_or(|t| Instant::now() >= t);
-                if page_settled && backoff_ready && (is_post_submit_confirm || challenge_ticks >= 10) {
-                    match self
-                        .confirm_fresh_cf_clearance_via_xhr(
-                            app,
-                            &mut stale_cf,
-                            &mut probed_fresh_cfs,
-                            &mut non_2xx_stage_keys,
-                            &mut candidate_transient_retries,
-                            true,
-                            effective_candidate_navs,
-                        )
-                        .await
-                    {
-                        ConfirmFreshXhrStep::Confirmed {
-                            winner: rotated_cf,
-                            csrf: fresh_csrf,
-                            ..
-                        } => {
-                            self.cf_authority.lock().unwrap().mark_rotation_open();
-                            let _ = self.sync_cookies_from_webkit_verified(false, true).await;
-                            self.cf_authority
-                                .lock()
-                                .unwrap()
-                                .note_verify_rotated(&rotated_cf, now_epoch_ms());
-                            if let Some(ref tok) = fresh_csrf {
-                                self.apply_verified_csrf_to_bridge(tok).await;
-                            }
-                            if is_otp_flow && !otp_submitted {
-                                // Rotated cf_clearance confirmed while `/session/otp/...` or `/challenge` re-challenged:
-                                // navigate straight to the OTP endpoint once so form redemption finishes without a 2nd shield!
-                                challenge_ticks = 0;
-                                seen_challenge_in_round = false;
-                                candidate_nav_baseline = post_challenge_navs;
-                                let nav_nonce = self.next_nav_nonce();
-                                self.stamp_leaving_nonce(&nav_nonce).await;
-                                expected_leaving_nonce = Some((nav_nonce, Instant::now()));
-                                let _ = native_call("navigate", json!({ "url": initial_url }), 8).await;
-                                continue;
-                            } else if requested_login {
-                                challenge_ticks = 0;
-                                seen_challenge_in_round = false;
-                                candidate_nav_baseline = post_challenge_navs;
-                                let nav_nonce = self.next_nav_nonce();
-                                self.stamp_leaving_nonce(&nav_nonce).await;
-                                expected_leaving_nonce = Some((nav_nonce, Instant::now()));
-                                let _ = native_call("navigate", json!({ "url": "https://linux.do/" }), 8).await;
-                                continue;
-                            } else {
-                                let _ = native_call("hide", json!({}), 5).await;
-                                self.bg_challenge_tracker.lock().unwrap().reset();
-                                {
-                                    let mut rt = self.inner.lock().unwrap();
-                                    rt.last_challenge_url = None;
-                                    rt.fg_challenge_until = None;
-                                    rt.bg_challenge_until = None;
-                                    rt.bootstrap_challenged = false;
-                                    rt.challenge_429_streak = 0;
-                                    rt.cf_attention_notified = false;
-                                }
-                                {
-                                    let _nav = self.nav_lock.write().await;
-                                    let _ = self.restore_about_origin_context_after_verify(true).await;
-                                }
-                                let _ = app.emit("lindo://cf-attention-needed", false);
-                                let _ = app.emit("lindo://verified", ());
-                                return Ok(true);
-                            }
-                        }
-                        ConfirmFreshXhrStep::BackoffRetry => {
-                            next_xhr_probe_at = Some(Instant::now() + Duration::from_millis(1_500));
-                        }
-                        ConfirmFreshXhrStep::Rejected403 => {
-                            rejected_403_candidates = rejected_403_candidates.saturating_add(1);
-                            candidate_nav_baseline = post_challenge_navs;
-                            effective_candidate_navs = 0;
-                            post_challenge_nav_at = None;
-                            post_challenge_doc_ready_at = None;
-                            challenge_ticks = 0;
-                            next_xhr_probe_at = None;
-                            if rejected_403_candidates >= 2 {
-                                return Ok(false);
-                            }
-                            if native_confirm_mask_active {
-                                native_confirm_mask_active = false;
-                                if native_interactive || has_rendered_widget {
-                                    mask_visible = false;
-                                    let _ = native_call(
-                                        "setVerifyMask",
-                                        json!({ "visible": false, "dark": is_dark }),
-                                        4,
-                                    )
-                                    .await;
-                                } else {
-                                    let _ = native_call(
-                                        "setVerifyMask",
-                                        json!({ "visible": true, "dark": is_dark, "message": "校验连接中…" }),
-                                        4,
-                                    )
-                                    .await;
-                                }
-                            }
-                        }
-                        ConfirmFreshXhrStep::NoCandidate | ConfirmFreshXhrStep::StoppedNon2xx => {}
-                    }
-                }
-
-                if effective_candidate_navs >= 1 || native_confirm_mask_active {
-                    let has_unfailed_candidate = {
-                        let current_cfs = self.browser_cf_clearances().await;
-                        let auth = self.cf_authority.lock().unwrap();
-                        current_cfs.iter().any(|c| {
-                            !c.is_empty()
-                                && !auth.is_challenged(c)
-                                && !probed_fresh_cfs.contains(c)
-                                && !stale_cf.contains(c)
-                        })
-                    };
-                    let backoff_in_flight =
-                        has_unfailed_candidate && next_xhr_probe_at.is_some_and(|t| Instant::now() < t);
-                    let nav_elapsed_ms = post_challenge_nav_at
-                        .map(|t| t.elapsed().as_millis() as u64)
-                        .unwrap_or(0);
-                    let doc_elapsed_ms = post_challenge_doc_ready_at
-                        .map(|t| t.elapsed().as_millis() as u64)
-                        .unwrap_or(0);
-                    if should_hold_post_challenge_confirm_mask(
-                        effective_candidate_navs.max(1),
-                        nav_elapsed_ms,
-                        page_settled,
-                        doc_elapsed_ms,
-                        has_unfailed_candidate || backoff_in_flight,
-                    ) {
-                        continue;
-                    }
-                }
-
-                // Show compact card immediately when `interactiveBegin` or widget rendered, or after 2 ticks (~440ms)
-                if (native_interactive || has_rendered_widget || challenge_ticks >= 2) && !panel_shown {
-                    panel_shown = true;
-                    let _ = native_call("show", json!({ "dark": is_dark, "login": login }), 8).await;
-                }
-                // Reveal the unclipped 480x380 verification sheet once Turnstile is interactive/rendered,
-                // or promptly after ~1.3s so Cloudflare's challenge page is always fully visible & interactive.
-                let ready_to_reveal = native_interactive
-                    || has_rendered_widget
-                    || (explicit_challenge && challenge_ticks >= 6)
-                    || challenge_ticks >= 10;
-                if ready_to_reveal && mask_visible {
-                    mask_visible = false;
-                    let _ = native_call("setVerifyMask", json!({ "visible": false, "dark": is_dark }), 4).await;
-                } else if mask_visible && native_mask_message == "正在确认验证结果…" {
-                    let _ = native_call(
-                        "setVerifyMask",
-                        json!({
-                            "visible": true,
-                            "dark": is_dark,
-                            "message": "校验连接中…"
-                        }),
-                        4,
-                    )
-                    .await;
-                }
-                continue;
-            }
-            challenge_ticks = 0;
-
-            // Pure verification flow (`/challenge`):
-            // Immediately cover any non-challenge page with 0-frame mask, confirm fresh `cf_clearance` / origin reach, and close!
-            if !login && !requested_login {
-                if !mask_visible && (is_origin_404 || ready) {
-                    mask_visible = true;
-                    let _ = native_call(
-                        "setVerifyMask",
-                        json!({
-                            "visible": true,
-                            "dark": is_dark,
-                            "message": "正在确认验证结果…"
-                        }),
-                        4,
-                    )
-                    .await;
-                }
-
-                let current_cfs = self.browser_cf_clearances().await;
-                let has_fresh_cf = {
-                    let auth = self.cf_authority.lock().unwrap();
-                    current_cfs
-                        .iter()
-                        .any(|c| !stale_cf.contains(c) && !auth.is_challenged(c))
-                };
-
-                if has_fresh_cf || is_origin_404 || ready {
-                    quiet_rounds += 1;
-                } else {
-                    quiet_rounds = 0;
-                    if !panel_shown && loop_started.elapsed() >= Duration::from_millis(1200) {
-                        panel_shown = true;
-                        let _ = native_call("show", json!({ "dark": is_dark, "login": false }), 8).await;
-                    }
-                    if mask_visible && native_mask_message == "正在确认验证结果…" {
-                        mask_visible = false;
-                        let _ = native_call("setVerifyMask", json!({ "visible": false, "dark": is_dark }), 4).await;
-                    }
-                    continue;
-                }
-
-                let needed_rounds = if native_origin_404 || has_fresh_cf || ready { 1 } else { 2 };
-                if quiet_rounds < needed_rounds {
-                    continue;
-                }
-
-                let ticket_outcome = {
-                    let auth = self.cf_authority.lock().unwrap();
-                    auth.evaluate_verify_outcome(
-                        &stale_cf,
-                        &current_cfs,
-                        had_challenged_before_verify,
-                        is_origin_404 || ready,
-                    )
-                };
-                match ticket_outcome {
-                    VerifyTicketOutcome::StaleUnchallenged404 => {
-                        if !stale_purged_once {
-                            stale_purged_once = true;
-                            quiet_rounds = 0;
-                            clean_ip_settle_ticks = 0;
-                            clean_ip_probe_attempts = 0;
-                            let purged = self.purge_cf_clearance_for_reverify().await;
-                            for p in purged {
-                                stale_cf.insert(p);
-                            }
-                            let nav_nonce = self.next_nav_nonce();
-                            self.stamp_leaving_nonce(&nav_nonce).await;
-                            expected_leaving_nonce = Some((nav_nonce, Instant::now()));
-                            let _ = native_call(
-                                "navigate",
-                                json!({ "url": "https://linux.do/challenge" }),
-                                8,
-                            )
-                            .await;
-                            continue;
-                        }
-                        let _ = self.sync_cookies_from_webkit_verified(false, false).await;
-                        return Ok(false);
-                    }
-                    VerifyTicketOutcome::Absent => {
-                        if had_challenged_before_verify && !stale_purged_once {
-                            stale_purged_once = true;
-                            quiet_rounds = 0;
-                            clean_ip_settle_ticks = 0;
-                            clean_ip_probe_attempts = 0;
-                            let purged = self.purge_cf_clearance_for_reverify().await;
-                            for p in purged {
-                                stale_cf.insert(p);
-                            }
-                            let nav_nonce = self.next_nav_nonce();
-                            self.stamp_leaving_nonce(&nav_nonce).await;
-                            expected_leaving_nonce = Some((nav_nonce, Instant::now()));
-                            let _ = native_call(
-                                "navigate",
-                                json!({ "url": "https://linux.do/challenge" }),
-                                8,
-                            )
-                            .await;
-                            continue;
-                        }
-                        if !has_rendered_widget && !in_challenge {
-                            clean_ip_settle_ticks = clean_ip_settle_ticks.saturating_add(1);
-                            let mut probe_challenged = false;
-                            let mut csrf_opt: Option<String> = None;
-                            let probe_result = if page_settled {
-                                clean_ip_probe_attempts = clean_ip_probe_attempts.saturating_add(1);
-                                let (res, tok, is_chal, _) = self.probe_clean_origin_csrf_via_xhr().await;
-                                probe_challenged = is_chal;
-                                csrf_opt = tok;
-                                Some(res)
-                            } else {
-                                None
-                            };
-                            match decide_clean_ip_settle_action(
-                                page_settled,
-                                clean_ip_settle_ticks,
-                                probe_result,
-                                clean_ip_probe_attempts,
-                            ) {
-                                CleanIpSettleAction::WaitNoReload => {
-                                    continue;
-                                }
-                                CleanIpSettleAction::Proceed {
-                                    clean_ip_csrf_200_ok: true,
-                                } => {
-                                    if let Some(ref tok) = csrf_opt {
-                                        self.apply_verified_csrf_to_bridge(tok).await;
-                                    }
-                                }
-                                CleanIpSettleAction::Proceed {
-                                    clean_ip_csrf_200_ok: false,
-                                } => {
-                                    if probe_challenged && !fallback_main_site_tried {
-                                        fallback_main_site_tried = true;
-                                        quiet_rounds = 0;
-                                        clean_ip_settle_ticks = 0;
-                                        clean_ip_probe_attempts = 0;
-                                        let nav_nonce = self.next_nav_nonce();
-                                        self.stamp_leaving_nonce(&nav_nonce).await;
-                                        expected_leaving_nonce = Some((nav_nonce, Instant::now()));
-                                        let _ = native_call(
-                                            "navigate",
-                                            json!({ "url": "https://linux.do/" }),
-                                            8,
-                                        )
-                                        .await;
-                                        continue;
-                                    }
-                                    let _ = self.sync_cookies_from_webkit_verified(false, false).await;
-                                    return Ok(false);
-                                }
-                            }
-                        }
-                    }
-                    VerifyTicketOutcome::Rotated | VerifyTicketOutcome::ExistingValid => {}
-                }
-                let ticket_verified = matches!(
-                    ticket_outcome,
-                    VerifyTicketOutcome::Rotated | VerifyTicketOutcome::ExistingValid
-                );
-
-                let has_preloaded = probe
-                    .as_ref()
-                    .and_then(|p| p.get("hasPreloaded")?.as_bool())
-                    .unwrap_or(false);
-                let preloaded_user = probe
-                    .as_ref()
-                    .and_then(|p| p.get("preloadedUserJson")?.as_str())
-                    .and_then(Self::extract_current_user);
-
-                // Self-heal zombie local session if Discourse's own `data-preloaded` proves `_t` is unauthenticated (`currentUser == null`)
-                if has_preloaded && preloaded_user.is_none() {
-                    let mut expired_changed = false;
-                    {
-                        let mut st = self.state.lock().unwrap();
-                        if let Some(prev) = st.current_user.take() {
-                            st.expired_username = Some(prev.username.clone());
-                            Self::upsert_saved_account(&mut st, prev, String::new(), true);
-                            let cf_only: Vec<String> = st
-                                .raw_cookies
-                                .split(';')
-                                .map(|s| s.trim())
-                                .filter(|s| {
-                                    !s.is_empty()
-                                        && !s.starts_with("_t=")
-                                        && !s.starts_with("_forum_session=")
-                                })
-                                .map(|s| s.to_string())
-                                .collect();
-                            st.raw_cookies = cf_only.join("; ");
-                            st.unread_notifications = 0;
-                            save_state(&st);
-                            expired_changed = true;
-                        }
-                    }
-                    if expired_changed {
-                        self.sweep_auth_cookies(true, None).await;
-                        self.inner.lock().unwrap().last_seeded_token = String::new();
-                        let _ = app.emit("lindo://state-updated", ());
-                    }
-                } else if let Some(profile) = preloaded_user {
-                    if ticket_verified {
-                        self.cf_authority.lock().unwrap().mark_rotation_open();
-                    }
-                    let _ = self
-                        .sync_cookies_from_webkit_verified(true, ticket_verified)
-                        .await;
-                    self.commit_authenticated_user(app, profile);
-                }
-
-                // Hide verification panel IMMEDIATELY (<16ms) before cookie disk sync & context restore!
-                let _ = native_call("hide", json!({}), 5).await;
-                if ticket_verified {
-                    self.cf_authority.lock().unwrap().mark_rotation_open();
-                }
-                let _ = self
-                    .sync_cookies_from_webkit_verified(false, ticket_verified)
-                    .await;
-                self.bg_challenge_tracker.lock().unwrap().reset();
-                {
-                    let mut rt = self.inner.lock().unwrap();
-                    rt.last_challenge_url = None;
-                    rt.fg_challenge_until = None;
-                    rt.bg_challenge_until = None;
-                    rt.bootstrap_challenged = false;
-                    rt.challenge_429_streak = 0;
-                    rt.cf_attention_notified = false;
-                }
-                // Restore clean origin context (in-place <5ms when `/challenge` 404 is already on `https://linux.do`,
-                // and never discard a verified clearance if `/about` hits a transient 429 rate limit)
-                {
-                    let _nav = self.nav_lock.write().await;
-                    if self.restore_about_origin_context_after_verify(ticket_verified).await != OriginRecovery::Ready && !ticket_verified {
-                        return Ok(false);
-                    }
-                }
-                let pass_detail = format!(
-                    "elapsedMs={}, hasFreshCf={}, origin404={}, ready={}",
-                    loop_started.elapsed().as_millis(),
-                    has_fresh_cf,
-                    is_origin_404,
-                    ready
-                );
-                emit_diag(
-                    app,
-                    "INFO",
-                    "AUTH",
-                    "VerifyPassed",
-                    "安全确认已完成并恢复请求通道",
-                    Some(&pass_detail),
-                );
-                let _ = app.emit("lindo://cf-attention-needed", false);
-                let _ = app.emit("lindo://verified", ());
-                return Ok(true);
-            }
-
-            let is_otp_page_ready = probe
-                .as_ref()
-                .map(|p| {
-                    p.get("site").and_then(|v| v.as_bool()) == Some(true)
-                        && p.get("domReady").and_then(|v| v.as_bool()) == Some(true)
-                        && p.get("hasCsrf").and_then(|v| v.as_bool()) == Some(true)
-                        && p.get("isOtpPage").and_then(|v| v.as_bool()) == Some(true)
-                })
-                .unwrap_or(false);
-            if is_otp_page_ready && !otp_submitted {
-                otp_submitted = true;
-                let _ = native_call(
-                    "evaluate",
-                    json!({
-                        "isolated": true,
-                        "script": r#"(() => {
-                            const form = document.querySelector('form[action*="/session/otp/"]') || document.querySelector('form[method="post"]') || document.querySelector('form');
-                            if (form) {
-                                const btn = form.querySelector('input[type="submit"], button[type="submit"], .btn-primary, button');
-                                if (btn) btn.click(); else form.submit();
-                            }
-                            return true;
-                        })()"#
-                    }),
-                    5,
-                )
-                .await;
-                continue;
-            }
-
-            if !ready {
-                if !panel_shown && !is_otp_flow && loop_started.elapsed() >= Duration::from_millis(1050) {
-                    panel_shown = true;
-                    let _ = native_call("show", json!({ "dark": is_dark, "login": login }), 8).await;
-                }
-                continue;
-            }
-
-            // 2. 登录 / OTP 流：优先直接从页面 data-preloaded 提取已登录用户（零额外请求），若缺失再兜底请求 /session/current.json
-            if requested_login {
-                if let Some(preloaded_body) = probe
-                    .as_ref()
-                    .and_then(|p| p.get("preloadedUserJson")?.as_str())
-                {
-                    if let Some(profile) = Self::extract_current_user(preloaded_body) {
-                        let _ = self.sync_cookies_from_webkit_verified(true, true).await;
-                        let _ = native_call(
-                            "evaluate",
-                            json!({ "script": "(() => { window.__lindoCsrf = document.querySelector('meta[name=\"csrf-token\"]')?.content || null; window.__lindoIgnoreDomCsrf = false; return true; })()" }),
-                            4,
-                        )
-                        .await;
-                        self.commit_authenticated_user(app, profile);
-                        let _ = native_call("hide", json!({}), 5).await;
-                        let _ = app.emit("lindo://verified", ());
-                        return Ok(true);
-                    }
-                }
-                // While user is still on `/login`, `/u/email-login`, or `/auth/`, never spam `/session/current.json` (404) in the background!
-                let still_on_login_form = probe
-                    .as_ref()
-                    .and_then(|p| p.get("isLoginPage")?.as_bool())
-                    .unwrap_or(false);
-                if still_on_login_form {
-                    continue;
-                }
-                if last_current_session_poll
-                    .map(|t| t.elapsed() < Duration::from_millis(2200))
-                    .unwrap_or(false)
-                {
-                    continue;
-                }
-                last_current_session_poll = Some(Instant::now());
-            }
-
-            let target = if requested_login {
-                "https://linux.do/session/current.json"
-            } else {
-                probe_get_url.as_str()
-            };
-            let Ok(resp) = self
-                .request_unlocked(app, target, "GET", None, None, true)
-                .await
-            else {
-                if user_cancelled {
-                    return Ok(false);
-                }
-                continue;
-            };
-
-            if resp.is_challenge {
-                if user_cancelled {
-                    return Ok(false);
-                }
-                if !panel_shown {
-                    panel_shown = true;
-                    let _ = native_call("show", json!({ "dark": is_dark }), 8).await;
-                }
-                tokio::time::sleep(Duration::from_millis(1800)).await;
-                continue;
-            }
-
-            if !login && !requested_login && (200..300).contains(&resp.status) && serde_json::from_str::<Value>(&resp.body).is_ok() {
-                let _ = self.sync_cookies_from_webkit_verified(false, true).await;
-                {
-                    let mut rt = self.inner.lock().unwrap();
-                    rt.last_challenge_url = None;
-                    rt.fg_challenge_until = None;
-                    rt.bg_challenge_until = None;
-                    rt.bootstrap_challenged = false;
-                }
-                let _ = native_call("hide", json!({}), 5).await;
-                let _ = app.emit("lindo://verified", ());
-                return Ok(true);
-            }
-
-            if user_cancelled {
-                let observed_on_cancel = self.browser_cf_clearances().await;
-                let rotated_on_cancel = {
-                    let auth = self.cf_authority.lock().unwrap();
-                    auth.select_rotated_verify_candidate(
-                        &observed_on_cancel,
-                        &stale_cf,
-                        &probed_fresh_cfs,
-                    )
-                    .map(|s| s.to_string())
-                };
-                if let Some(rot_cf) = rotated_on_cancel {
-                    self.cf_authority.lock().unwrap().mark_rotation_open();
-                    let _ = self.sync_cookies_from_webkit_verified(false, true).await;
-                    self.cf_authority
-                        .lock()
-                        .unwrap()
-                        .note_verify_rotated(&rot_cf, now_epoch_ms());
-                    if !login && !requested_login && !is_otp_flow {
-                        let _ = native_call("hide", json!({}), 5).await;
-                        self.bg_challenge_tracker.lock().unwrap().reset();
-                        {
-                            let mut rt = self.inner.lock().unwrap();
-                            rt.last_challenge_url = None;
-                            rt.fg_challenge_until = None;
-                            rt.bg_challenge_until = None;
-                            rt.bootstrap_challenged = false;
-                            rt.challenge_429_streak = 0;
-                            rt.cf_attention_notified = false;
-                        }
-                        {
-                            let _nav = self.nav_lock.write().await;
-                            let _ = self.restore_about_origin_context_after_verify(true).await;
-                        }
-                        let _ = app.emit("lindo://cf-attention-needed", false);
-                        let _ = app.emit("lindo://verified", ());
-                        return Ok(true);
-                    }
-                }
-                return Ok(false);
-            }
-
-            if requested_login && (200..300).contains(&resp.status) {
-                if let Some(profile) = Self::extract_current_user(&resp.body) {
-                    let _ = self.sync_cookies_from_webkit_verified(true, true).await;
-                    let _ = native_call(
-                        "evaluate",
-                        json!({ "script": "(() => { window.__lindoCsrf = null; window.__lindoIgnoreDomCsrf = true; return true; })()" }),
-                        4,
-                    )
-                    .await;
-                    self.commit_authenticated_user(app, profile);
-                    let _ = native_call("hide", json!({}), 5).await;
-                    let _ = native_call("navigate", json!({ "url": "https://linux.do/" }), 8).await;
-                    let _ = app.emit("lindo://verified", ());
-                    return Ok(true);
-                }
-            }
-
-            if !requested_login && resp.is_unauthenticated {
-                let is_auth = { self.state.lock().unwrap().current_user.is_some() };
-                if is_auth {
-                    requested_login = true;
-                    let _ = native_call("navigate", json!({ "url": "https://linux.do/login" }), 8).await;
-                    if !panel_shown {
-                        panel_shown = true;
-                        let _ = native_call("show", json!({ "dark": is_dark }), 8).await;
-                    }
-                    continue;
-                }
-            }
-
-            if requested_login && !panel_shown && !is_otp_flow {
-                panel_shown = true;
-                let _ = native_call("show", json!({ "dark": is_dark }), 8).await;
-            }
-            tokio::time::sleep(Duration::from_millis(1400)).await;
+            let window = uuid::Uuid::new_v4().to_string();
+            let remember_tab = format!("(() => {{ try {{ sessionStorage.setItem('__lindoUserWindow', {}); return true; }} catch (_) {{ return false; }} }})()", json!(window));
+            let _ = native_call("evaluate", json!({"isolated":true, "script":remember_tab}), 4).await;
+            let cookies = native_call("cookies", json!({}), 5).await.ok().and_then(|v| reply_cookie_digests(&v));
+            self.inner.lock().unwrap().last_user_window = Some(ReplySessionSnapshot {
+                window, generation: self.session_generation.load(Ordering::Acquire), cookies,
+            });
+            let _ = app.emit("lindo://cf-attention-needed", false);
+            emit_diag(app, "INFO", "AUTH", "SiteWindow", "站点页面已就绪，将继续使用当前 WebView", None);
+            return Ok(true);
         }
         Ok(false)
     }
@@ -7677,7 +4137,6 @@ impl BridgeEngine {
         let logged_username = profile.username.clone();
         self.session_generation.fetch_add(1, Ordering::SeqCst);
         self.verify_coord.lock().unwrap().reset_on_session_change();
-        self.rt_bootstrap.lock().unwrap().reset();
         {
             let mut rt = self.inner.lock().unwrap();
             rt.last_login_at = Some(Instant::now());
@@ -8031,399 +4490,13 @@ impl BridgeEngine {
             (st.current_user.clone(), st.raw_cookies.clone())
         };
 
-        let result: Result<bool, String> = async {
-            // Hold `verify_lock` + `rt.verifying = true` across the ENTIRE OTP redemption & user commit sequence:
-            // guarantees background `silent_revalidate_challenge` or `seed_session` NEVER navigates `gHost.web`
-            // or calls `sweep_auth_cookies` on the newly redeemed `_t` before `commit_authenticated_user` finishes!
-            let _verify_guard = self.verify_lock.lock().await;
-            let _verifying_flag = VerifyingFlagGuard::enter(&self.inner);
-
-            let _ = app.emit("lindo://auth-completing", true);
-
-            // 1. 初始化桥接并清理任何历史残留的死 _t / _forum_session（100% 保留 cf_clearance），然后等待同源 `/about` 稳定就绪
-            if let Err(e) = native_call("init", json!({}), 10).await {
-                let _ = app.emit("lindo://auth-completing", false);
-                emit_diag(
-                    app,
-                    "ERROR",
-                    "AUTH",
-                    source_tag,
-                    "初始化本地安全桥接失败",
-                    Some(&e),
-                );
-                let msg = format!("初始化安全会话失败：{e}");
-                if emit_ui_notice {
-                    let _ = app.emit("lindo://auth-notice", &msg);
-                    return Ok(false);
-                }
-                return Err(msg);
-            }
-            self.inner.lock().unwrap().initialized = true;
-            self.sweep_auth_cookies(true, None).await;
-            {
-                let mut st = self.state.lock().unwrap();
-                let cf_only: Vec<String> = st
-                    .raw_cookies
-                    .split(';')
-                    .map(|s| s.trim())
-                    .filter(|s| {
-                        !s.is_empty() && !s.starts_with("_t=") && !s.starts_with("_forum_session=")
-                    })
-                    .map(|s| s.to_string())
-                    .collect();
-                st.raw_cookies = cf_only.join("; ");
-            }
-            self.inner.lock().unwrap().last_seeded_token = String::new();
-
-            // Helper closure: ensure `gHost.web` is settled on `https://linux.do` and NOT mid-navigation before running JS fetch!
-            let settle_origin = async {
-                let cur = native_call(
-                    "evaluate",
-                    json!({
-                        "isolated": true,
-                        "script": "({ origin: location.origin, ready: document.readyState === 'complete' || document.readyState === 'interactive' })"
-                    }),
-                    5,
-                )
-                .await
-                .ok();
-                let st_loading = native_call("status", json!({}), 4)
-                    .await
-                    .ok()
-                    .and_then(|s| s.get("loading")?.as_bool())
-                    .unwrap_or(false);
-                let already_settled = !st_loading
-                    && cur
-                        .as_ref()
-                        .map(|c| {
-                            c.get("origin").and_then(|v| v.as_str()) == Some("https://linux.do")
-                                && c.get("ready").and_then(|v| v.as_bool()) == Some(true)
-                        })
-                        .unwrap_or(false);
-                if !already_settled {
-                    let _ = native_call("navigate", json!({ "url": "https://linux.do/about" }), 8).await;
-                    let wait_until = Instant::now() + Duration::from_secs(8);
-                    while Instant::now() < wait_until {
-                        tokio::time::sleep(Duration::from_millis(85)).await;
-                        let loading_now = native_call("status", json!({}), 4)
-                            .await
-                            .ok()
-                            .and_then(|s| s.get("loading")?.as_bool())
-                            .unwrap_or(false);
-                        let ok = native_call(
-                            "evaluate",
-                            json!({
-                                "isolated": true,
-                                "script": "location.origin === 'https://linux.do' && document.readyState === 'complete'"
-                            }),
-                            4,
-                        )
-                        .await
-                        .ok()
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                        if ok && !loading_now {
-                            break;
-                        }
-                    }
-                }
-            };
-            settle_origin.await;
-
-            // 2. 单次 OTP 极其珍贵：兑换前用 `in_verification = true` 探测 `/session/csrf.json` 确认未被 Cloudflare 拦截；
-            //    若首次无 `cf_clearance` 遇到挑战，先完成站点验证放行并等待 `/about` 彻底落稳（绝不提前消耗或中途打断 OTP！）。
-            let is_dark = { self.state.lock().unwrap().preferences.appearance != "light" };
-            let mut csrf_probe = self
-                .request_unlocked(app, "https://linux.do/session/csrf.json", "GET", None, None, true)
-                .await;
-            if crate::platform_bridge::CAPS.linux_webkit_quirks && csrf_probe.is_err() {
-                tokio::time::sleep(Duration::from_millis(300)).await;
-                csrf_probe = self
-                    .request_unlocked(app, "https://linux.do/session/csrf.json", "GET", None, None, true)
-                    .await;
-            }
-            let should_mark_challenged = if crate::platform_bridge::CAPS.linux_webkit_quirks {
-                matches!(&csrf_probe, Ok(r) if r.is_challenge)
-            } else {
-                true
-            };
-            let pre_challenged = match &csrf_probe {
-                Ok(r) => r.is_challenge || !(200..300).contains(&r.status),
-                Err(_) => true,
-            };
-            if pre_challenged {
-                if should_mark_challenged {
-                    for stale in self.browser_cf_clearances().await {
-                        self.cf_authority.lock().unwrap().note_challenged(Some(&stale));
-                    }
-                }
-                emit_diag(
-                    app,
-                    "WARN",
-                    "AUTH",
-                    "AuthPending",
-                    "兑换登录令牌前需完成站点安全验证，正在打开安全验证面板",
-                    None,
-                );
-                let _ = app.emit("lindo://auth-completing", false);
-                let verified = self
-                    .run_verify_loop(app, false, is_dark, None)
-                    .await
-                    .unwrap_or(false);
-                let _ = native_call("hide", json!({}), 5).await;
-                if !verified {
-                    emit_diag(
-                        app,
-                        "WARN",
-                        "AUTH",
-                        source_tag,
-                        "站点安全验证未完成，已中止本次授权令牌兑换",
-                        None,
-                    );
-                    let msg = "请先完成站点验证后再完成授权登录";
-                    if emit_ui_notice {
-                        let _ = app.emit("lindo://auth-notice", msg);
-                        return Ok(false);
-                    }
-                    return Err(msg.to_string());
-                }
-                let _ = app.emit("lindo://auth-completing", true);
-                // Wait for `run_verify_loop`'s trailing `/about` navigation to finish completely before `otp_eval`!
-                let settle_deadline = Instant::now() + Duration::from_secs(6);
-                while Instant::now() < settle_deadline {
-                    let loading_now = native_call("status", json!({}), 4)
-                        .await
-                        .ok()
-                        .and_then(|s| s.get("loading")?.as_bool())
-                        .unwrap_or(false);
-                    let ok = native_call(
-                        "evaluate",
-                        json!({
-                            "isolated": true,
-                            "script": "location.origin === 'https://linux.do' && document.readyState === 'complete'"
-                        }),
-                        4,
-                    )
-                    .await
-                    .ok()
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                    if ok && !loading_now {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(80)).await;
-                }
-            }
-
-            // 3. 在同源 WebKit 内原子获取最新 CSRF 并以 redirect:'manual' 提交 POST /session/otp/{otp}（直接落盘 Set-Cookie: _t=...）
-            let otp_cfg = json!({ "otp": otp_token });
-            let otp_extra_headers = if crate::platform_bridge::CAPS.linux_webkit_quirks {
-                "'Accept': 'application/json, text/javascript, */*; q=0.01', 'X-Requested-With': 'XMLHttpRequest',"
-            } else {
-                ""
-            };
-            let otp_script = format!(
-                r#"(async () => {{
-                    try {{
-                        if (location.origin !== 'https://linux.do') return {{ status: 0, otpSent: false, err: 'origin_mismatch' }};
-                        const cfg = {otp_cfg};
-                        const cr = await fetch('/session/csrf.json', {{
-                            credentials: 'include',
-                            cache: 'no-store',
-                            headers: {{ 'Accept': 'application/json', 'X-Requested-With': 'XMLHttpRequest' }},
-                            signal: AbortSignal.timeout(12000)
-                        }});
-                        if (!cr.ok) {{
-                            return {{ status: cr.status, otpSent: false, challenge: cr.headers.get('cf-mitigated') || '' }};
-                        }}
-                        const csrf = (await cr.json()).csrf;
-                        if (!csrf) return {{ status: 422, otpSent: false, err: 'empty_csrf' }};
-                        window.__lindoCsrf = csrf;
-                        const r = await fetch('/session/otp/' + encodeURIComponent(cfg.otp), {{
-                            method: 'POST',
-                            credentials: 'include',
-                            redirect: 'manual',
-                            headers: {{
-                                {otp_extra_headers}
-                                'X-CSRF-Token': csrf,
-                                'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8'
-                            }},
-                            body: '',
-                            signal: AbortSignal.timeout(15000)
-                        }});
-                        return {{
-                            status: r.type === 'opaqueredirect' ? 302 : r.status,
-                            otpSent: true,
-                            challenge: (r.headers && r.headers.get('cf-mitigated')) || ''
-                        }};
-                    }} catch (e) {{
-                        return {{ status: 0, otpSent: false, err: String((e && e.message) || e) }};
-                    }}
-                }})()"#
-            );
-
-            let otp_eval = native_call("evaluate", json!({ "script": otp_script }), 22)
-                .await
-                .unwrap_or_else(|e| json!({ "status": 0, "otpSent": false, "err": e }));
-            let otp_status = otp_eval.get("status").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
-            let otp_sent = otp_eval.get("otpSent").and_then(|v| v.as_bool()).unwrap_or(false);
-            let otp_challenged =
-                otp_eval.get("challenge").and_then(|v| v.as_str()) == Some("challenge");
-
-            if !otp_sent && otp_challenged {
-                let _ = app.emit("lindo://auth-completing", false);
-                let ok = self
-                    .run_verify_loop(app, false, is_dark, Some(otp_token))
-                    .await
-                    .unwrap_or(false);
-                let _ = native_call("hide", json!({}), 5).await;
-                if ok {
-                    Self::spawn_ephemeral_api_key_revoke(app, revoke_api_key);
-                }
-                return Ok(ok);
-            }
-
-            if otp_sent && ((200..400).contains(&otp_status) || otp_status == 0) {
-                // Allow WKHTTPCookieStore 150ms to flush Set-Cookie: _t=... before reading `/session/current.json`
-                tokio::time::sleep(Duration::from_millis(150)).await;
-
-                // 4A. 快速通道：直接通过 `request_unlocked(..., true)` 读取 `/session/current.json`（不触发 `seed_session` 删 Cookie，也不加载重型首页）
-                for attempt in 0..3 {
-                    if attempt > 0 {
-                        tokio::time::sleep(Duration::from_millis(450)).await;
-                    }
-                    if let Ok(me) = self
-                        .request_unlocked(
-                            app,
-                            "https://linux.do/session/current.json",
-                            "GET",
-                            None,
-                            None,
-                            true,
-                        )
-                        .await
-                    {
-                        if let Some(profile) = Self::extract_current_user(&me.body) {
-                            let _ = self.sync_cookies_from_webkit_verified(true, true).await;
-                            let _ = native_call(
-                                "evaluate",
-                                json!({ "script": "(() => { window.__lindoCsrf = null; window.__lindoIgnoreDomCsrf = true; return true; })()" }),
-                                4,
-                            )
-                            .await;
-                            self.inner.lock().unwrap().origin_ready = true;
-                            self.commit_authenticated_user(app, profile);
-                            let _ = app.emit("lindo://auth-notice", "");
-                            Self::spawn_ephemeral_api_key_revoke(app, revoke_api_key);
-                            return Ok(true);
-                        }
-                    }
-                }
-
-                // 4B. 兜底通道：若 `/session/current.json` 偶发限流，从主站 HTML `data-preloaded` 提取当前用户并恢复 `/about`
-                let _ = native_call("navigate", json!({ "url": "https://linux.do/" }), 10).await;
-                let nav_deadline = Instant::now() + Duration::from_secs(8);
-                let mut preloaded_profile: Option<UserProfile> = None;
-                while Instant::now() < nav_deadline {
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                    let dom_check = native_call(
-                        "evaluate",
-                        json!({
-                            "isolated": true,
-                            "script": r#"(() => {
-                                const domReady = document.readyState === 'interactive' || document.readyState === 'complete';
-                                if (location.origin !== 'https://linux.do' || !domReady) return null;
-                                const el = document.getElementById('data-preloaded');
-                                if (!el) return document.readyState === 'complete' ? { ready: true, userJson: null } : null;
-                                try {
-                                    const raw = el.getAttribute('data-preloaded') || el.textContent || '';
-                                    const outer = raw ? JSON.parse(raw) : null;
-                                    if (outer && typeof outer.currentUser === 'string' && outer.currentUser.length > 2) {
-                                        return { ready: true, userJson: JSON.stringify({ current_user: JSON.parse(outer.currentUser) }) };
-                                    } else if (outer && outer.currentUser && typeof outer.currentUser === 'object') {
-                                        return { ready: true, userJson: JSON.stringify({ current_user: outer.currentUser }) };
-                                    }
-                                } catch (_) {}
-                                return { ready: true, userJson: null };
-                            })()"#
-                        }),
-                        6,
-                    )
-                    .await
-                    .ok();
-                    if let Some(obj) = dom_check {
-                        if obj.get("ready").and_then(|v| v.as_bool()) == Some(true) {
-                            if let Some(ujson) = obj.get("userJson").and_then(|v| v.as_str()) {
-                                preloaded_profile = Self::extract_current_user(ujson);
-                            }
-                            break;
-                        }
-                    }
-                }
-
-                let _ = self.sync_cookies_from_webkit_verified(true, true).await;
-                let _ = native_call("navigate", json!({ "url": "https://linux.do/about" }), 6).await;
-                let _ = native_call(
-                    "evaluate",
-                    json!({ "script": "(() => { window.__lindoCsrf = null; window.__lindoIgnoreDomCsrf = true; return true; })()" }),
-                    4,
-                )
-                .await;
-                self.inner.lock().unwrap().origin_ready = true;
-
-                if let Some(profile) = preloaded_profile {
-                    self.commit_authenticated_user(app, profile);
-                    let _ = app.emit("lindo://auth-notice", "");
-                    Self::spawn_ephemeral_api_key_revoke(app, revoke_api_key);
-                    return Ok(true);
-                }
-            }
-
-            // 兜底：仅当 fetch POST 尚未消耗单次 OTP 时，通过可视化表单确认完成兑换
-            let _ = app.emit("lindo://auth-completing", false);
-            let fallback_ok = if !otp_sent {
-                let ok = self
-                    .run_verify_loop(app, false, is_dark, Some(otp_token))
-                    .await
-                    .unwrap_or(false);
-                let _ = native_call("hide", json!({}), 5).await;
-                if ok {
-                    Self::spawn_ephemeral_api_key_revoke(app, revoke_api_key);
-                }
-                ok
-            } else {
-                false
-            };
-
-            if !fallback_ok {
-                let err_detail = otp_eval
-                    .get("err")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                emit_diag(
-                    app,
-                    "ERROR",
-                    "AUTH",
-                    source_tag,
-                    &format!("授权令牌兑换会话未成功 (HTTP {otp_status})"),
-                    if err_detail.is_empty() {
-                        None
-                    } else {
-                        Some(err_detail)
-                    },
-                );
-                if emit_ui_notice {
-                    let notice = if source_tag == "QrLogin" {
-                        "一次性登录码已失效或已被使用，请在已登录设备重新生成"
-                    } else {
-                        "浏览器授权回调未能完成会话兑换，请再试一次或使用内置登录"
-                    };
-                    let _ = app.emit("lindo://auth-notice", notice);
-                }
-            }
-            Ok(fallback_ok)
+        let _ = app.emit("lindo://auth-completing", true);
+        let _ = (source_tag, emit_ui_notice);
+        let result = self.verify_with_otp(app, otp_token, self.current_is_dark()).await;
+        let _ = app.emit("lindo://auth-completing", false);
+        if matches!(result, Ok(true)) {
+            Self::spawn_ephemeral_api_key_revoke(app, revoke_api_key);
         }
-        .await;
 
         let succeeded = matches!(result, Ok(true));
         if !succeeded {
@@ -8719,7 +4792,6 @@ impl BridgeEngine {
         let _acct = self.account_lock.write().await;
         self.session_generation.fetch_add(1, Ordering::SeqCst);
         self.verify_coord.lock().unwrap().reset_on_session_change();
-        self.rt_bootstrap.lock().unwrap().reset();
         native_call("init", json!({}), 10).await?;
         {
             let mut rt = self.inner.lock().unwrap();
@@ -8755,18 +4827,8 @@ impl BridgeEngine {
         }
 
         let map = Self::parse_cookie_map(raw_cookies);
-        let mut to_set = Vec::new();
-        let mut installed_t = String::new();
-        for name in ["_t", "_forum_session"] {
-            if let Some(val) = map.get(name) {
-                if !val.is_empty() {
-                    if name == "_t" {
-                        installed_t = val.clone();
-                    }
-                    to_set.push(json!({ "name": name, "value": val }));
-                }
-            }
-        }
+        let to_set = Self::account_cookies_to_restore(&map, false);
+        let installed_t = map.get("_t").filter(|v| *v != "demo_session_token").cloned().unwrap_or_default();
         if !to_set.is_empty() {
             native_call("setCookies", json!({ "cookies": to_set }), 10).await?;
         }
@@ -9039,261 +5101,30 @@ impl BridgeEngine {
     }
 
     pub async fn fetch_connect_html(&self, app: &AppHandle, is_dark: bool) -> Result<String, String> {
-        let initialized = self.inner.lock().unwrap().initialized;
-        if !initialized {
-            native_call("init", json!({}), 10).await?;
-            self.inner.lock().unwrap().initialized = true;
-        }
-        let _ = self.seed_session_verified(true).await;
-
-        // Stage 1: Offscreen zero-interference probe (waits silently for 0-click PoW & SSO redirects)
-        let res = native_call("fetchConnectHtml", json!({}), 16).await?;
-        let html = res
-            .get("html")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        if !html.is_empty() {
-            return Ok(html);
-        }
-
-        let challenged = res
-            .get("challenged")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let needs_oauth = res
-            .get("needsOAuth")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        if !challenged && !needs_oauth {
-            return Ok(String::new());
-        }
-
-        // Stage 2: Escalate onto the shared internal CF shield / OAuth bridge window (`lindo-bridge-host`)
-        self.verify_and_extract_connect_html(app, is_dark, needs_oauth)
-            .await
-    }
-
-    async fn verify_and_extract_connect_html(
-        &self,
-        app: &AppHandle,
-        is_dark: bool,
-        initial_oauth: bool,
-    ) -> Result<String, String> {
         let _verify_guard = self.verify_lock.lock().await;
-        {
-            let mut rt = self.inner.lock().unwrap();
-            rt.verifying = true;
-            rt.origin_ready = false;
-        }
-
-        let _ = self.seed_session_verified(true).await;
-        let mut mask_visible = !initial_oauth;
-        let _ = native_call(
-            "setVerifyMask",
-            json!({
-                "visible": mask_visible,
-                "dark": is_dark,
-                "message": "正在校验 Connect 安全连接…"
-            }),
-            4,
-        )
-        .await;
-
-        let nav_res = native_call("navigate", json!({ "url": "https://connect.linux.do/" }), 10).await;
-        let mut extracted_html = String::new();
-
-        if nav_res.is_ok() {
-            let mut panel_shown = false;
-            let mut clicked_login = false;
-            let mut clicked_approve = false;
-            let mut challenge_ticks = 0u32;
-            let mut oauth_ticks = 0u32;
-            let deadline = Instant::now() + Duration::from_secs(120);
-
-            if initial_oauth {
-                panel_shown = true;
-                let _ = native_call("show", json!({ "dark": is_dark, "login": true }), 8).await;
-            }
-
+        let _flag = VerifyingFlagGuard::enter(&self.inner);
+        native_call("init", json!({}), 10).await?;
+        let _nav = self.nav_lock.write().await;
+        let result = async {
+            native_call("navigate", json!({"url":"https://connect.linux.do/"}), 10).await?;
+            native_call("show", json!({"dark":is_dark,"login":true}), 8).await?;
+            let deadline = Instant::now() + Duration::from_secs(180);
             while Instant::now() < deadline {
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_millis(240)) => {}
-                    _ = self.verify_event_notify.notified() => {}
-                }
-
-                let Ok(status_obj) = native_call("status", json!({}), 6).await else {
-                    continue;
-                };
-                if status_obj.get("cancelled").and_then(|v| v.as_bool()) == Some(true) {
-                    break;
-                }
-                let native_interactive = status_obj
-                    .get("interactiveRequired")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                if let Some(vis) = status_obj.get("maskVisible").and_then(|v| v.as_bool()) {
-                    mask_visible = vis;
-                }
-
-                let allow_click_login = if clicked_login { "false" } else { "true" };
-                let allow_click_approve = if clicked_approve { "false" } else { "true" };
-                let script = format!(
-                    r#"(() => {{
-                        const h = (location && location.hostname) || '';
-                        const path = (location && location.pathname) || '';
-                        const ready = document.readyState === 'complete';
-                        const isChallenge = Boolean(document.querySelector('#challenge-running, #challenge-stage, #challenge-form, .cf-turnstile, #turnstile-wrapper, iframe[src*="challenges.cloudflare.com"]'))
-                            || /^(Just a moment|请稍候|Attention Required|Security Check)/i.test(document.title || '');
-                        const wf = document.querySelector('iframe[src*="challenges.cloudflare.com"], #turnstile-wrapper iframe, .cf-turnstile iframe');
-                        const wr = wf ? wf.getBoundingClientRect() : null;
-                        const wh = document.querySelector('#turnstile-wrapper, .cf-turnstile, #challenge-stage > div');
-                        const whr = wh ? wh.getBoundingClientRect() : null;
-                        const hasWidget = Boolean((wr && wr.width >= 80 && wr.height >= 30) || (whr && whr.width >= 220 && whr.height >= 55));
-                        const loginEl = h === 'connect.linux.do' ? document.querySelector('a[href*="/login"], a[href*="/oauth"], a[href*="/auth"], a[href*="/oidc"]') : null;
-                        const loginForm = h === 'connect.linux.do' ? document.querySelector('form[action*="/login"], form[action*="/oauth"], form[action*="/oidc"]') : null;
-                        const approveEl = (h === 'connect.linux.do' || h === 'linux.do' || h === 'www.linux.do') ? document.querySelector('a[href*="/oauth2/approve/"]') : null;
-                        const hasDataNodes = h === 'connect.linux.do' && Boolean(document.querySelector('.tl3-ring, .tl3-bar-item, .tl3-quota-card, .tl3-veto-item, .card.empty-state, table'));
-                        const hasMarkers = h === 'connect.linux.do' && !isChallenge && ready && hasDataNodes && !loginEl && !loginForm;
-                        let autoClickedLogin = false;
-                        let autoClickedApprove = false;
-                        if ({allow_click_approve} && !isChallenge && ready && approveEl) {{
-                            approveEl.click(); autoClickedApprove = true;
-                        }} else if ({allow_click_login} && h === 'connect.linux.do' && !isChallenge && !hasMarkers && ready) {{
-                            if (loginEl) {{ loginEl.click(); autoClickedLogin = true; }}
-                            else if (loginForm && typeof loginForm.submit === 'function') {{ loginForm.submit(); autoClickedLogin = true; }}
-                        }}
-                        const isForumLogin = (h === 'linux.do' || h === 'www.linux.do') && !isChallenge && ready && path.indexOf('/login') === 0;
-                        const isManualOAuth = (h === 'linux.do' || h === 'www.linux.do') && !isChallenge && ready && path.indexOf('/oauth2/') === 0 && !approveEl;
-                        return {{
-                            isChallenge,
-                            hasWidget,
-                            isForumLogin,
-                            isManualOAuth,
-                            autoClickedLogin,
-                            autoClickedApprove,
-                            hasMarkers,
-                            html: hasMarkers && document.documentElement ? document.documentElement.outerHTML : ''
-                        }};
-                    }})()"#
-                );
-
-                if let Ok(probe) = native_call(
-                    "evaluate",
-                    json!({ "isolated": true, "script": script }),
-                    8,
-                )
-                .await
-                {
-                    if probe.get("autoClickedLogin").and_then(|b| b.as_bool()) == Some(true) {
-                        clicked_login = true;
-                    }
-                    if probe.get("autoClickedApprove").and_then(|b| b.as_bool()) == Some(true) {
-                        clicked_approve = true;
-                    }
-                    if probe.get("hasMarkers").and_then(|b| b.as_bool()) == Some(true) {
-                        let h = probe.get("html").and_then(|s| s.as_str()).unwrap_or("");
-                        if !h.is_empty() {
-                            extracted_html = h.to_string();
-                            break;
-                        }
-                    }
-
-                    let is_forum_login =
-                        probe.get("isForumLogin").and_then(|b| b.as_bool()) == Some(true);
-                    let is_manual_oauth =
-                        probe.get("isManualOAuth").and_then(|b| b.as_bool()) == Some(true);
-                    if is_manual_oauth {
-                        oauth_ticks += 1;
-                    } else {
-                        oauth_ticks = 0;
-                    }
-                    let is_oauth = is_forum_login || oauth_ticks >= 3;
-                    let is_challenge =
-                        probe.get("isChallenge").and_then(|b| b.as_bool()) == Some(true);
-                    let has_widget =
-                        probe.get("hasWidget").and_then(|b| b.as_bool()) == Some(true);
-
-                    if is_oauth {
-                        if mask_visible {
-                            mask_visible = false;
-                            let _ = native_call(
-                                "setVerifyMask",
-                                json!({ "visible": false, "dark": is_dark }),
-                                4,
-                            )
-                            .await;
-                        }
-                        if !panel_shown {
-                            panel_shown = true;
-                            let _ = native_call(
-                                "show",
-                                json!({ "dark": is_dark, "login": true }),
-                                8,
-                            )
-                            .await;
-                        }
-                        continue;
-                    }
-
-                    if is_challenge {
-                        challenge_ticks += 1;
-                        let show_panel_tick = if crate::platform_bridge::CAPS.hidden_webview_pauses_turnstile {
-                            2
-                        } else {
-                            28
-                        };
-                        if (native_interactive || challenge_ticks >= show_panel_tick) && !panel_shown
-                        {
-                            panel_shown = true;
-                            let _ = native_call(
-                                "show",
-                                json!({ "dark": is_dark, "login": false }),
-                                8,
-                            )
-                            .await;
-                        }
-                        let ready_to_reveal =
-                            native_interactive || (panel_shown && (has_widget || challenge_ticks >= 5));
-                        if ready_to_reveal && mask_visible {
-                            mask_visible = false;
-                            let _ = native_call(
-                                "setVerifyMask",
-                                json!({ "visible": false, "dark": is_dark }),
-                                4,
-                            )
-                            .await;
-                        }
-                    } else {
-                        challenge_ticks = 0;
-                    }
-                }
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                let status = native_call("status", json!({}), 5).await?;
+                if status["cancelled"] == true { break; }
+                if status["loading"] == true { continue; }
+                let html = native_call("evaluate", json!({ "isolated":true, "script":
+                    "location.origin === 'https://connect.linux.do' && document.querySelector('.tl3-ring,.tl3-bar-item,.tl3-quota-card,.tl3-veto-item,.card.empty-state,table') ? document.documentElement.outerHTML : ''"
+                }), 5).await?;
+                if let Some(value) = html.as_str().filter(|s| !s.is_empty()) { return Ok(value.to_string()); }
             }
-        }
-
+            Ok(String::new())
+        }.await;
         let _ = native_call("hide", json!({}), 5).await;
-        if !extracted_html.is_empty() {
-            let _ = self.sync_cookies_from_webkit_verified(false, true).await;
-            emit_diag(
-                app,
-                "INFO",
-                "AUTH",
-                "ConnectVerifyPassed",
-                "Connect 安全确认完成，已同步 100 天滚动保级数据",
-                None,
-            );
-        }
-        {
-            let has_healthy_main_cf = self.cf_authority.lock().unwrap().has_healthy_incumbent();
-            let _nav = self.nav_lock.write().await;
-            self.restore_about_origin_context_after_verify(!extracted_html.is_empty() || has_healthy_main_cf)
-                .await;
-        }
-        {
-            let mut rt = self.inner.lock().unwrap();
-            rt.verifying = false;
-        }
-        Ok(extracted_html)
+        self.restore_about_origin_context().await;
+        emit_diag(app, "INFO", "AUTH", "Connect", "用户已离开 Connect 页面", None);
+        result
     }
 }
 
@@ -9322,6 +5153,36 @@ pub(crate) fn resolve_proactive_cf_presentation(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn restoring_a_saved_account_leaves_runtime_and_live_forum_cookies_in_the_browser() {
+        let saved = BridgeEngine::parse_cookie_map("_t=account; _forum_session=old; _rt=stale");
+        let token = json!({ "name": "_t", "value": "account" });
+        let forum = json!({ "name": "_forum_session", "value": "old" });
+        assert_eq!(BridgeEngine::account_cookies_to_restore(&saved, true), vec![token.clone()]);
+        assert_eq!(BridgeEngine::account_cookies_to_restore(&saved, false), vec![token, forum]);
+        let runtime_only = BridgeEngine::parse_cookie_map("_rt=stale");
+        assert!(BridgeEngine::account_cookies_to_restore(&runtime_only, false).is_empty());
+    }
+
+    #[test]
+    fn server_wait_uses_only_durations_from_a_429_response() {
+        let now = 1_700_000_000;
+        assert_eq!(server_wait_ms(&json!({"status":429,"retryAfter":"60","challenge":"challenge"}), now), Some(60_000));
+        assert_eq!(server_wait_ms(&json!({"status":429,"body":r#"{"extras":{"wait_seconds":13}}"#}), now), Some(13_000));
+        assert_eq!(server_wait_ms(&json!({"status":429,"retryAfter":"invalid"}), now), None);
+        assert_eq!(server_wait_ms(&json!({"status":429,"body":"<html>Please wait 5 seconds</html>"}), now), None);
+        assert_eq!(server_wait_ms(&json!({"status":403,"retryAfter":"60"}), now), None);
+    }
+    #[test]
+    fn otp_preflight_only_opens_a_window_for_an_explicit_site_challenge() {
+        use super::login_preflight_needs_verification as needs_window;
+        assert_eq!(needs_window(200, false), Ok(false));
+        assert_eq!(needs_window(403, true), Ok(true));
+        assert!(needs_window(429, true).is_err());
+        for status in [0, 403, 429, 503] {
+            assert!(needs_window(status, false).is_err());
+        }
+    }
     use super::*;
 
     #[tokio::test]
@@ -9408,27 +5269,10 @@ mod tests {
     }
 
     #[test]
-    fn challenge_url_routes_to_dedicated_challenge_endpoint_and_probe_path() {
-        assert_eq!(
-            BridgeEngine::challenge_url_to_html_url(
-                "https://linux.do/t/1895432.json?track_visit=true&forceLoad=true"
-            ),
-            "https://linux.do/challenge"
-        );
-        assert_eq!(
-            BridgeEngine::challenge_url_to_probe_get_url(
-                "https://linux.do/t/1895432/posts.json?post_ids%5B%5D=99123"
-            ),
-            "https://linux.do/t/1895432.json?track_visit=false"
-        );
-        assert_eq!(
-            BridgeEngine::challenge_url_to_html_url("https://linux.do/latest.json?page=1"),
-            "https://linux.do/challenge"
-        );
-        assert_eq!(
-            BridgeEngine::challenge_url_to_probe_get_url("https://linux.do/posts.json"),
-            "https://linux.do/latest.json?no_definitions=true"
-        );
+    fn explicit_verification_opens_the_topic_or_forum_home() {
+        assert_eq!(BridgeEngine::verification_page(Some("https://linux.do/t/1895432.json?track_visit=true")), "https://linux.do/t/1895432");
+        assert_eq!(BridgeEngine::verification_page(Some("https://linux.do/posts.json")), "https://linux.do/");
+        assert_eq!(BridgeEngine::verification_page(None), "https://linux.do/");
     }
 
     #[test]

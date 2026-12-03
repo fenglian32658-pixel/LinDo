@@ -129,7 +129,7 @@ class RealServerChallengeFlowTest {
 
         val boostRes = LinuxDoRepository.createPostBoost(postId = 12345, raw = "测试起飞文案")
         assertFalse(boostRes.ok)
-        assertEquals("验证未生效，请稍后重试", boostRes.errorMessage)
+        assertEquals("站点安全检查返回 HTTP 429，请稍后再试", boostRes.errorMessage)
         assertFalse(boostRes.errorMessage.isSiteVerificationError())
 
         // Unrelated GET requests are NOT locally blocked during 60s ineffective cooldown AND do not wipe out the 60s cooldown

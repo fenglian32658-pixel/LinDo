@@ -82,7 +82,11 @@ export class SiteError extends Error {
   }
 }
 
-let globalRateLimitUntilMs = 0;
+export function serverRetryDeadline(error: unknown): number {
+  return error instanceof SiteError && error.status === 429 && error.retryAfterMs > 0
+    ? Date.now() + error.retryAfterMs : 0;
+}
+
 let forceNextRetryUntilMs = 0;
 const inflightGetRequests = new Map<string, Promise<SiteHttpResponse>>();
 
@@ -102,25 +106,20 @@ export function markManualRetryIntent(): void {
  * and automatically triggers `onRecover()` as soon as the cooldown window completes.
  */
 export function useRateLimitAutoRecovery(
-  errorMessage: string | null | undefined,
+  deadline: number,
   onRecover: () => void
 ): number {
-  const isRateLimited = Boolean(errorMessage && errorMessage.includes("频繁"));
   const onRecoverRef = useRef(onRecover);
   onRecoverRef.current = onRecover;
   const [remainSecs, setRemainSecs] = useState(0);
 
   useEffect(() => {
-    if (!isRateLimited) {
+    if (!deadline || deadline <= Date.now()) {
       setRemainSecs(0);
       return;
     }
-    const deadline =
-      globalRateLimitUntilMs > Date.now() + 800
-        ? globalRateLimitUntilMs
-        : Date.now() + 4000;
     const updateTick = () => {
-      const leftMs = Math.max(deadline, globalRateLimitUntilMs) - Date.now();
+      const leftMs = deadline - Date.now();
       if (leftMs <= 0) {
         setRemainSecs(0);
         onRecoverRef.current();
@@ -134,9 +133,9 @@ export function useRateLimitAutoRecovery(
       if (updateTick()) clearInterval(timer);
     }, 500);
     return () => clearInterval(timer);
-  }, [isRateLimited, errorMessage]);
+  }, [deadline]);
 
-  return isRateLimited ? remainSecs : 0;
+  return deadline > Date.now() ? remainSecs : 0;
 }
 
 export async function bootstrapApp(): Promise<BootstrapPayload> {
@@ -240,18 +239,6 @@ export async function siteRequest(
     try {
       const res = await invoke<SiteHttpResponse>("site_request", { url, method, form, headers });
       const ms = Math.round(performance.now() - t0);
-      if (res.status === 429 && !res.isChallenge) {
-        const isActionOnly429 =
-          isWrite &&
-          !res.diag?.isChallenge429 &&
-          !res.diag?.localCooldown &&
-          !(res.body || "").trimStart().startsWith("<");
-        if (!isActionOnly429) {
-          const waitMs = Math.max(1500, Number(res.rateLimitedMs || 3500));
-          globalRateLimitUntilMs = Math.max(globalRateLimitUntilMs, Date.now() + waitMs);
-        }
-      }
-
       if (res.isChallenge) {
         const isLocalGuardShortCircuit =
           Boolean(res.diag?.localCooldown) ||
@@ -288,15 +275,10 @@ export async function siteRequest(
           !res.diag?.isChallenge429 &&
           !isLocalCooldown &&
           !(res.body || "").trimStart().startsWith("<");
-        const sec = Math.ceil(Number(res.rateLimitedMs || 3000) / 1000);
+        const wait = res.rateLimitedMs ? ` · 等待 ${Math.ceil(res.rateLimitedMs / 1000)} 秒` : "";
         if (!silent && (!isLocalCooldown || (isWrite && bgKey === "fg"))) {
-          const sourceNote = isLocalCooldown
-            ? `本地冷却拦截 · 剩余 ${sec}s`
-            : res.diag?.isChallenge429
-              ? `WAF 限流冷却 ${sec}s`
-              : isActionOnly429
-                ? `服务端操作频率限制 · 建议等待 ${sec}s`
-                : `限流冷却 ${sec}s${res.diag?.retryAfter ? ` · Retry-After ${res.diag.retryAfter}s` : ""}`;
+          const source = isLocalCooldown ? "本地冷却" : isActionOnly429 ? "站点操作限流" : "站点限流";
+          const sourceNote = source + wait;
           diagLog(
             "WARN",
             "NETWORK",
@@ -469,20 +451,7 @@ export async function siteVerify(
 }
 
 function buildChallengeSiteError(res: SiteHttpResponse, defaultMsg: string): SiteError {
-  if (res.diag?.ineffectiveClearance) {
-    const sec = Math.max(1, Math.ceil(Number(res.diag.verifyCooldownMs || 60000) / 1000));
-    return new SiteError(
-      `安全确认已通过但请求仍被站点拦截（冷却 ${sec} 秒），请检查网络代理后点击「安全验证」手动重试`,
-      { isVerification: true, status: res.status }
-    );
-  }
-  if ((res.diag?.verifyCooldownMs ?? 0) > 0) {
-    const sec = Math.max(1, Math.ceil(Number(res.diag?.verifyCooldownMs || 30000) / 1000));
-    return new SiteError(
-      `安全确认自动重试冷却中（剩余 ${sec} 秒），可点击「安全验证」手动完成`,
-      { isVerification: true, status: res.status }
-    );
-  }
+  if (res.status === 429) return siteRateLimitError(res);
   return new SiteError(defaultMsg, { isVerification: true, status: res.status });
 }
 
@@ -650,6 +619,7 @@ export async function uploadMediaToSite(
     throw typeof err === "string" ? new SiteError(err) : err;
   });
   const durationMs = Math.round(performance.now() - t0);
+  if (res.status === 429) throw siteRateLimitError(res);
   if (res.isChallenge) {
     diagLog(
       "WARN",
@@ -671,10 +641,6 @@ export async function uploadMediaToSite(
       { method: "POST", path: "/uploads.json", status: res.status, durationMs }
     );
     throw new SiteError("请先登录账号", { isAuthRequired: true, status: res.status });
-  }
-  if (res.status === 429) {
-    const wait = res.rateLimitedMs ?? 5000;
-    throw new SiteError(`上传过于频繁，请在 ${Math.ceil(wait / 1000)} 秒后重试`, { status: 429, retryAfterMs: wait });
   }
   const parsed = safeJson(res.body);
   if (res.status < 200 || res.status >= 300 || !parsed) {
@@ -725,6 +691,14 @@ function extractDiscourseError(obj: any): string | null {
   return null;
 }
 
+function siteRateLimitError(res: SiteHttpResponse): SiteError {
+  const wait = res.diag?.localCooldown ? 0 : res.rateLimitedMs ?? 0;
+  const reason = res.isChallenge ? "站点安全检查返回 HTTP 429" : "请求过于频繁";
+  const fallback = wait > 0 ? `${reason}，请在 ${Math.ceil(wait / 1000)} 秒后再试` : `${reason}，请稍后再试`;
+  const message = extractDiscourseError(safeJson(res.body)) || fallback;
+  return new SiteError(message, { status: 429, retryAfterMs: wait });
+}
+
 async function getJsonOrThrow(
   url: string,
   background = false,
@@ -739,6 +713,7 @@ async function getJsonOrThrow(
     forceNextRetryUntilMs = 0;
   }
   const res = await siteRequest(url, "GET", undefined, Object.keys(headers).length ? headers : undefined, { readOwner });
+  if (res.status === 429) throw siteRateLimitError(res);
   if (res.isChallenge) {
     throw buildChallengeSiteError(res, "需要完成站点验证");
   }
@@ -747,10 +722,6 @@ async function getJsonOrThrow(
       throw new SiteError("", { isAuthRequired: true, status: res.status });
     }
     throw new SiteError("登录状态已过期，请重新登录", { isAuthRequired: true, status: res.status });
-  }
-  if (res.status === 429) {
-    const waitMs = Math.max(1500, Number(res.rateLimitedMs || 3500));
-    throw new SiteError("请求较频繁，请稍后再试", { status: 429, retryAfterMs: waitMs });
   }
   const data = safeJson(res.body);
   if (res.status < 200 || res.status >= 300 || !data) {
@@ -772,6 +743,7 @@ async function mutateJsonOrThrow(
   extraHeaders?: Record<string, string>
 ): Promise<any> {
   const res = await siteRequest(url, method, form, extraHeaders);
+  if (res.status === 429) throw siteRateLimitError(res);
   if (res.isChallenge) {
     throw buildChallengeSiteError(res, "需要完成安全确认");
   }
@@ -779,19 +751,6 @@ async function mutateJsonOrThrow(
     throw new SiteError("请先登录账号后再执行此操作", { isAuthRequired: true, status: res.status });
   }
   const data = safeJson(res.body);
-  if (res.status === 429) {
-    const waitMs = Math.max(1500, Number(res.rateLimitedMs || 3500));
-    const waitSec = Math.ceil(waitMs / 1000);
-    const serverErr = extractDiscourseError(data);
-    const isGeneric =
-      !serverErr ||
-      serverErr === "请求较频繁，请稍后再试" ||
-      serverErr === "操作较为频繁，请稍候片刻再试";
-    throw new SiteError(
-      isGeneric ? `请求较频繁，请 ${waitSec} 秒后再试` : serverErr,
-      { status: 429, retryAfterMs: waitMs }
-    );
-  }
   if (res.status < 200 || res.status >= 300) {
     throw new SiteError(extractDiscourseError(data) || `操作未成功 (${res.status})`, { status: res.status });
   }
@@ -2432,7 +2391,7 @@ export async function fetchTopicAiSummary(topicId: number): Promise<string> {
   const firstRes = await siteRequest(endpointJson, "GET");
   function checkResponse(res: SiteHttpResponse): void {
     if (res.isChallenge) throw buildChallengeSiteError(res, "需要完成安全确认");
-    if (res.status === 429) throw new SiteError("请求较频繁，请稍后再试", { status: 429, retryAfterMs: res.rateLimitedMs ?? undefined });
+    if (res.status === 429) throw siteRateLimitError(res);
     if (res.status === 403) throw new SiteError("当前账号等级或该话题暂不支持 AI 总结", { status: 403 });
     if (res.status !== 404 && res.status !== 405 && (res.status < 200 || res.status >= 300)) {
       throw new SiteError(`加载总结失败 (${res.status})`, { status: res.status });

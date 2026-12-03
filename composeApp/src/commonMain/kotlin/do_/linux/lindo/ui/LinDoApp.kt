@@ -2154,7 +2154,7 @@ internal fun LinDoApp(
             PlatformSessionRecovery.verifyPillVisible = false
         }
         if (isExplicitVerifyTarget) {
-            // 统一将所有站点验证入口路由至轻量 /challenge 端点（Cloudflare WAF 必拦截签发读写级 cf_clearance，且通过后仅落入轻量 404 而非重型主站或 Rails Oops）
+            // The renderer opens the affected topic in the active browser profile.
             pendingVerifyTargetUrl = "https://linux.do/challenge#lindo-verify"
             showSiteVerifySheet = true
         } else if (isSiteRecovery) {
@@ -3075,18 +3075,33 @@ internal fun LinDoApp(
     LaunchedEffect(Unit) {
         androidx.compose.runtime.snapshotFlow { authVersion to UserApiKeyAuthManager.authStateTick.value }.collect {
             val otp = UserApiKeyAuthManager.consumePendingOtpToken() ?: return@collect
+            if (otp.isNotBlank() && hasEmbeddedWebLogin && UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit) {
+                UserApiKeyAuthManager.onPrepareFreshAuthExchange?.invoke()
+                showAuthSheet = false
+                authStatusHint = null
+                val segment = java.net.URLEncoder.encode(otp, "UTF-8").replace("+", "%20")
+                LinDoDiagnosticLogger.info(DiagnosticCategory.AUTH, "BrowserAuth", "已打开站点的一次性授权确认页")
+                openWebPage("https://linux.do/session/otp/$segment")
+                return@collect
+            }
             authCompleting = true
             try {
                 var sessionAccepted = false
                 var otpRejected = false
+                var challenged = false
+                val platformOwnsVerification = UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit
                 var redeemed = LinuxDoRepository.redeemOtpSilently(
                     otp = otp,
                     onSessionAccepted = { sessionAccepted = true },
-                    onOtpRejected = { otpRejected = true }
+                    onOtpRejected = { otpRejected = true },
+                    onSiteChallenge = { challenged = true }
                 )
                 val verifyHandler = PlatformSessionRecovery.verifySession
                 var verifyAttemptedAndFailed = false
-                if (!redeemed && !sessionAccepted && !otpRejected && verifyHandler != null) {
+                val needsLoginVerification = challenged && !platformOwnsVerification && !sessionAccepted && !otpRejected
+                LinDoDiagnosticLogger.info(DiagnosticCategory.AUTH, "BrowserAuth",
+                    "Exchange result (redeemed=$redeemed, accepted=$sessionAccepted, rejected=$otpRejected, challenge=$challenged, platformRecovery=$platformOwnsVerification)")
+                if (!redeemed && needsLoginVerification && verifyHandler != null) {
                     // External browser OTP was blocked by a site challenge before Discourse saw it.
                     // Complete site verification in WebKit first, then redeem the unconsumed OTP without asking for a password.
                     if (verifyHandler()) {
@@ -3132,12 +3147,15 @@ internal fun LinDoApp(
                     if (SavedAccounts.adding) runCatching { SavedAccounts.cancelAdd() }
                     authStatusHint = "授权已完成，但登录状态同步未完成，请再点一次登录。"
                     showAuthSheet = true
-                } else if (hasEmbeddedWebLogin && !verifyAttemptedAndFailed && verifyHandler == null && !LinuxDoRepository.isRateLimitedNow()) {
+                } else if (needsLoginVerification && hasEmbeddedWebLogin && !verifyAttemptedAndFailed && verifyHandler == null && !LinuxDoRepository.isRateLimitedNow()) {
                     openWebPage("https://linux.do/session/otp/$otp")
                 } else {
                     if (SavedAccounts.adding) runCatching { SavedAccounts.cancelAdd() }
-                    authStatusHint = PlatformSessionRecovery.verificationMessage
-                        ?: "浏览器授权尚未完成，请重试。"
+                    authStatusHint = when {
+                        LinuxDoRepository.isRateLimitedNow() -> "站点暂时限流，请稍后重新授权。"
+                        challenged -> PlatformSessionRecovery.verificationMessage ?: "站点仍需安全确认，请稍后重新授权。"
+                        else -> "未能确认登录结果，请检查连接后重新授权。"
+                    }
                     showAuthSheet = true
                 }
             } finally {
@@ -7603,23 +7621,20 @@ internal fun CommunityHomeFeedPane(
 
                         // 429 限流实时倒计时自动恢复横幅（对齐 Desktop HomeFeedPane useRateLimitAutoRecovery）
                         item(key = "feed_rate_limit_countdown", contentType = "rate_limit_banner") {
-                            var rateLimitRemainSecs by remember {
-                                mutableIntStateOf(
-                                    ((LinuxDoRepository.getTransientRateLimitRemainingMs() + 999L) / 1000L).toInt().coerceAtLeast(0)
-                                )
+                            val serverDeadline by LinuxDoRepository.serverRateLimitUntilMs.collectAsState()
+                            var rateLimitRemainSecs by remember(serverDeadline) {
+                                mutableIntStateOf(((serverDeadline - System.currentTimeMillis()).coerceAtLeast(0L) + 999L)
+                                    .div(1_000L).toInt())
                             }
-                            LaunchedEffect(errorMessage, isLoading, topics.size) {
-                                while (true) {
-                                    val remMs = LinuxDoRepository.getTransientRateLimitRemainingMs()
-                                    val secs = ((remMs + 999L) / 1000L).toInt().coerceAtLeast(0)
-                                    rateLimitRemainSecs = secs
-                                    if (secs <= 0) break
+                            val currentRefresh by rememberUpdatedState(onRefresh)
+                            val currentlyLoading by rememberUpdatedState(isLoading)
+                            LaunchedEffect(serverDeadline) {
+                                while (rateLimitRemainSecs > 0) {
                                     delay(1_000L)
-                                    if (LinuxDoRepository.getTransientRateLimitRemainingMs() <= 0L) {
-                                        rateLimitRemainSecs = 0
-                                        if (!isLoading) onRefresh()
-                                        break
-                                    }
+                                    val remaining = (serverDeadline - System.currentTimeMillis()).coerceAtLeast(0L)
+                                    rateLimitRemainSecs = ((remaining + 999L) / 1_000L).toInt()
+                                    if (remaining == 0L && !currentlyLoading &&
+                                        LinuxDoRepository.serverRateLimitUntilMs.value == serverDeadline) currentRefresh()
                                 }
                             }
                             if (rateLimitRemainSecs > 0) {
@@ -7640,7 +7655,7 @@ internal fun CommunityHomeFeedPane(
                                         tint = amber
                                     )
                                     Text(
-                                        text = "请求频率受限，${rateLimitRemainSecs} 秒后自动恢复…",
+                                        text = "站点要求等待，${rateLimitRemainSecs} 秒后刷新",
                                         fontSize = 12.2.sp,
                                         fontWeight = FontWeight.Medium,
                                         color = amber,
@@ -12235,7 +12250,6 @@ internal fun CommunityPostFloor(
     var showBoostEmojiPicker by remember(post.id) { mutableStateOf(false) }
     var selectedBoostEmojiGroupKey by remember(post.id) { mutableStateOf("official_reactions") }
     var isSubmittingBoost by remember(post.id) { mutableStateOf(false) }
-    var pendingBoostAfterVerify by remember(post.id) { mutableStateOf<String?>(null) }
     var isDeletingBoostId by remember(post.id) { mutableStateOf<Long?>(null) }
     var isTogglingReaction by remember(post.id) { mutableStateOf(false) }
     var floorActionError by remember(post.id) { mutableStateOf<String?>(null) }
@@ -12351,7 +12365,7 @@ internal fun CommunityPostFloor(
         }
     }
 
-    fun submitBoost(rawText: String = boostInputText, autoAfterVerify: Boolean = false) {
+    fun submitBoost(rawText: String = boostInputText) {
         if (!UserApiKeyAuthManager.isAuthorized()) {
             requestGuestLogin?.invoke(
                 GuestGateScenario.BOOST.titleCopy.text,
@@ -12381,7 +12395,6 @@ internal fun CommunityPostFloor(
             return
         }
         floorActionError = null
-        pendingBoostAfterVerify = null
         isSubmittingBoost = true
 
         scope.launch {
@@ -12391,7 +12404,6 @@ internal fun CommunityPostFloor(
                     localBoosts = localBoosts.filterNot { it.id == res.boost.id } + res.boost
                     canBoostLocal = false
                     boostInputText = ""
-                    pendingBoostAfterVerify = null
                     showBoostEmojiPicker = false
                     showBoostComposer = false
                     showReactionPopover = false
@@ -12402,17 +12414,10 @@ internal fun CommunityPostFloor(
                         canBoostLocal = false
                         showBoostComposer = false
                         showBoostEmojiPicker = false
-                        pendingBoostAfterVerify = null
                     }
                     if (errMsg.isSiteVerificationError()) {
                         floorFocusManager.clearFocus(force = true)
                         floorKeyboardController?.hide()
-                        if (!autoAfterVerify) {
-                            pendingBoostAfterVerify = trimmed
-                            if (!NetworkRecoveryPolicy.enabled && !PlatformSessionRecovery.verifying) {
-                                onOpenWebUrl("https://linux.do/challenge#lindo-verify")
-                            }
-                        }
                     }
                 }
             } finally {
@@ -12426,14 +12431,6 @@ internal fun CommunityPostFloor(
             lastFloorVerifyVer = floorVerifyVer
             if (floorActionError.isSiteVerificationError()) {
                 floorActionError = null
-            }
-            val pendingText = pendingBoostAfterVerify
-            if (!pendingText.isNullOrBlank() && showBoostComposer && canComposeBoost && !isSubmittingBoost) {
-                pendingBoostAfterVerify = null
-                delay(120L)
-                if (showBoostComposer && canComposeBoost && !isSubmittingBoost && boostInputText.trim() == pendingText) {
-                    submitBoost(pendingText, autoAfterVerify = true)
-                }
             }
         }
     }
@@ -13069,14 +13066,8 @@ internal fun CommunityPostFloor(
             isSubmittingBoost = isSubmittingBoost,
             floorActionError = floorActionError,
             onOpenWebUrl = onOpenWebUrl,
-            onClearPendingAfterVerifyIfChanged = { trimmed ->
-                if (pendingBoostAfterVerify != null && trimmed != pendingBoostAfterVerify) {
-                    pendingBoostAfterVerify = null
-                }
-            },
             onSubmitBoost = { submitBoost(it) },
             onClose = {
-                pendingBoostAfterVerify = null
                 showBoostEmojiPicker = false
                 showBoostComposer = false
             },

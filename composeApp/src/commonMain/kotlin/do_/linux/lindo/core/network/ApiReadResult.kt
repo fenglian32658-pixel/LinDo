@@ -179,7 +179,8 @@ internal fun readApiObject(response: Pair<Int, String>?): JsonObject {
             } else {
                 ApiReadException(ApiFailureKind.PermissionDenied, customMessage = normalizeGuestAuthMessage(serverMsg))
             }
-            429 -> ApiReadException(ApiFailureKind.RateLimited, customMessage = serverMsg)
+            429 -> ApiReadException(ApiFailureKind.RateLimited, customMessage = serverMsg ?:
+                LinDoNetworkCopy.SITE_CHECK_RATE_LIMITED.text.takeIf { looksLikeCloudflareChallenge(rawBody) })
             else -> ApiReadException(ApiFailureKind.Server, customMessage = serverMsg)
         }
     }

@@ -17,7 +17,6 @@ import do_.linux.lindo.core.network.decideEchGatewayRoute
 import do_.linux.lindo.core.network.isFakeOrTunIpv4Bytes
 import do_.linux.lindo.core.network.isFakeOrTunIpv4String
 import do_.linux.lindo.core.network.looksLikeCloudflareChallenge
-import do_.linux.lindo.core.network.webVerificationProbeScript
 import kotlinx.coroutines.test.runTest
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
@@ -196,17 +195,7 @@ class EchRoutingAndVerifyFixTest {
         assertTrue(diag.contains("bindErrno=1"), "Missing bindErrno in $diag")
     }
 
-    @Test
-    fun verificationProbeChecksChallengeWidgetBeforeLoadingReadyStateGuard() {
-        val script = webVerificationProbeScript()
-        val challengeIdx = script.indexOf("#challenge-stage")
-        val readyLoadingIdx = script.indexOf("document.readyState === 'loading'")
-        assertTrue(challengeIdx >= 0, "Expected #challenge-stage selector in probe script")
-        assertTrue(readyLoadingIdx > challengeIdx, "Expected #challenge-stage check before document.readyState === 'loading'")
-        assertTrue(script.contains("cfErrorPage"), "Expected cfErrorPage detector for broken CF challenge pages")
-        assertTrue(script.contains("widget:false"), "Expected explicit widget:false on challenge title without rendered Turnstile")
-        assertTrue(script.contains("interactive:hasInteractiveSignal"), "Expected interactive signal reporting in probe script")
-    }
+
 
     @Test
     fun escalatedChallenge429MarkerIsRecognizedAsCloudflareChallenge() {

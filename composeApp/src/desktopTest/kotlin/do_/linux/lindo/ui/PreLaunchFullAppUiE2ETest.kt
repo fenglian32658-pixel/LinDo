@@ -374,6 +374,35 @@ class PreLaunchFullAppUiE2ETest {
     }
 
     @Test
+    fun browserOtpFailureDoesNotOpenAnotherVerificationWindow() = runDesktopComposeUiTest(width = 1000, height = 800) {
+        val previousOwner = UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit
+        val verificationCalls = AtomicInteger(0)
+        val exchanges = AtomicInteger(0)
+        PlatformSessionRecovery.verifySession = { verificationCalls.incrementAndGet(); false }
+        UserApiKeyAuthManager.webViewHttpExecutor = { url, method, form, headers ->
+            if (!url.contains("/session/otp/")) backend.handleHttp(url, method, form, headers)
+            else if (exchanges.incrementAndGet() == 1) 503 to "Service unavailable"
+            else 403 to "<html><title>Just a moment...</title></html>"
+        }
+        try {
+            setContent { LinDoApp(systemAnimationsEnabled = false) }
+            waitForText("使用 Linuxdo 登录")
+            for (platformRecovery in listOf(false, true)) {
+                onEdt {
+                    UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit = platformRecovery
+                    UserApiKeyAuthManager.pendingOtpToken = "callback_$platformRecovery"
+                    UserApiKeyAuthManager.onAuthStateChanged?.invoke()
+                }
+                waitForText(if (platformRecovery) "站点仍需安全确认" else "未能确认登录结果", substring = true)
+            }
+            assertEquals(0, verificationCalls.get())
+            assertEquals(2, exchanges.get())
+        } finally {
+            UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit = previousOwner
+        }
+    }
+
+    @Test
     fun wideAndroidNavigationStaysCenteredAcrossPanesAndTabs() = runDesktopComposeUiTest(width = 1024, height = 800) {
         val previousPlatform = isAndroidRuntimeOverrideForTest
         val previousSplit = UserApiKeyAuthManager.uiWideSplitEnabled

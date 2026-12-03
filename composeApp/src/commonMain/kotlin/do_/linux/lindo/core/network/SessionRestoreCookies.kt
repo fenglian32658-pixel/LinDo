@@ -12,9 +12,8 @@ internal fun sessionCookiesForRestore(browserCookies: String, savedCookies: Stri
         val token = saved["_t"]?.takeIf { it.isNotBlank() && it != "demo_session_token" }
         if (token != null) {
             live["_t"] = token
-            saved["_forum_session"]?.takeIf { it.isNotBlank() }?.let { live["_forum_session"] = it }
-            if (live["_rt"].isNullOrBlank()) {
-                saved["_rt"]?.takeIf { it.isNotBlank() }?.let { live["_rt"] = it }
+            if (live["_forum_session"].isNullOrBlank()) {
+                saved["_forum_session"]?.takeIf { it.isNotBlank() }?.let { live["_forum_session"] = it }
             }
         }
     }

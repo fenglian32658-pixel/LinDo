@@ -97,6 +97,7 @@ interface TopicReaderPaneProps {
   isFilterSwitching?: boolean;
   filterSettledNonce?: number;
   errorMessage: string | null;
+  retryAt?: number;
   targetFloor: number | null;
   highlightTargetFloor?: boolean;
   targetJumpNonce: number;
@@ -330,6 +331,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
   isFilterSwitching = false,
   filterSettledNonce = 0,
   errorMessage,
+  retryAt = 0,
   targetFloor,
   highlightTargetFloor = false,
   targetJumpNonce,
@@ -1704,7 +1706,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
 
   const readerRecoveryAction = forumRecoveryAction(errorMessage);
   const readerRetrySecs = useRateLimitAutoRecovery(
-    !detail || detail.posts.length === 0 ? errorMessage : null,
+    errorMessage && (!detail || detail.posts.length === 0) ? retryAt : 0,
     onRefresh
   );
 

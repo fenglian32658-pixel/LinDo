@@ -53,6 +53,7 @@ import {
   setUnreadBadgeInRust,
   siteVerify,
   SiteError,
+  serverRetryDeadline,
   type InteractiveVerifyOptions,
   startBrowserOneClickAuth,
   switchSavedAccount,
@@ -76,7 +77,7 @@ import {
   evaluatePendingFeedPoll,
   resolvePendingFeedApply,
 } from "./lib/pendingFeedState";
-import { DESKTOP_APP_VERSION, diagLog, installGlobalDiagHooks } from "./lib/diagnostics";
+import { diagLog } from "./lib/diagnostics";
 import { measureDisplayRefresh, observeScrollActivity } from "./lib/scrollActivity";
 import { discourseMessageBus } from "./lib/messageBus";
 import { SideRail } from "./components/SideRail";
@@ -197,6 +198,7 @@ export const App: React.FC = () => {
   const [loadingMoreTopics, setLoadingMoreTopics] = useState(false);
   const verificationBlocked = useRef({ feed: false, more: false, reader: false, message: false });
   const [feedError, setFeedError] = useState<string | null>(null);
+  const [feedRetryAt, setFeedRetryAt] = useState(0);
   const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
   const [pendingFeed, setPendingFeed] = useState<PendingFeedSnapshot<TopicSummary>>(() =>
     createEmptyPendingFeedSnapshot()
@@ -217,6 +219,7 @@ export const App: React.FC = () => {
   const [readerLoading, setReaderLoading] = useState(false);
   const [readerFilterLoading, setReaderFilterLoading] = useState(false);
   const [readerError, setReaderError] = useState<string | null>(null);
+  const [readerRetryAt, setReaderRetryAt] = useState(0);
   const [targetFloor, setTargetFloor] = useState<number | null>(null);
   const [targetFloorHighlight, setTargetFloorHighlight] = useState(false);
   const [targetJumpNonce, setTargetJumpNonce] = useState(0);
@@ -235,6 +238,7 @@ export const App: React.FC = () => {
   const [msgReaderLoading, setMsgReaderLoading] = useState(false);
   const [msgFilterLoading, setMsgFilterLoading] = useState(false);
   const [msgReaderError, setMsgReaderError] = useState<string | null>(null);
+  const [msgReaderRetryAt, setMsgReaderRetryAt] = useState(0);
   const [msgTargetFloor, setMsgTargetFloor] = useState<number | null>(null);
   const [msgTargetFloorHighlight, setMsgTargetFloorHighlight] = useState(false);
   const [msgJumpNonce, setMsgJumpNonce] = useState(0);
@@ -440,6 +444,7 @@ export const App: React.FC = () => {
       } catch (err: any) {
         if (reqGen !== feedGenerationRef.current) return;
         verificationBlocked.current.feed = err instanceof SiteError && err.retryReadAfterVerification;
+        setFeedRetryAt(serverRetryDeadline(err));
         setFeedError(err?.message || "加载动态失败，请重试");
       } finally {
         if (reqGen === feedGenerationRef.current) {
@@ -793,6 +798,7 @@ export const App: React.FC = () => {
           return { error: msg };
         }
         verificationBlocked.current.reader = err instanceof SiteError && err.retryReadAfterVerification;
+        setReaderRetryAt(serverRetryDeadline(err));
         setReaderError(msg);
       } finally {
         if (seq === topicReqSeqRef.current) {
@@ -988,6 +994,7 @@ export const App: React.FC = () => {
           return { error: msg };
         }
         verificationBlocked.current.message = err instanceof SiteError && err.retryReadAfterVerification;
+        setMsgReaderRetryAt(serverRetryDeadline(err));
         setMsgReaderError(msg);
       } finally {
         if (seq === msgReqSeqRef.current) {
@@ -1252,7 +1259,6 @@ export const App: React.FC = () => {
 
   // Initial bootstrap & Tauri event listeners (await listener registration BEFORE syncFromRustState so cold-start deep links never race)
   useEffect(() => {
-    installGlobalDiagHooks(DESKTOP_APP_VERSION);
     const stopObservingScroll = observeScrollActivity();
     const stopMeasuringRefresh = measureDisplayRefresh();
 
@@ -1367,6 +1373,7 @@ export const App: React.FC = () => {
       if (!bootRanRef.current) {
         bootRanRef.current = true;
         const boot = await syncFromRustStateRef.current();
+        diagLog("INFO", "SYSTEM", "Bootstrap", `已读取本机会话 (authorized=${boot.isAuthorized})`);
         if (boot.isAuthorized) {
           refreshCurrentUserSession()
             .then(({ profile, unread }) => {
@@ -2443,6 +2450,7 @@ export const App: React.FC = () => {
                       isLoadingMore={loadingMoreTopics}
                       hasMore={hasMoreTopics}
                       errorMessage={feedError}
+                      retryAt={feedRetryAt}
                       loadMoreError={loadMoreError}
                       isCompact={preferences.compactFeed}
                       defaultSearchExpanded={preferences.defaultSearchExpanded}
@@ -2551,6 +2559,7 @@ export const App: React.FC = () => {
                         currentTab === "MESSAGES" ? msgFilterSettledNonce : filterSettledNonce
                       }
                       errorMessage={activeRightError}
+                      retryAt={currentTab === "MESSAGES" ? msgReaderRetryAt : readerRetryAt}
                       targetFloor={activeRightFloor}
                       highlightTargetFloor={activeRightFloorHighlight}
                       targetJumpNonce={activeRightNonce}
@@ -2702,6 +2711,7 @@ export const App: React.FC = () => {
                 isFilterSwitching={readerFilterLoading}
                 filterSettledNonce={filterSettledNonce}
                 errorMessage={readerError}
+                retryAt={readerRetryAt}
                 targetFloor={targetFloor}
                 highlightTargetFloor={targetFloorHighlight}
                 targetJumpNonce={targetJumpNonce}
@@ -2812,6 +2822,7 @@ export const App: React.FC = () => {
                 isLoadingMore={loadingMoreTopics}
                 hasMore={hasMoreTopics}
                 errorMessage={feedError}
+                retryAt={feedRetryAt}
                 loadMoreError={loadMoreError}
                 isCompact={preferences.compactFeed}
                 defaultSearchExpanded={preferences.defaultSearchExpanded}

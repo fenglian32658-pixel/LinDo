@@ -109,6 +109,13 @@ object CfClearanceAuthority {
     }
 
     @Synchronized
+    fun freshVerifyRotatedAgeSecs(nowMs: Long = System.currentTimeMillis()): Long? {
+        val rotated = lastVerifyRotatedValue?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        if (lastVerifyRotatedAtEpochMs <= 0L || isChallenged(rotated)) return null
+        return ((nowMs - lastVerifyRotatedAtEpochMs).coerceAtLeast(0L)) / 1000L
+    }
+
+    @Synchronized
     fun noteChallenged(carriedValue: String? = null) {
         val target = carriedValue?.trim()?.takeIf { it.isNotEmpty() } ?: incumbent
         if (!target.isNullOrEmpty()) {

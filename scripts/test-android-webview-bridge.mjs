@@ -193,7 +193,7 @@ test('csrfInCooldown short-circuits missing-CSRF write with zero /session/csrf.j
   assert.match(env.results[0].body, /^\[BRIDGE_DIAG:csrf_cooldown\]/);
 });
 
-test('BAD CSRF 403 refreshes token once and replays write to 200 OK', async () => {
+test('a rejected reply clears the old CSRF token and returns the 403 without resending', async () => {
   let attempt = 0;
   const env = createBridgeEnv({
     fetchImpl: async (url, opts) => {
@@ -224,16 +224,16 @@ test('BAD CSRF 403 refreshes token once and replays write to 200 OK', async () =
     }
   });
   env.dispatch({
-    url: 'https://linux.do/notifications/mark-read.json',
-    method: 'PUT',
+    url: 'https://linux.do/posts.json',
+    method: 'POST',
     kotlinCsrf: 'stale_csrf'
   });
   await env.advanceTime(100);
-  assert.equal(attempt, 3);
-  assert.deepEqual(env.csrfUpdates, ['', 'fresh_csrf_999']);
+  assert.equal(attempt, 1);
+  assert.deepEqual(env.csrfUpdates, ['']);
   assert.equal(env.results.length, 1);
-  assert.equal(env.results[0].status, 200);
-  assert.equal(env.results[0].body, '{"success":"OK"}');
+  assert.equal(env.results[0].status, 403);
+  assert.equal(env.results[0].body, '["BAD CSRF"]');
 });
 
 test('OTP exchange forces redirect:manual and converts opaqueredirect to HTTP 302', async () => {

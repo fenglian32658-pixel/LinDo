@@ -79,6 +79,7 @@ import {
   fetchPublicUserProfile,
   markManualRetryIntent,
   useRateLimitAutoRecovery,
+  serverRetryDeadline,
   fetchReadHistoryTopics,
   fetchRecentTopicsForLinkPicker,
   fetchSiteBadges,
@@ -1548,6 +1549,7 @@ export const MessagesView: React.FC<{
   const [pmLoadMoreErr, setPmLoadMoreErr] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [retryAt, setRetryAt] = useState(0);
 
   const [pmRecipient, setPmRecipient] = useState("");
   const [pmTitle, setPmTitle] = useState("");
@@ -1690,6 +1692,7 @@ export const MessagesView: React.FC<{
       }
     } catch (err: any) {
       if (generation !== messageListRequest.current) return;
+      setRetryAt(serverRetryDeadline(err));
       setLoadError(err?.message || "通知加载失败，请重试");
     } finally {
       if (generation === messageListRequest.current) setLoading(false);
@@ -1733,6 +1736,7 @@ export const MessagesView: React.FC<{
       setPmHasMore(list.length >= 25);
     } catch (err: any) {
       if (generation !== messageListRequest.current) return;
+      setRetryAt(serverRetryDeadline(err));
       setLoadError(err?.message || "私信加载失败，请重试");
     } finally {
       if (generation === messageListRequest.current) setLoading(false);
@@ -1864,7 +1868,7 @@ export const MessagesView: React.FC<{
   }, [pmActionNotice]);
 
   const messageRecoveryAction = forumRecoveryAction(loadError);
-  const msgRetrySecs = useRateLimitAutoRecovery(loadError, () => {
+  const msgRetrySecs = useRateLimitAutoRecovery(loadError ? retryAt : 0, () => {
     if (subTab === "PM") void loadPms(pmBox);
     else if (subTab === "NOTIFICATIONS") void loadNotifications(true);
   });

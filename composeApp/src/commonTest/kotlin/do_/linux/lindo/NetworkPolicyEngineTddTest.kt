@@ -48,6 +48,21 @@ class NetworkPolicyEngineTddTest {
     }
 
     @Test
+    fun otpRetainsOnlyTheCurrentExchangesReplyPromptWindow() {
+        val coordinator = VerifyCoordinator()
+        val previous = coordinator.lastPassedRound()
+        val pass = coordinator.recordManualVerifyCompleted(10_000L)
+        coordinator.resetOnSessionChange(otpStartPassedRound = previous)
+        assertEquals(pass, coordinator.recentPassRoundForReply(109_000L))
+        assertEquals(null, coordinator.recentPassRoundForReply(10_000L + VerifyCoordinator.REPLY_PROMPT_QUIET_MS))
+        coordinator.resetOnSessionChange(otpStartPassedRound = pass)
+        assertEquals(null, coordinator.recentPassRoundForReply(109_000L))
+        coordinator.recordManualVerifyCompleted(110_000L)
+        coordinator.resetOnSessionChange()
+        assertEquals(null, coordinator.recentPassRoundForReply(111_000L))
+    }
+
+    @Test
     fun t1_cfClearanceAuthorityV2_noPermanentBlacklist_and_11hNaturalRotation() {
         val t0 = 1_700_000_000_000L
         CfClearanceAuthority.confirmHealthy("cf_good", t0)
@@ -345,7 +360,7 @@ class NetworkPolicyEngineTddTest {
             SilentVerifyPolicy.decide(fg, SilentProbeSignal.INTERACTIVE_REQUIRED, 600L, appForeground = true, isForegroundWrite = true, isUserActivelyTyping = true)
         )
 
-        // 用户主动点 × 关闭后的 180s 免打扰期（绑定 networkSignature）：抑制自动弹窗并保留右下角「需安全确认」，切网或主动写操作立即解除/兜底弹出
+        // 用户主动点 × 关闭后的 180s 免打扰期（绑定 networkSignature）：抑制自动弹窗并保留右下角「需安全确认」，切换网络或手动点「去验证」可重新打开
         NetworkPolicyEngine.recordUserDismissedVerify(networkSignature = "wifi,vpn|tun0|198.18.0.2", nowMs = 10_000L)
         assertTrue(NetworkPolicyEngine.verifyAttentionNeeded)
         assertTrue(NetworkPolicyEngine.isProactiveVerifySnoozed("cell,vpn|tun0|198.18.0.2", nowMs = 100_000L))
@@ -354,7 +369,7 @@ class NetworkPolicyEngineTddTest {
             SilentVerifyPolicy.decide(pre, SilentProbeSignal.INTERACTIVE_REQUIRED, 500L, appForeground = true, isUserDismissSnoozed = true)
         )
         assertEquals(
-            SilentVerifyStep.Escalate("interactive_required"),
+            SilentVerifyStep.Abandon("snoozed_by_user_dismiss"),
             SilentVerifyPolicy.decide(fg, SilentProbeSignal.INTERACTIVE_REQUIRED, 500L, appForeground = true, isForegroundWrite = true, isUserDismissSnoozed = true)
         )
         // 切网（关 VPN）立即自动解除免打扰期
@@ -627,127 +642,6 @@ class NetworkPolicyEngineTddTest {
             CfClearanceAuthority.reset()
             CookieSentinel.clearAll()
 
-            // 1. DiscourseSessionBootstrap scheduling & force-penetration recovery behavior
-            assertFalse(
-                do_.linux.lindo.core.network.DiscourseSessionBootstrap.shouldRun(
-                    nowMs = 1_000L,
-                    isAuthorized = false,
-                    currentToken = "tok_1",
-                    hasRtCookie = false
-                ),
-                "Unauthenticated sessions must never run _rt session bootstrap"
-            )
-            assertTrue(
-                do_.linux.lindo.core.network.DiscourseSessionBootstrap.shouldRun(
-                    nowMs = 1_000L,
-                    isAuthorized = true,
-                    currentToken = "tok_1",
-                    hasRtCookie = false
-                ),
-                "Authenticated session missing _rt must schedule bootstrap"
-            )
-
-            // Simulate CF-blocked failure during cold start -> 45s failure cooldown
-            do_.linux.lindo.core.network.DiscourseSessionBootstrap.recordOutcome(
-                outcome = do_.linux.lindo.core.network.SessionBootstrapOutcome(
-                    ok = false,
-                    cfBlocked = true,
-                    status = 403,
-                    phase = "exception"
-                ),
-                currentToken = "tok_1",
-                nowMs = 1_200L
-            )
-            assertEquals(45_000L, do_.linux.lindo.core.network.DiscourseSessionBootstrap.effectiveFailureCooldownMs())
-            assertFalse(
-                do_.linux.lindo.core.network.DiscourseSessionBootstrap.shouldRun(
-                    nowMs = 2_500L,
-                    isAuthorized = true,
-                    currentToken = "tok_1",
-                    hasRtCookie = false,
-                    force = false
-                ),
-                "Non-force callers must respect 45s failure backoff"
-            )
-            assertTrue(
-                do_.linux.lindo.core.network.DiscourseSessionBootstrap.shouldRun(
-                    nowMs = 2_500L,
-                    isAuthorized = true,
-                    currentToken = "tok_1",
-                    hasRtCookie = false,
-                    force = true
-                ),
-                "force=true (cf_recover / login) MUST penetrate spacing & failure backoff so post-CF writes get _rt immediately"
-            )
-
-            // Simulate success -> caches plugin URL, clears failureStreak, suppresses non-force within 15m TTL when _rt is present
-            do_.linux.lindo.core.network.DiscourseSessionBootstrap.recordOutcome(
-                outcome = do_.linux.lindo.core.network.SessionBootstrapOutcome(
-                    ok = true,
-                    status = 200,
-                    phase = "post",
-                    pluginUrl = "https://linux.do/assets/plugins/fp.digested.js",
-                    endpoint = "/fingerprint/report"
-                ),
-                currentToken = "tok_1",
-                nowMs = 3_000L
-            )
-            assertEquals(0, do_.linux.lindo.core.network.DiscourseSessionBootstrap.failureStreak)
-            assertEquals(
-                "https://linux.do/assets/plugins/fp.digested.js",
-                do_.linux.lindo.core.network.DiscourseSessionBootstrap.lastMatchedPluginUrl
-            )
-            assertFalse(
-                do_.linux.lindo.core.network.DiscourseSessionBootstrap.shouldRun(
-                    nowMs = 60_000L,
-                    isAuthorized = true,
-                    currentToken = "tok_1",
-                    hasRtCookie = true,
-                    force = false
-                ),
-                "Healthy _rt within 15m TTL must skip redundant bootstrap"
-            )
-            assertTrue(
-                do_.linux.lindo.core.network.DiscourseSessionBootstrap.shouldRun(
-                    nowMs = 60_000L,
-                    isAuthorized = true,
-                    currentToken = "tok_1",
-                    hasRtCookie = false,
-                    force = false
-                ),
-                "If _rt was evicted/missing after spacing elapsed, bootstrap must re-run"
-            )
-
-            // Endpoint 404 invalidates cached plugin URL & forces fresh discovery, with capped exponential backoff
-            do_.linux.lindo.core.network.DiscourseSessionBootstrap.recordOutcome(
-                outcome = do_.linux.lindo.core.network.SessionBootstrapOutcome(ok = false, status = 404, phase = "exception"),
-                currentToken = "tok_1",
-                nowMs = 70_000L
-            )
-            assertTrue(do_.linux.lindo.core.network.DiscourseSessionBootstrap.forceFreshPlugin)
-            assertEquals(null, do_.linux.lindo.core.network.DiscourseSessionBootstrap.lastMatchedPluginUrl)
-            repeat(6) { idx ->
-                do_.linux.lindo.core.network.DiscourseSessionBootstrap.recordOutcome(
-                    outcome = do_.linux.lindo.core.network.SessionBootstrapOutcome(ok = false, status = 500, phase = "exception"),
-                    currentToken = "tok_1",
-                    nowMs = 80_000L + idx * 1_000L
-                )
-            }
-            assertEquals(
-                do_.linux.lindo.core.network.DiscourseSessionBootstrap.MAX_FAILURE_COOLDOWN_MS,
-                do_.linux.lindo.core.network.DiscourseSessionBootstrap.effectiveFailureCooldownMs(),
-                "Exponential failure cooldown must cap at 15m"
-            )
-
-            val bootJs = do_.linux.lindo.core.network.DiscourseSessionBootstrap.buildBootstrapScript(
-                reqId = "boot_test_1",
-                lastPluginUrl = "https://linux.do/assets/plugins/fp.digested.js",
-                freshPlugin = false
-            )
-            assertTrue(bootJs.contains("onSessionBootstrapResult"))
-            assertTrue(bootJs.contains("initializers/fingerprint"))
-            assertTrue(bootJs.contains("visitor_id"))
-
             // 2. Purging or evicting cf_clearance MUST preserve CfClearanceAuthority.challenged so dead cf_clearance is NEVER resurrected
             CfClearanceAuthority.selectWinner(listOf("cf_session3_dead"), verified = true, nowMs = 1_000L)
             CfClearanceAuthority.noteChallenged("cf_session3_dead")
@@ -761,12 +655,13 @@ class NetworkPolicyEngineTddTest {
             )
 
             // 3. _rt whitelist, restore, diagnostic Auth Flags & logout cleanup
-            assertTrue(NetworkPolicyEngine.isSessionCookieAllowedForProfileMigration("_rt"))
+            assertFalse(NetworkPolicyEngine.isSessionCookieAllowedForProfileMigration("_rt"))
             val restoredHeader = do_.linux.lindo.core.network.sessionCookiesForRestore(
                 browserCookies = "__cf_bm=bm_1",
                 savedCookies = "_t=saved_tok; _forum_session=saved_fs; _rt=saved_rt"
             )
-            assertTrue(restoredHeader.contains("_rt=saved_rt"), "Missing _rt must restore alongside _t: $restoredHeader")
+            assertFalse(restoredHeader.contains("_rt="))
+            assertTrue(restoredHeader.contains("_t=saved_tok"))
             val report = do_.linux.lindo.core.diagnostics.LinDoDiagnosticLogger.buildExportReport()
             assertTrue(report.contains("cookie_rt=true"), "Diagnostic Auth Flags must expose cookie_rt status: $report")
 
@@ -805,55 +700,6 @@ class NetworkPolicyEngineTddTest {
         val prevExec = UserApiKeyAuthManager.webViewHttpExecutor
         val prevPlatformHandles = UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit
         try {
-            // 1. Cached plugin URL persistence & fast-path probe BEFORE `discoverPluginUrls()` (zero `GET /` HTML burst)
-            do_.linux.lindo.core.network.DiscourseSessionBootstrap.restoreCachedPluginUrl("https://evil.example/not_plugin.js")
-            assertEquals(null, do_.linux.lindo.core.network.DiscourseSessionBootstrap.lastMatchedPluginUrl)
-            val validPluginUrl = "https://linux.do/assets/plugins/discourse-fingerprint-999.digested.js"
-            do_.linux.lindo.core.network.DiscourseSessionBootstrap.restoreCachedPluginUrl(validPluginUrl)
-            assertEquals(validPluginUrl, do_.linux.lindo.core.network.DiscourseSessionBootstrap.lastMatchedPluginUrl)
-
-            val script = do_.linux.lindo.core.network.DiscourseSessionBootstrap.buildBootstrapScript(
-                reqId = "boot_fast_1",
-                freshPlugin = false
-            )
-            val cachedProbeIdx = script.indexOf("const cachedHit = await probePluginUrl(lastPluginUrl, false, null);")
-            val discoverCallIdx = script.indexOf("const candidates = await discoverPluginUrls();")
-            assertTrue(cachedProbeIdx > 0 && discoverCallIdx > cachedProbeIdx, "Cached plugin probe must execute BEFORE discoverPluginUrls()")
-            assertTrue(script.contains("Math.min(3, remaining.length)"), "Cold discovery concurrency must cap at 3")
-
-            // When _rt is healthy (< 5m) and failureStreak == 0, force=true skips redundant re-POST;
-            // when failureStreak > 0 (previous cold_start hit 403), force=true immediately re-runs!
-            do_.linux.lindo.core.network.DiscourseSessionBootstrap.recordOutcome(
-                outcome = do_.linux.lindo.core.network.SessionBootstrapOutcome(ok = true, status = 200, pluginUrl = validPluginUrl),
-                currentToken = "tok_reply",
-                nowMs = 10_000L
-            )
-            assertFalse(
-                do_.linux.lindo.core.network.DiscourseSessionBootstrap.shouldRun(
-                    nowMs = 90_000L,
-                    isAuthorized = true,
-                    currentToken = "tok_reply",
-                    hasRtCookie = true,
-                    force = true
-                ),
-                "Fresh healthy _rt (< 5m) with zero failures must not burst-refresh before write replay"
-            )
-            do_.linux.lindo.core.network.DiscourseSessionBootstrap.recordOutcome(
-                outcome = do_.linux.lindo.core.network.SessionBootstrapOutcome(ok = false, status = 403, cfBlocked = true, phase = "exception"),
-                currentToken = "tok_reply",
-                nowMs = 95_000L
-            )
-            assertTrue(
-                do_.linux.lindo.core.network.DiscourseSessionBootstrap.shouldRun(
-                    nowMs = 96_000L,
-                    isAuthorized = true,
-                    currentToken = "tok_reply",
-                    hasRtCookie = true,
-                    force = true
-                ),
-                "After a 403 bootstrap failure, force=true post-verify recovery MUST run immediately"
-            )
-
             // 2. sanitizeJsHeaders strips all sec-* (including Sec-CH-UA*), proxy-*, and browser-managed headers
             val sanitized = do_.linux.lindo.core.network.AndroidWebViewBridgeContract.sanitizeJsHeaders(
                 rawHeaders = mapOf(
@@ -887,11 +733,10 @@ class NetworkPolicyEngineTddTest {
             UserApiKeyAuthManager.webViewHttpExecutor = { _, _, _, _ ->
                 200 to """{"topic_list":{"topics":[]}}"""
             }
-            // failureStreak > 0 from line above (403 cfBlocked = true)
             LinuxDoRepository.fetchTopics(page = 0)
             assertFalse(
                 CfClearanceAuthority.hasHealthyIncumbent(),
-                "Lenient GET /latest.json 200 OK must NOT whitewash stale cf_clearance while SessionBootstrap is failing with 403"
+                "Lenient GET /latest.json 200 OK must NOT whitewash stale cf_clearance after an unrelated read"
             )
         } finally {
             UserApiKeyAuthManager.webViewHttpExecutor = prevExec
@@ -1049,29 +894,6 @@ class NetworkPolicyEngineTddTest {
                 "Restored unchallenged cf_clearance must not be self-deleted on subsequent CookieSentinel sync"
             )
 
-            // 4. DiscourseSessionBootstrap skips passive cold_start when _rt is already present in CookieManager (zero 15m/rebuild 403 storm)
-            do_.linux.lindo.core.network.DiscourseSessionBootstrap.reset(clearPluginCache = false)
-            assertFalse(
-                do_.linux.lindo.core.network.DiscourseSessionBootstrap.shouldRun(
-                    nowMs = 100_000L,
-                    isAuthorized = true,
-                    currentToken = "tok_user",
-                    hasRtCookie = true,
-                    force = false
-                ),
-                "Cold start / WebView rebuild with _rt already present must skip passive bootstrap"
-            )
-            assertFalse(
-                do_.linux.lindo.core.network.DiscourseSessionBootstrap.shouldRun(
-                    nowMs = 100_000L + 2L * 3600_000L,
-                    isAuthorized = true,
-                    currentToken = "tok_user",
-                    hasRtCookie = true,
-                    force = false
-                ),
-                "Same-session _rt within 6h TTL must not trigger passive bootstrap"
-            )
-
             // 5. Fast reply without cloud auto-save emits ZERO redundant `DELETE /drafts/topic_X.json?sequence=0`
             UserApiKeyAuthManager.recordWebSessionLogin(
                 username = "reply_tester",
@@ -1196,21 +1018,6 @@ class NetworkPolicyEngineTddTest {
                 "Pending notification mark-read drain must pause while background write challenge is unresolved"
             )
 
-            // 7. forceRefreshCsrfProbeScript & rotatedClearanceXhrProbeScript gate on document.readyState === 'loading', pass referrer: 'https://linux.do/', flag 403/503 HTML challenge, and bootstrap matches minified visitorId
-            val csrfProbeJs = do_.linux.lindo.core.network.forceRefreshCsrfProbeScript()
-            assertTrue(csrfProbeJs.contains("r.status === 403 || r.status === 503"))
-            assertTrue(csrfProbeJs.contains("readyState === 'loading'"))
-            assertTrue(csrfProbeJs.contains("referrer: 'https://linux.do/'"))
-            val rotatedProbeJs = do_.linux.lindo.core.network.rotatedClearanceXhrProbeScript("cf_cand")
-            assertTrue(rotatedProbeJs.contains("readyState === 'loading'"))
-            assertTrue(rotatedProbeJs.contains("referrer: 'https://linux.do/'"))
-            assertTrue(rotatedProbeJs.contains("r.status === 403 || r.status === 503"))
-            val rotatedRetryProbeJs = do_.linux.lindo.core.network.rotatedClearanceXhrProbeScript("cf_cand", attempt = 1)
-            assertTrue(rotatedRetryProbeJs.contains("cf_cand#1"))
-            val bootJs = do_.linux.lindo.core.network.DiscourseSessionBootstrap.buildBootstrapScript("req_test")
-            assertTrue(bootJs.contains("source.indexOf('visitorId') >= 0"))
-            assertTrue(bootJs.contains("const exportsObj = {};"))
-            assertTrue(bootJs.contains("const ret = factory(exportsObj);"))
         } finally {
             UserApiKeyAuthManager.webViewHttpExecutor = prevExec
             UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit = prevPlatformHandles

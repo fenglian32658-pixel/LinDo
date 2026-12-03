@@ -1142,7 +1142,9 @@ async fn check_app_update() -> Result<DesktopUpdateInfo, String> {
 async fn get_diag_runtime_snapshot(
     engine: State<'_, Arc<BridgeEngine>>,
 ) -> Result<DiagRuntimeSnapshot, String> {
-    Ok(engine.diag_runtime_snapshot())
+    let mut snapshot = engine.diag_runtime_snapshot();
+    snapshot.startup_log = std::fs::read_to_string(legacy::lindo_home_dir().join("startup.log")).unwrap_or_default();
+    Ok(snapshot)
 }
 
 #[tauri::command]
@@ -1498,8 +1500,32 @@ fn focus_main_window(app: &AppHandle) {
     }
 }
 
+fn record_startup(stage: &str) {
+    use std::io::Write;
+    let path = legacy::lindo_home_dir().join("startup.log");
+    // A second launch can be forwarded to the existing window. Append so both PIDs are identifiable.
+    let rotate = std::fs::metadata(&path).is_ok_and(|m| m.len() > 64 * 1024);
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).write(true)
+        .truncate(rotate).append(!rotate).open(path)
+    {
+        let _ = writeln!(file, "{} pid={} v{} {}", chrono::Utc::now().to_rfc3339(),
+            std::process::id(), env!("CARGO_PKG_VERSION"), stage);
+    }
+}
+
+#[tauri::command]
+fn clear_startup_log() -> Result<(), String> {
+    match std::fs::remove_file(legacy::lindo_home_dir().join("startup.log")) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 pub fn run() {
+    record_startup("process started");
     let initial_state = load_or_migrate_state();
+    record_startup("local state loaded");
     let engine = BridgeEngine::new(initial_state);
 
     let builder = tauri::Builder::default()
@@ -1531,6 +1557,7 @@ pub fn run() {
         }))
         .manage(engine)
         .setup(|app| {
+            record_startup("native window setup");
             BridgeEngine::bind_app_handle(app.handle());
             bridge::enable_high_refresh();
             if let Some(main_win) = app.get_webview_window("main") {
@@ -1687,6 +1714,7 @@ pub fn run() {
             set_unread_badge,
             check_app_update,
             download_and_install_update,
+            clear_startup_log,
             get_diag_runtime_snapshot,
             get_ech_status,
             export_diagnostic_log,

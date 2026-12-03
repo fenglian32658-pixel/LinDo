@@ -270,7 +270,7 @@ test("5. settles hung fetch via JS hardCapMs with originLost=false before Rust I
   assert.ok(typeof res.netErr === "string" && res.netErr.length > 0);
 });
 
-test("6. transparently refreshes expired CSRF on 422 BAD CSRF and replays mutation once", async () => {
+test("6. returns the original 422 and never replays the rejected reply", async () => {
   const seenTokens = [];
   const { res } = await runBridgeInVm(
     {
@@ -297,9 +297,10 @@ test("6. transparently refreshes expired CSRF on 422 BAD CSRF and replays mutati
       },
     }
   );
-  assert.equal(res.status, 200);
-  assert.equal(res.csrfRefreshed, true);
-  assert.deepEqual(seenTokens, ["expired_csrf_tok", "rotated_csrf_tok"]);
+  assert.equal(res.status, 422);
+  assert.equal(res.body, '{"errors":["BAD CSRF"]}');
+  assert.equal(res.csrfRefreshed, false);
+  assert.deepEqual(seenTokens, ["expired_csrf_tok"]);
 });
 
 test("7. falls back to guest GET when Discourse-Logged-In header receives non-CF 403 not_logged_in", async () => {

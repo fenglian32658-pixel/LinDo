@@ -126,6 +126,7 @@ export interface EchDesktopSnapshot {
 }
 
 export interface DiagRuntimeSnapshot {
+  startupLog?: string;
   os: string;
   arch: string;
   bridgeUa?: string;

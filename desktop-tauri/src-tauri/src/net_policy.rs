@@ -281,6 +281,14 @@ impl CfClearanceAuthority {
         now_ms.saturating_sub(self.last_verify_rotated_at_ms) <= max_age_ms
     }
 
+    pub fn fresh_verify_rotated_age_secs(&self, now_ms: u64) -> Option<u64> {
+        let rotated = self.last_verify_rotated_value.as_deref()?.trim();
+        if rotated.is_empty() || self.last_verify_rotated_at_ms == 0 || self.is_challenged(rotated) {
+            return None;
+        }
+        Some(now_ms.saturating_sub(self.last_verify_rotated_at_ms) / 1000)
+    }
+
     pub fn select_rotated_verify_candidate<'a>(
         &self,
         observed_cfs: &'a [String],
@@ -570,6 +578,10 @@ impl Cf429AdaptiveClassifier {
         self.last_hit_at = None;
     }
 
+    pub fn consecutive_hits(&self) -> u32 {
+        self.consecutive_hits
+    }
+
     pub fn reset(&mut self) {
         self.consecutive_hits = 0;
         self.last_hit_at = None;
@@ -773,7 +785,12 @@ impl DiscourseRtBootstrapState {
             }
         } else {
             self.failure_streak = (self.failure_streak + 1).min(10);
-            if status == Some(404) || phase == Some("discover") {
+            if status == Some(404)
+                || matches!(
+                    phase,
+                    Some("discover" | "html_discover" | "plugin_fetch")
+                )
+            {
                 self.force_fresh_plugin = true;
                 self.last_matched_plugin_url = None;
             }
@@ -2700,7 +2717,7 @@ mod tests {
     }
 
     #[test]
-    fn user_dismiss_180s_snooze_clears_on_network_switch_and_allows_writes_and_manual() {
+    fn user_dismiss_snoozes_ordinary_requests_until_network_switch_or_explicit_retry() {
         let t0 = Instant::now();
         let coord = Arc::new(StdMutex::new(VerifyCoordinator::default()));
 
@@ -2714,7 +2731,7 @@ mod tests {
                 >= 149_000
         );
 
-        // Proactive background escalation and non-bypassed reads stay snoozed during 180s window
+        // Background escalation and ordinary foreground requests stay snoozed.
         assert!(matches!(
             coord.lock().unwrap().join_or_start_with_context(
                 VerifyPresentation::Proactive,
@@ -2742,7 +2759,7 @@ mod tests {
             }
         ));
 
-        // Active foreground write (`bypass_user_dismiss = true`) bypasses snooze so user submission is never silently lost
+        // An explicit foreground retry may open the window again.
         let (rw, pw) = match coord.lock().unwrap().join_or_start_with_context(
             VerifyPresentation::Blocking,
             t0 + Duration::from_secs(32),
@@ -2755,7 +2772,7 @@ mod tests {
                 presentation,
                 ..
             } => (round, presentation),
-            _ => panic!("foreground write must bypass user-dismiss snooze"),
+            _ => panic!("explicit retry must bypass user-dismiss snooze"),
         };
         let _ = VerifyFlightGuard::new(Arc::clone(&coord), rw, pw)
             .abandon(t0 + Duration::from_secs(33));

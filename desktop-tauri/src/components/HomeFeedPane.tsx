@@ -38,6 +38,7 @@ interface HomeFeedPaneProps {
   isLoadingMore: boolean;
   hasMore: boolean;
   errorMessage: string | null;
+  retryAt?: number;
   loadMoreError: string | null;
   isCompact: boolean;
   defaultSearchExpanded?: boolean;
@@ -333,6 +334,7 @@ export const HomeFeedPane: React.FC<HomeFeedPaneProps> = ({
   isLoadingMore,
   hasMore,
   errorMessage,
+  retryAt = 0,
   loadMoreError,
   isCompact,
   readFloors,
@@ -503,7 +505,7 @@ export const HomeFeedPane: React.FC<HomeFeedPaneProps> = ({
   const moreRecoveryAction = forumRecoveryAction(loadMoreError);
 
   const feedRetrySecs = useRateLimitAutoRecovery(
-    topics.length === 0 ? errorMessage : null,
+    errorMessage && (topics.length === 0) ? retryAt : 0,
     onRefresh
   );
 
