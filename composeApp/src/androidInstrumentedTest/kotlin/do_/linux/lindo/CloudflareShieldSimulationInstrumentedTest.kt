@@ -629,8 +629,8 @@ class CloudflareShieldSimulationInstrumentedTest {
                     else { modalRequests.incrementAndGet(); htmlResp(200, "OK", fixture) }
                 req.url.path == "/posts.json" && req.method == "POST" -> {
                     posts.incrementAndGet()
-                    val cookies = MainActivity.currentWebViewCookieManager().getCookie("https://linux.do/posts.json").orEmpty()
-                    if ("lindo_handoff=$nonce" in cookies) jsonResp(200, "OK", """{"id":720,"post_number":3}""")
+                    val proof = req.requestHeaders.entries.firstOrNull { it.key.equals("X-Fixture-Handoff", ignoreCase = true) }?.value
+                    if (proof == nonce) jsonResp(200, "OK", """{"id":720,"post_number":3}""")
                     else htmlResp(403, "Forbidden", "Verification required", mapOf("cf-mitigated" to "challenge"))
                 }
                 req.url.path == "/session/csrf.json" -> jsonResp(200, "OK", """{"csrf":"fixture"}""")
@@ -639,8 +639,34 @@ class CloudflareShieldSimulationInstrumentedTest {
             }
         }
         launchAndWaitReady()
-        fun send() = executeViaBridgeSync("https://linux.do/posts.json", "POST", mapOf("topic_id" to "18", "raw" to "保留这份草稿"))
-        assertEquals(403, send()?.first)
+        fun send(raw: String): Pair<Int, String>? {
+            // The bridge creates its document locally, before the test's HTTP interceptor.
+            // Observe the cookie inside the actual sender when fetch dispatches this POST.
+            val installed = CountDownLatch(1)
+            scenario!!.onActivity { activity ->
+                val sender = (activity.window.decorView as android.view.ViewGroup).descendants
+                    .filterIsInstance<WebView>().single { it.url == "https://linux.do/__lindo_bridge__" }
+                sender.evaluateJavascript("""
+                    (() => {
+                        if (window.__lindoFixtureObserving) return true;
+                        const send = window.fetch.bind(window);
+                        window.fetch = (url, options) => {
+                            if (new URL(url, location.href).pathname === '/posts.json') {
+                                const receipt = document.cookie.split('; ').find(c => c.startsWith('lindo_handoff='));
+                                const headers = new Headers(options.headers);
+                                headers.set('X-Fixture-Handoff', receipt ? receipt.split('=')[1] : 'absent');
+                                options = {...options, headers};
+                            }
+                            return send(url, options);
+                        };
+                        return window.__lindoFixtureObserving = true;
+                    })()
+                """.trimIndent()) { if (it == "true") installed.countDown() }
+            }
+            assertTrue("Sender instrumentation must be active", installed.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            return executeViaBridgeSync("https://linux.do/posts.json", "POST", mapOf("topic_id" to "18", "raw" to raw))
+        }
+        assertEquals(403, send("保留这份草稿")?.first)
         assertEquals(1, posts.get())
         assertEquals(0, modalRequests.get())
         mainHandler.post { PlatformSessionRecovery.onExpandVerifyPill?.invoke() }
@@ -660,10 +686,17 @@ class CloudflareShieldSimulationInstrumentedTest {
         }
         composeRule.waitUntil(15_000) { LinDoDiagnosticLogger.snapshotEntries().any { it.tag == "ReplySession" && "Window completed" in it.summary } }
         assertEquals(1, posts.get())
-        assertEquals(200, send()?.first)
+        assertEquals(200, send("保留这份草稿")?.first)
         assertEquals(2, posts.get())
+        assertEquals(200, send("验证之后的下一条回复")?.first)
+        assertEquals(3, posts.get())
         assertEquals(1, modalRequests.get())
-        val before = LinDoDiagnosticLogger.snapshotEntries().first { it.tag == "ReplySession" && "Before reply (window=" in it.summary }
-        assertTrue(before.summary, "_tState=same" in before.summary)
+        val trace = LinDoDiagnosticLogger.snapshotEntries().filter { it.tag == "ReplySession" }
+        val window = trace.first { "Window completed" in it.summary }.summary
+        val profile = Regex("profile=([^,)]+)").find(window)!!.value
+        val id = Regex("window=([0-9]+)").find(window)!!.value
+        val sends = trace.filter { "Before reply ($id," in it.summary }
+        assertEquals(2, sends.size)
+        assertTrue(sends.all { entry -> profile in entry.summary && "_tState=same" in entry.summary })
     }
 }

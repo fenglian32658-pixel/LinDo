@@ -1,27 +1,17 @@
-(function(owner) {
+(function(owner, inspectForumDocument) {
     if (location.origin !== 'https://linux.do') return JSON.stringify({state:'idle'});
     var path = location.pathname || '';
     if (/^\/(login|user-api-key|session\/otp|session\/sso|auth)(\/|$)/.test(path))
         return JSON.stringify({state:'login'});
-    // An embedded/invisible Turnstile widget can remain on a normal forum page.
-    // Only an actual interstitial should prevent reading the authenticated preload.
-    if (/Just a moment|请稍候|Attention Required/i.test(document.title || '') ||
-        document.querySelector('#challenge-running, #challenge-stage, #challenge-form'))
-        return JSON.stringify({state:'challenge'});
+    var page = inspectForumDocument(document);
+    if (page.challenge) return JSON.stringify({state:'challenge'});
     if (document.readyState === 'loading') return JSON.stringify({state:'idle'});
-    var csrfMeta = document.querySelector('meta[name="csrf-token"]');
-    var csrf = csrfMeta ? csrfMeta.content : '';
+    var csrf = page.csrf;
     function valid(u) { return u && Number(u.id) > 0 && typeof u.username === 'string' && u.username.trim() && u.username !== 'linuxdo_user'; }
     function ready(u) { return JSON.stringify({state:'ready', user:u, csrf:csrf}); }
-    // Each source is isolated: an unavailable legacy container must not prevent fallback.
-    try {
-        var el = document.getElementById('data-preloaded');
-        var serialized = el && ((el.textContent || '').trim() || (el.dataset && el.dataset.preloaded));
-        var preload = serialized && JSON.parse(serialized);
-        var user = preload && preload.currentUser;
-        if (typeof user === 'string') user = JSON.parse(user);
-        if (valid(user)) return ready(user);
-    } catch (_) {}
+    if (valid(page.current_user)) return ready(page.current_user);
+    if (document.querySelector('form#login-form, .login-modal form, input[autocomplete="one-time-code"]'))
+        return JSON.stringify({state:'login'});
     try {
         var container = window.Discourse && window.Discourse.__container__;
         var user = container && container.lookup('service:current-user');
@@ -36,7 +26,7 @@
         window.__lindoLoginSessionProbe = probe;
     }
     if (valid(probe.user)) return ready(probe.user);
-    if (probe.state === 'denied' || probe.state === 'guest' || probe.state === 'challenge' || probe.state === 'error') return JSON.stringify(probe);
+    if (probe.state === 'denied' || probe.state === 'guest' || probe.state === 'lookupChallenge' || probe.state === 'error') return JSON.stringify(probe);
     // A signed-in forum can bootstrap from JSON without a CSRF meta tag. This lookup is a GET.
     if (document.querySelector('.page-not-found, .page-error') ||
         (!csrf && !document.querySelector('#data-preloaded, [data-discourse-setup]')))
@@ -50,7 +40,7 @@
         fetch('/session/current.json', {credentials:'include', cache:'no-store', signal:controller.signal,
             headers:{'Accept':'application/json','X-Requested-With':'XMLHttpRequest'}})
         .then(async function(response) {
-            if (response.headers.get('cf-mitigated') === 'challenge') { probe.state='challenge'; return; }
+            if (response.headers.get('cf-mitigated') === 'challenge') { probe.state='lookupChallenge'; return; }
             if (response.status === 403) { probe.state='denied'; return; }
             if (response.status === 429) {
                 var retry = response.headers.get('Retry-After') || '';

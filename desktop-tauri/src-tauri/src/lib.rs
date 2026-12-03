@@ -710,6 +710,7 @@ fn parse_github_release_for_desktop_with_sums(
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .strip_prefix("sha256:")
+                .filter(|s| valid_sha256(s))
                 .unwrap_or("")
                 .to_string();
 
@@ -842,7 +843,7 @@ fn parse_github_release_for_desktop_with_sums(
             }
         }
         if let Some(s) = desk.get(sha_key).and_then(|x| x.as_str()) {
-            if !s.trim().is_empty() {
+            if valid_sha256(s.trim()) {
                 sha256 = s.trim().to_string();
             }
         }
@@ -921,12 +922,22 @@ fn build_update_http_client(timeout_secs: u64) -> Result<reqwest::Client, String
         .map_err(|e| format!("初始化网络客户端失败: {e}"))
 }
 
+fn valid_sha256(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+fn require_update_sha256(value: &str) -> Result<&str, String> {
+    let value = value.trim();
+    valid_sha256(value).then_some(value).ok_or_else(|| "更新包缺少有效的 SHA-256 校验值，请重新检查更新".into())
+}
+
 async fn stream_download_and_verify_sha256(
     url: &str,
     dest_path: &std::path::Path,
     expected_sha256: &str,
     mut on_progress: impl FnMut(u64, u64),
 ) -> Result<(u64, String), String> {
+    let expected = require_update_sha256(expected_sha256)?;
     let client = build_update_http_client(600)?;
     let resp = client
         .get(url)
@@ -969,8 +980,7 @@ async fn stream_download_and_verify_sha256(
     let digest_bytes = hasher.finalize();
     let actual_hex: String = digest_bytes.iter().map(|b| format!("{b:02x}")).collect();
 
-    let expected_clean = expected_sha256.trim().to_ascii_lowercase();
-    if !expected_clean.is_empty() && actual_hex != expected_clean {
+    if !actual_hex.eq_ignore_ascii_case(expected) {
         let _ = std::fs::remove_file(dest_path);
         return Err("安装包 SHA-256 完整性校验不一致，已安全拦截安装".to_string());
     }
@@ -1207,6 +1217,7 @@ async fn download_and_install_update(
     dmg_url: String,
     expected_sha256: String,
 ) -> Result<String, String> {
+    require_update_sha256(&expected_sha256)?;
     let target_url = if !zip_url.trim().is_empty() {
         zip_url.trim().to_string()
     } else if !dmg_url.trim().is_empty() {
@@ -1976,6 +1987,18 @@ mod tests {
                 "补齐全端相关话题作者头像展示".to_string(),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn invalid_update_digest_fails_before_opening_url_or_cache() {
+        let dest = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::write(&dest, b"existing package").unwrap();
+        for hash in [String::new(), "x".repeat(64), "0".repeat(63)] {
+            let err = stream_download_and_verify_sha256("bad-url", &dest, &hash, |_, _| {}).await.unwrap_err();
+            assert!(err.contains("SHA-256"));
+            assert_eq!(std::fs::read(&dest).unwrap(), b"existing package");
+        }
+        std::fs::remove_file(dest).unwrap();
     }
 
     #[tokio::test]

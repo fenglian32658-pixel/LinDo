@@ -69,6 +69,44 @@ class SavedAccountsRegressionTest {
         assertFalse(SavedAccounts.adding)
         assertEquals(1, SavedAccounts.accounts.size)
     }
+    @Test fun interruptedAdditionRestoresOriginalAccountOnlyAfterColdStart() = runTest {
+        authenticate("alice")
+        SavedAccounts.beginAdd()
+        SavedAccounts.configure(stored) { stored = it }
+        SavedAccounts.recoverPendingSwitch()
+        assertTrue(SavedAccounts.adding)
+        assertNull(UserApiKeyAuthManager.currentUser)
+
+        val journal = stored
+        SavedAccounts.resetForTest()
+        SavedAccounts.configure(journal) { stored = it }
+        assertTrue(SavedAccounts.blocked)
+        val installing = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        SavedAccounts.replaceBrowserCookies = {
+            installing.complete(Unit)
+            release.await()
+            browserCookies = it
+        }
+        val first = launch { SavedAccounts.recoverPendingSwitch() }
+        installing.await()
+        val second = launch { SavedAccounts.recoverPendingSwitch() }
+        runCurrent()
+        release.complete(Unit)
+        joinAll(first, second)
+        assertFalse(SavedAccounts.blocked)
+        assertEquals("alice", UserApiKeyAuthManager.currentUser?.username)
+        assertTrue(browserCookies.contains("test-alice"))
+
+        SavedAccounts.beginAdd()
+        authenticate("bob")
+        val committed = stored
+        SavedAccounts.resetForTest()
+        SavedAccounts.configure(committed) { stored = it }
+        SavedAccounts.recoverPendingSwitch()
+        assertEquals("bob", UserApiKeyAuthManager.currentUser?.username)
+        assertFalse(SavedAccounts.busy)
+    }
     @Test fun authenticationExpiryRetainsAReLoginEntryButLogoutOnlyRemovesCurrent() = runTest {
         authenticate("alice"); SavedAccounts.beginAdd(); authenticate("bob")
         UserApiKeyAuthManager.handleServerAuthInvalidated()

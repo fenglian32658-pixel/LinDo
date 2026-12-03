@@ -11,13 +11,13 @@ function observe({origin = 'https://linux.do', title = '', loading = false, chal
     querySelector: selector => selector.startsWith('#challenge') ? challenge : forum,
     getElementById: () => user && {getAttribute: () => JSON.stringify({currentUser: JSON.stringify(user)})},
   };
-  return JSON.parse(JSON.stringify(vm.runInNewContext(script, { location: {origin}, document })));
+  return JSON.parse(JSON.stringify(vm.runInNewContext(script+"(document)", { location: {origin}, document })));
 }
 
 test('the visible forum document supplies its own user and completion state', () => {
   const user = {id: 42, username: 'fixture'};
-  assert.deepEqual(observe({user}), {forum: true, current_user: user});
-  assert.deepEqual(observe({forum: true}), {forum: true, current_user: null});
+  assert.deepEqual(observe({user}), {forum: true, csrf:"", current_user: user, guest:false});
+  assert.deepEqual(observe({forum: true}), {forum: true, csrf:"", current_user: null, guest:false});
 });
 
 test('an interstitial, unrelated origin, unfinished or unrecognized page cannot complete verification', () => {
@@ -25,5 +25,5 @@ test('an interstitial, unrelated origin, unfinished or unrecognized page cannot 
   assert.deepEqual(observe({title: 'Just a moment...'}), {challenge: true});
   assert.deepEqual(observe({forum: true, origin: 'https://another.example'}), {});
   assert.deepEqual(observe({forum: true, loading: true}), {});
-  assert.deepEqual(observe(), {});
+  assert.equal(observe().forum, false);
 });

@@ -649,7 +649,7 @@ class MainActivity : ComponentActivity() {
     private var pendingWebFileChooserCallback: ValueCallback<Array<Uri>>? = null
     private var pendingLogExportContent: String? = null
     private var pendingLogExportCallback: ((Boolean, String) -> Unit)? = null
-    private var pendingApkInstallFile: java.io.File? = null
+    private var pendingApkInstall: Pair<java.io.File, String>? = null
 
     private fun extractSigningDigests(pkg: android.content.pm.PackageInfo?): Set<String> {
         if (pkg == null) return emptySet()
@@ -759,9 +759,9 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun tryResumePendingApkInstall() {
-        val pendingApk = pendingApkInstallFile ?: return
+        val (pendingApk, expected) = pendingApkInstall ?: return
         if (!pendingApk.exists()) {
-            pendingApkInstallFile = null
+            pendingApkInstall = null
             return
         }
         val allowed = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
@@ -770,8 +770,12 @@ class MainActivity : ComponentActivity() {
             true
         }
         if (allowed) {
-            pendingApkInstallFile = null
-            runCatching { launchApkViewInstaller(pendingApk) }
+            pendingApkInstall = null
+            activityScope.launch {
+                val valid = withContext(Dispatchers.IO) { runCatching { AppUpdateManager.cachedFileMatches(pendingApk, expected) }.getOrDefault(false) }
+                if (valid) runCatching { launchApkViewInstaller(pendingApk) }
+                else android.widget.Toast.makeText(applicationContext, "安装包校验失败，请重新下载", android.widget.Toast.LENGTH_LONG).show()
+            }
         }
     }
 
@@ -1271,10 +1275,10 @@ class MainActivity : ComponentActivity() {
                     .apply()
             }
         }
-        AppUpdateManager.apkInstaller = { apkFile ->
+        AppUpdateManager.apkInstaller = { apkFile, expected ->
             runCatching {
                 if (!hasCompatibleApkSignature(apkFile)) {
-                    pendingApkInstallFile = null
+                    pendingApkInstall = null
                     val exported = saveApkToSystemDownloads(apkFile)
                     if (exported) {
                         error("当前旧版测试包签名不一致，无法直接覆盖。新安装包已保存至系统「下载」目录，请先卸载旧版再安装（后续版本均可直接升级）")
@@ -1285,7 +1289,7 @@ class MainActivity : ComponentActivity() {
                 if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O &&
                     !packageManager.canRequestPackageInstalls()
                 ) {
-                    pendingApkInstallFile = apkFile
+                    pendingApkInstall = apkFile to expected
                     runOnUiThread {
                         android.widget.Toast.makeText(
                             applicationContext,
@@ -1305,7 +1309,7 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 } else {
-                    pendingApkInstallFile = null
+                    pendingApkInstall = null
                     launchApkViewInstaller(apkFile)
                 }
             }
@@ -4711,6 +4715,8 @@ private fun AndroidWebLoginModal(
     var webViewRef by remember(initialUrl) { mutableStateOf<WebView?>(null) }
     var completed by remember(initialUrl) { mutableStateOf(false) }
     var host by remember(initialUrl) { mutableStateOf(Uri.parse(startUrl).host.orEmpty()) }
+    var loginRetry by remember(initialUrl) { androidx.compose.runtime.mutableIntStateOf(0) }
+    var canRetryLookup by remember(initialUrl) { mutableStateOf(false) }
     var loginHint by remember(initialUrl) { mutableStateOf<String?>(null) }
     val onClose by androidx.compose.runtime.rememberUpdatedState(onDismiss)
     val onSuccess by androidx.compose.runtime.rememberUpdatedState(onLoginSuccess)
@@ -4771,7 +4777,14 @@ private fun AndroidWebLoginModal(
                 if (!completed) { completed = true; onSuccess(webViewRef) }
             }) { Text("完成并返回") }
         }
-        loginHint?.let { Text(it, Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) }
+        loginHint?.let {
+            Text(it, Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
+            if (canRetryLookup) androidx.compose.material3.TextButton(onClick = {
+                canRetryLookup = false
+                loginHint = null
+                loginRetry++
+            }) { Text("重新确认登录") }
+        }
         AndroidView(modifier = Modifier.fillMaxSize(), factory = { context ->
             WebView(context).also { view ->
                 MainActivity.bindWebViewToActiveProfile(view)
@@ -4800,10 +4813,14 @@ private fun AndroidWebLoginModal(
     }
     LaunchedEffect(webViewRef, initialUrl) {
         val view = webViewRef ?: return@LaunchedEffect
-        val asset = if (login) "visible-login-session.js" else "visible-forum-page.js"
-        val probe = view.context.assets.open(asset).bufferedReader().use { it.readText() }
-        val script = if (login) "($probe)(" + JSONObject.quote(UUID.randomUUID().toString()) + ")"
-            else "JSON.stringify($probe)"
+        fun asset(name: String) = view.context.assets.open(name).bufferedReader().use { it.readText() }
+        val forumDocument = asset("visible-forum-page.js")
+        val loginProbe = if (login) asset("visible-login-session.js") else ""
+        fun probeScript() = if (login) "($loginProbe)(" + JSONObject.quote(UUID.randomUUID().toString()) + ", $forumDocument)"
+            else "JSON.stringify(($forumDocument)(document))"
+        var script = probeScript()
+        var handledRetry = loginRetry
+        var identityReadySince = 0L
         var sawChallenge = false
         while (!completed && (login || verifying || connect)) {
             if (connect) {
@@ -4812,17 +4829,34 @@ private fun AndroidWebLoginModal(
                 continue
             }
             val result = CompletableDeferred<String?>()
+            if (handledRetry != loginRetry) {
+                handledRetry = loginRetry
+                script = probeScript()
+            }
             view.evaluateJavascript(script) { result.complete(it) }
             val raw = withTimeoutOrNull(1500L) { result.await() }
             val obj = decodeJsStringResult(raw)?.let { runCatching { JSONObject(it) }.getOrNull() }
             if (login && obj != null) {
-                loginHint = when (obj.optString("state")) {
-                    "denied" -> "站点拒绝了登录状态查询，可关闭后重新登录。"
+                val state = obj.optString("state")
+                canRetryLookup = state in setOf("guest", "lookupChallenge", "denied") || (state == "error" && !obj.has("rateLimitAttempt"))
+                loginHint = when (state) {
+                    "guest" -> "站点尚未确认登录账号，完成网页登录后可重新确认。"
+                    "lookupChallenge" -> "站点要求进一步确认，请按站点页面提示操作，完成后重新确认。"
+                    "denied" -> "站点拒绝了登录状态查询，可重新确认。"
                     "error" -> if (obj.has("rateLimitAttempt")) "站点暂时限制了登录状态查询，请稍后重试。"
-                        else "暂时无法确认登录状态，可关闭后重试。"
+                        else "暂时无法确认登录状态，可重新确认。"
                     else -> null
                 }
-                if (obj.optString("state") == "ready") obj.optJSONObject("user")?.let(::completeWithUserObject)
+                if (state == "ready") {
+                    obj.optJSONObject("user")?.let(::completeWithUserObject)
+                    if (!completed) {
+                        val now = android.os.SystemClock.elapsedRealtime()
+                        if (identityReadySince == 0L) identityReadySince = now
+                        if (now - identityReadySince >= 3_000) {
+                            loginHint = "站点已识别账号，浏览器尚未保存登录会话。可在此页继续等待或关闭后重新登录。"
+                        }
+                    }
+                } else identityReadySince = 0L
             }
             if (verifying) {
                 forumReady = obj?.optBoolean("forum") == true

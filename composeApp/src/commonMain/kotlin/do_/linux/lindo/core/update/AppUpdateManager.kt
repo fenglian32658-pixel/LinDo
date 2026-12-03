@@ -92,7 +92,9 @@ object AppUpdateManager {
     var cacheDirProvider: (() -> File)? = null
 
     @Volatile
-    var apkInstaller: ((File) -> Result<Unit>)? = null
+    var apkInstaller: ((File, String) -> Result<Unit>)? = null
+
+    private val sha256Hex = Regex("[0-9A-Fa-f]{64}")
 
     private fun expectedApkFileName(info: MobileUpdateInfo): String =
         "Lindo-v${info.latestVersionName}-build${info.latestVersionCode}.apk"
@@ -118,7 +120,7 @@ object AppUpdateManager {
                 if (!f.name.endsWith(".apk") && !f.name.endsWith(".part")) return@forEach
                 if (keepFileName != null && f.name == keepFileName && f.length() > 100_000L) {
                     val expectedSha = keepLatest.sha256.trim()
-                    val valid = expectedSha.isEmpty() || computeSha256(f).equals(expectedSha, ignoreCase = true)
+                    val valid = cachedFileMatches(f, expectedSha)
                     if (valid) {
                         ready = true
                     } else {
@@ -321,7 +323,7 @@ object AppUpdateManager {
 
         try {
             val verifiedApk = downloadAndVerifyApkToCache(info)
-            val installRes = installer(verifiedApk)
+            val installRes = installer(verifiedApk, info.sha256.trim())
             installRes.onFailure { err ->
                 runUiSafeStateWrite {
                     errorMessage = err.message ?: "无法调起系统安装器，请点击左下角前往 GitHub 下载"
@@ -347,6 +349,11 @@ object AppUpdateManager {
 
     internal suspend fun downloadAndVerifyApkToCache(info: MobileUpdateInfo): File =
         withContext(Dispatchers.IO) {
+            val expectedSha = info.sha256.trim()
+            if (!sha256Hex.matches(expectedSha)) {
+                runUiSafeStateWrite { cachedApkReady = false }
+                error("更新包缺少有效的 SHA-256 校验值，请重新检查更新")
+            }
             val baseDir = cacheDirProvider?.invoke()
                 ?: File(System.getProperty("java.io.tmpdir"), "lindo_updates")
             if (!baseDir.exists()) baseDir.mkdirs()
@@ -361,8 +368,7 @@ object AppUpdateManager {
             }
 
             if (targetFile.exists() && targetFile.length() > 100_000L) {
-                val cachedValid = info.sha256.isBlank() ||
-                    computeSha256(targetFile).equals(info.sha256.trim(), ignoreCase = true)
+                val cachedValid = cachedFileMatches(targetFile, expectedSha)
                 if (cachedValid) {
                     runUiSafeStateWrite {
                         cachedApkReady = true
@@ -441,12 +447,12 @@ object AppUpdateManager {
                         downloadedBytes = downloaded,
                         totalBytes = total,
                         percent = 97,
-                        message = "正在校验安装包 SHA-256 签名完整性..."
+                        message = "正在校验安装包 SHA-256..."
                     )
                 }
 
                 val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
-                if (info.sha256.isNotBlank() && !actualSha.equals(info.sha256.trim(), ignoreCase = true)) {
+                if (!actualSha.equals(expectedSha, ignoreCase = true)) {
                     runCatching { partFile.delete() }
                     throw IllegalStateException("安装包完整性校验不一致，请重试")
                 }
@@ -493,8 +499,7 @@ object AppUpdateManager {
         var apkUrl = apkAsset?.get("browser_download_url")?.jsonPrimitive?.content.orEmpty()
         var sizeBytes = apkAsset?.get("size")?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
         var sha256 = apkAsset?.get("digest")?.jsonPrimitive?.content.orEmpty()
-            .removePrefix("sha256:")
-            .trim()
+            .removePrefix("sha256:").trim().takeIf(sha256Hex::matches).orEmpty()
 
         val buildInAssetName = buildNumberRegex.find(apkName)?.groupValues?.getOrNull(1)?.toIntOrNull()
         val versionInAssetName = semverInNameRegex.find(apkName)?.groupValues?.getOrNull(1)
@@ -526,7 +531,7 @@ object AppUpdateManager {
                             ?.takeIf { it.startsWith("https://github.com/") }
                             ?.let { apkUrl = it }
                     }
-                    androidObj["sha256"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }?.let {
+                    androidObj["sha256"]?.jsonPrimitive?.content?.trim()?.takeIf(sha256Hex::matches)?.let {
                         sha256 = it.trim()
                     }
                     androidObj["sizeBytes"]?.jsonPrimitive?.content?.toLongOrNull()?.takeIf { it > 0L }?.let {
@@ -655,6 +660,9 @@ object AppUpdateManager {
         }
         return 0
     }
+
+    internal fun cachedFileMatches(file: File, expected: String): Boolean =
+        sha256Hex.matches(expected) && file.isFile && computeSha256(file).equals(expected, ignoreCase = true)
 
     private fun computeSha256(file: File): String {
         val md = MessageDigest.getInstance("SHA-256")

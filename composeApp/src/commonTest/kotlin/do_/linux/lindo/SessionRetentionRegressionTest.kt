@@ -12,6 +12,7 @@ class SessionRetentionRegressionTest {
 
     @BeforeTest fun reset() {
         SavedAccounts.resetForTest()
+        NetworkPolicyEngine.resetForTesting()
         UserApiKeyAuthManager.onPersistSession = null
         UserApiKeyAuthManager.onLogoutPlatformClear = null
         UserApiKeyAuthManager.onAuthStateChanged = null
@@ -74,10 +75,13 @@ class SessionRetentionRegressionTest {
     }
     @Test fun actualGuestDocumentStillExpiresAnInvalidSession() = runTest {
         login()
+        val requests = mutableListOf<String>()
         UserApiKeyAuthManager.webViewHttpExecutor = { url, _, _, _ ->
+            requests += url
             if (url == "https://linux.do/") 200 to guestPage else 404 to ""
         }
         assertNull(LinuxDoRepository.fetchCurrentUserProfile())
+        assertEquals(listOf("https://linux.do/session/current.json", "https://linux.do/session/current.json", "https://linux.do/"), requests)
         assertFalse(UserApiKeyAuthManager.isAuthorized())
         assertTrue(SavedAccounts.accounts.single().needsLogin)
         assertEquals("reader", UserApiKeyAuthManager.expiredSessionUsername)

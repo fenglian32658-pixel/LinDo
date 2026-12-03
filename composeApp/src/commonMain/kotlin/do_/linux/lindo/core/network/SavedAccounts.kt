@@ -72,7 +72,7 @@ internal object SavedAccounts {
         val drafts: String? = null,
         val needsLogin: Boolean = false
     )
-    @Serializable private data class Store(val sessions: List<Session>, val pendingSwitch: Boolean = false, val pendingUsername: String? = null)
+    @Serializable private data class Store(val sessions: List<Session>, val pendingSwitch: Boolean = false, val pendingUsername: String? = null, val addReturnTo: String? = null)
     private var pendingSwitch = false
     private var pendingUsername: String? = null
     private val json = Json { ignoreUnknownKeys = true }
@@ -94,29 +94,37 @@ internal object SavedAccounts {
         synchronized(this) {
             sessions.clear()
             val stored = runCatching { json.decodeFromString<Store>(encoded.orEmpty()) }.getOrDefault(Store(emptyList()))
-            pendingSwitch = stored.pendingSwitch
-            pendingUsername = stored.pendingUsername
+            // The live modal owns its addition across Activity recreation. On cold start restore
+            // the original account unless a subsequent explicit switch already has a durable target.
+            returnTo = stored.addReturnTo
+            val interruptedAdd = !adding && returnTo != null
+            pendingSwitch = stored.pendingSwitch || interruptedAdd
+            pendingUsername = stored.pendingUsername ?: returnTo.takeIf { interruptedAdd }
             stored.sessions.forEach {
                 if (it.profile.username.isNotBlank() && it.profile.username != "linuxdo_user") sessions[key(it.profile)] = it
             }
             enabled = true; persist = save; publish()
         }
-        if (pendingSwitch) busy = true else captureCurrent()
+        if (pendingSwitch) {
+            blocked = true
+            busy = true
+        } else if (!adding) captureCurrent()
     }
     suspend fun recoverPendingSwitch() {
         if (!pendingSwitch) return
         change {
+            if (!pendingSwitch) return@change
             val target = synchronized(this) { pendingUsername?.let(sessions::get) }
-            try { activate(target) }
+            try { activate(target, finishAdd = true) }
             catch (_: Exception) { /* activate restores the prior session, or blocks transport if recovery fails. */ }
         }
     }
     @Synchronized private fun publish() {
         accounts = sessions.values.map { SavedAccountSummary(it.profile, it.needsLogin) }
-        persist?.invoke(json.encodeToString(Store(sessions.values.toList(), pendingSwitch, pendingUsername)))
+        persist?.invoke(json.encodeToString(Store(sessions.values.toList(), pendingSwitch, pendingUsername, returnTo)))
     }
     @Synchronized fun captureCurrent() {
-        if (!enabled || applying || blocked) return
+        if (!enabled || applying || blocked || pendingSwitch) return
         val user = UserApiKeyAuthManager.currentUser ?: return
         if (user.username.isBlank() || user.username == "linuxdo_user") return
         val cookies = CookieSentinel.resolveWinningCookies(targetHost = "linux.do")
@@ -125,8 +133,12 @@ internal object SavedAccounts {
         val apiKey = UserApiKeyAuthManager.getApiKey()
         if (!UserApiKeyAuthManager.hasValidWebSessionCookie() && apiKey.isNullOrBlank()) return
         val value = Session(user, cookies, apiKey, LinuxDoRepository.exportReadTopics(), LocalComposerDrafts.exportForAccount(user.username))
-        if (sessions[key(user)] != value) { sessions[key(user)] = value; publish() }
-        if (adding) { adding = false; returnTo = null }
+        if (adding || sessions[key(user)] != value) {
+            sessions[key(user)] = value
+            adding = false
+            returnTo = null
+            publish()
+        }
     }
     @Synchronized fun forget(username: String) {
         if (!enabled) return
@@ -140,33 +152,36 @@ internal object SavedAccounts {
     suspend fun switchTo(username: String): Boolean = change {
         val target = synchronized(this) { sessions[username.lowercase()] } ?: return@change false
         if (target.needsLogin) return@change false
-        if (UserApiKeyAuthManager.currentUser?.username.equals(username, true) && !adding) return@change true
+        if (UserApiKeyAuthManager.currentUser?.username.equals(username, true) && !adding && !blocked) return@change true
         refreshBrowserCookies?.invoke()
         captureCurrent()
-        activate(target)
-        adding = false; returnTo = null
+        activate(target, finishAdd = true)
         true
     }
     suspend fun beginAdd() = change {
+        if (adding) return@change true
         refreshBrowserCookies?.invoke()
         captureCurrent()
-        returnTo = UserApiKeyAuthManager.currentUser?.username
-        activate(null)
+        returnTo = UserApiKeyAuthManager.currentUser?.let(::key)
+        try { activate(null) }
+        catch (failure: Exception) {
+            if (!blocked) { returnTo = null; publish() }
+            throw failure
+        }
         adding = true
         true
     }
     suspend fun cancelAdd() = change {
         if (!adding) return@change true
         val previous = synchronized(this) { returnTo?.lowercase()?.let(sessions::get) }
-        activate(previous)
-        adding = false; returnTo = null
+        activate(previous, finishAdd = true)
         true
     }
     private suspend fun <T> change(block: suspend () -> T): T = operation.withLock {
         busy = true
         try { AccountSessionGate.replace(block) } finally { busy = false }
     }
-    private suspend fun activate(target: Session?) {
+    private suspend fun activate(target: Session?, finishAdd: Boolean = false) {
         val previous = UserApiKeyAuthManager.currentUser?.let { synchronized(this) { sessions[key(it)] } }
         applying = true
         try {
@@ -186,6 +201,7 @@ internal object SavedAccounts {
                     replaceBrowserCookies?.invoke(previous?.cookies.orEmpty())
                     UserApiKeyAuthManager.replaceActiveSession(previous?.profile, previous?.apiKey, previous?.cookies,
                         previous?.readTopics, previous?.drafts)
+                    blocked = false
                     pendingSwitch = false; pendingUsername = null; publish()
                 } catch (_: Exception) {
                     blocked = true
@@ -195,6 +211,7 @@ internal object SavedAccounts {
             }
         } finally { applying = false }
         blocked = false
+        if (finishAdd) { adding = false; returnTo = null }
         pendingSwitch = false; pendingUsername = null
         publish()
     }

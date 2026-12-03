@@ -28,6 +28,7 @@ use tauri::{AppHandle, Emitter, Listener, Manager};
 use tokio::sync::oneshot;
 use tokio::sync::{Mutex, Notify, RwLock, Semaphore};
 
+const FORUM_DOCUMENT: &str = include_str!("../../../composeApp/src/androidMain/assets/visible-forum-page.js");
 const CF_CHALLENGE_PREFIX: &str = "<!--lindo-cf-challenge-->";
 const FORUM_CONNECTION_PENDING: &str = "论坛连接尚未恢复";
 const MAX_MEDIA_CACHE_ITEMS: usize = 192;
@@ -1660,14 +1661,11 @@ impl BridgeEngine {
             "evaluate",
             json!({
                 "isolated": true,
-                "script": r#"(() => {
-                    if (location.origin !== 'https://linux.do') return false;
-                    if (document.readyState === 'loading') return false;
-                    const lowerTitle = (document.title || '').toLowerCase();
-                    const explicitChallenge = !!document.querySelector('#challenge-running, #challenge-stage, #challenge-form, .cf-turnstile, #turnstile-wrapper, iframe[src*="challenges.cloudflare.com"]')
-                        || /^(just a moment|请稍候|attention required|security check|something went wrong|access denied)/i.test(lowerTitle);
-                    return !explicitChallenge && !!document.querySelector('meta[name="csrf-token"], #data-preloaded, header.d-header, meta[name="lindo-bridge-document"]');
-                })()"#
+                "script": format!(r#"(() => {{
+                    if (location.origin !== 'https://linux.do' || document.readyState === 'loading') return false;
+                    const page = ({FORUM_DOCUMENT})(document);
+                    return !page.challenge && !!(page.forum || page.csrf || document.querySelector('header.d-header, meta[name="lindo-bridge-document"]'));
+                }})()"#)
             }),
             3,
         )
@@ -1700,9 +1698,7 @@ impl BridgeEngine {
                 if (window.__lindoLeavingNonce === {nonce_json}) return {{ state: 'waiting' }};
                 if (location.pathname.indexOf('/about') !== 0) return {{ state: 'waiting' }};
                 if (document.readyState === 'loading') return {{ state: 'waiting' }};
-                const explicitChallenge = !!document.querySelector('#challenge-running, #challenge-stage, #challenge-form, .cf-turnstile, #turnstile-wrapper, iframe[src*="challenges.cloudflare.com"]')
-                    || /^(Just a moment|请稍候|Attention Required|Security Check)/i.test(document.title || '');
-                if (explicitChallenge) return {{ state: 'challenge' }};
+                if (({FORUM_DOCUMENT})(document).challenge) return {{ state: 'challenge' }};
                 return {{ state: document.querySelector('meta[name="csrf-token"], #data-preloaded, header.d-header, meta[name="lindo-bridge-document"]') ? 'ready' : 'waiting' }};
             }})()"#,
             nonce_json = json!(nonce)
@@ -1960,24 +1956,11 @@ impl BridgeEngine {
                 r#"(() => {{
                     if (location.origin !== 'https://linux.do') return {{ state: 'waiting' }};
                     if (window.__lindoLeavingNonce === {nonce_json}) return {{ state: 'waiting' }};
-                    const explicitChallenge = !!document.querySelector('#challenge-running, #challenge-stage, #challenge-form, .cf-turnstile, #turnstile-wrapper, iframe[src*="challenges.cloudflare.com"]')
-                        || /^(Just a moment|请稍候|Attention Required|Security Check)/i.test(document.title || '');
-                    if (explicitChallenge) return {{ state: 'challenge' }};
-                    const tok = document.querySelector('meta[name="csrf-token"]')?.content || '';
-                    const preEl = document.getElementById('data-preloaded');
-                    const hasPreloaded = !!preEl;
-                    let hasPreloadedUser = false;
-                    if (preEl && preEl.dataset && preEl.dataset.preloaded) {{
-                        try {{
-                            const parsed = JSON.parse(preEl.dataset.preloaded);
-                            if (parsed && typeof parsed.currentUser === 'string' && parsed.currentUser.length > 2) {{
-                                hasPreloadedUser = true;
-                            }}
-                        }} catch (_) {{}}
-                    }}
-                    const hasDiscourseDom = hasPreloaded || !!document.querySelector('header.d-header, #main-outlet, #d-splash');
-                    if (tok || hasDiscourseDom || document.querySelector('meta[name="lindo-bridge-document"]')) {{
-                        return {{ state: 'ready', csrf: tok, hasPreloaded, hasPreloadedUser }};
+                    const page = ({FORUM_DOCUMENT})(document);
+                    if (page.challenge) return {{state:'challenge'}};
+                    if (document.readyState !== 'loading' && (page.forum || page.csrf ||
+                        document.querySelector('header.d-header, #main-outlet, #d-splash, meta[name="lindo-bridge-document"]'))) {{
+                        return {{state:'ready', csrf:page.csrf, guest:page.guest}};
                     }}
                     return {{ state: 'waiting' }};
                 }})()"#,
@@ -2014,10 +1997,7 @@ impl BridgeEngine {
                     match obj.get("state").and_then(|v| v.as_str()) {
                         Some("ready") => {
                             let tok_val = obj.get("csrf").and_then(|v| v.as_str()).unwrap_or("");
-                            let has_preloaded = obj.get("hasPreloaded").and_then(|v| v.as_bool()).unwrap_or(false);
-                            let has_preloaded_user = obj.get("hasPreloadedUser").and_then(|v| v.as_bool()).unwrap_or(false);
-                            let expect_logged_in = self.state.lock().unwrap().current_user.is_some();
-                            let unauth_bootstrap_mismatch = expect_logged_in && has_preloaded && !has_preloaded_user;
+                            let unauth_bootstrap_mismatch = obj["guest"] == true && self.state.lock().unwrap().current_user.is_some();
                             if unauth_bootstrap_mismatch {
                                 // Cold-start WKHTTPCookieStore propagation race: `/about` loaded before `_t` flushed to Networking XPC.
                                 // Re-verify & flush `_t` now and discard anonymous DOM CSRF so the first API call runs authenticated!
@@ -2404,6 +2384,10 @@ impl BridgeEngine {
                         }
                     }
                 }
+                // Only a successful login can re-adopt account cookies after confirmed expiry.
+                if st.current_user.is_none() && st.expired_username.is_some() {
+                    pairs.retain(|pair| !pair.starts_with("_t=") && !pair.starts_with("_forum_session="));
+                }
                 st.raw_cookies = pairs.join("; ");
                 if cf_ts_ms > 0 && deduped.contains_key("cf_clearance") {
                     st.cf_clearance_updated_at_ms = cf_ts_ms;
@@ -2510,6 +2494,7 @@ impl BridgeEngine {
             return Err("Blocked non-forum URL".to_string());
         }
         let session_gen = self.session_generation.load(Ordering::Acquire);
+        let request_navigation = self.nav_nonce_seq.load(Ordering::Acquire);
         let method_upper = method.to_uppercase();
         let (is_logged_in, csrf_owner) = {
             let st = self.state.lock().unwrap();
@@ -3175,7 +3160,7 @@ impl BridgeEngine {
                     let eng_clone = Arc::clone(&eng);
                     let app_clone = app.clone();
                     tauri::async_runtime::spawn(async move {
-                        eng_clone.confirm_passive_expiry(&app_clone).await;
+                        eng_clone.confirm_passive_expiry(&app_clone, session_gen, request_navigation).await;
                     });
                 }
             }
@@ -3338,137 +3323,52 @@ impl BridgeEngine {
         }
     }
 
-    async fn confirm_passive_expiry(&self, app: &AppHandle) {
-        // 新登录完成后的 20s 保护期内，或站点验证/登录面板正在操作期间，绝不触碰共享 WKWebView 的 Cookie 与会话！
+    fn passive_identity(&self, generation: u64, navigation: u64) -> Option<(String, Option<String>)> {
+        let st = self.state.lock().unwrap();
+        if st.account_change_pending || self.session_generation.load(Ordering::Acquire) != generation ||
+            self.nav_nonce_seq.load(Ordering::Acquire) != navigation {
+            return None;
+        }
+        Some((st.current_user.as_ref()?.username.clone(), Self::parse_cookie_map(&st.raw_cookies).remove("_t")))
+    }
+
+    async fn confirm_passive_expiry(&self, app: &AppHandle, generation: u64, navigation: u64) {
+        let Some(identity) = self.passive_identity(generation, navigation) else { return };
         {
             let rt = self.inner.lock().unwrap();
-            if rt.verifying
-                || rt
-                    .last_login_at
-                    .map(|t| t.elapsed() < Duration::from_secs(20))
-                    .unwrap_or(false)
-            {
-                return;
-            }
+            if rt.verifying || rt.last_login_at.is_some_and(|t| t.elapsed() < Duration::from_secs(20)) { return; }
         }
-
-        // 在 cookie_lock 下原子校验/去重/补注 `_t` 到 WebKit
-        let _ = self.seed_session_verified(true).await;
-
-        let check_current_json = || async {
-            if self.inner.lock().unwrap().verifying {
-                return None;
-            }
-            let script = r#"(async () => {
-                if (location.origin !== 'https://linux.do') return { originLost: true };
-                try {
-                    const r = await fetch('/session/current.json', {
-                        method: 'GET',
-                        credentials: 'include',
-                        cache: 'no-store',
-                        referrer: 'https://linux.do/',
-                        headers: { 'Accept': 'application/json, text/javascript, */*; q=0.01', 'X-Requested-With': 'XMLHttpRequest' },
-                        signal: AbortSignal.timeout(8000)
-                    });
-                    return {
-                        status: r.status,
-                        body: await r.text(),
-                        challenge: r.headers.get('cf-mitigated') || ''
-                    };
-                } catch (_) {
-                    return { netErr: true };
-                }
-            })()"#;
-            let val = native_call("evaluate", json!({ "script": script }), 12).await.ok()?;
-            if val.get("originLost").and_then(|b| b.as_bool()) == Some(true)
-                || val.get("netErr").and_then(|b| b.as_bool()) == Some(true)
-            {
-                return None;
-            }
-            let st = val.get("status").and_then(|v| v.as_u64())? as u16;
-            let body = val.get("body").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let cf = val.get("challenge").and_then(|v| v.as_str()).unwrap_or("");
-            let is_chal = cf == "challenge" || Self::looks_like_challenge(&body);
-            Some((st, body, is_chal))
+        let browser_token = || async {
+            let cookies = native_call("cookies", json!({}), 5).await.ok()?;
+            Some(reply_cookie_digests(&cookies)?.remove("_t"))
         };
-
-        // 1. 第一次复核 /session/current.json（遇到挑战/429/5xx 绝不踢出登录）
-        let Some((st1, body1, chal1)) = check_current_json().await else {
-            return;
-        };
-        if chal1 || st1 >= 500 || st1 == 429 {
+        let Some(original_token) = browser_token().await else { return };
+        let confirm = include_str!("confirm-session-expiry.js");
+        let script = format!("({confirm})({FORUM_DOCUMENT})");
+        if native_call("evaluate", json!({"isolated":true, "script":script}), 20).await.ok() != Some(json!(true)) {
             return;
         }
-        let logged_in_1 = (200..300).contains(&st1)
-            && serde_json::from_str::<Value>(&body1)
-                .ok()
-                .and_then(|v| v.get("current_user")?.get("username")?.as_str().map(|s| !s.is_empty()))
-                .unwrap_or(false);
-        if logged_in_1 {
-            return;
-        }
-
-        // 2. 短暂退避后二次复核 /session/current.json（零 HTML 导航开销，避免触发 Cloudflare 整页挑战并准确识别失效 _t）
-        tokio::time::sleep(Duration::from_millis(350)).await;
-        let Some((st2, body2, chal2)) = check_current_json().await else {
-            return;
-        };
-        if chal2 || st2 >= 500 || st2 == 429 || self.inner.lock().unwrap().verifying {
-            return;
-        };
-        let logged_in_2 = (200..300).contains(&st2)
-            && serde_json::from_str::<Value>(&body2)
-                .ok()
-                .and_then(|v| v.get("current_user")?.get("username")?.as_str().map(|s| !s.is_empty()))
-                .unwrap_or(false);
-        if logged_in_2 {
-            return;
-        }
-        let confirmed_anon = st2 == 404
-            || st2 == 401
-            || ((200..300).contains(&st2) && !logged_in_2);
-        if !confirmed_anon {
-            return;
-        }
-
-        let mut changed = false;
+        // A foreground login, site window or account switch always takes precedence over a passive read.
+        let Ok(_verify) = self.verify_lock.try_lock() else { return };
+        let Ok(_account) = self.account_lock.try_write() else { return };
+        let Ok(_nav) = self.nav_lock.try_write() else { return };
+        let Ok(_cookies) = self.cookie_lock.try_lock() else { return };
+        if browser_token().await != Some(original_token) ||
+            self.passive_identity(generation, navigation).as_ref() != Some(&identity) { return; }
         {
             let mut st = self.state.lock().unwrap();
-            if let Some(prev) = st.current_user.take() {
-                st.expired_username = Some(prev.username.clone());
-                Self::upsert_saved_account(&mut st, prev, String::new(), true);
-                // Preserve cf_clearance while removing dead _t
-                let filtered: Vec<String> = st
-                    .raw_cookies
-                    .split(';')
-                    .map(|s| s.trim())
-                    .filter(|s| {
-                        !s.is_empty()
-                            && !s.starts_with("_t=")
-                            && !s.starts_with("_forum_session=")
-                    })
-                    .map(|s| s.to_string())
-                    .collect();
-                st.raw_cookies = filtered.join("; ");
-                st.unread_notifications = 0;
-                save_state(&st);
-                changed = true;
-            }
+            let Some(profile) = st.current_user.clone() else { return };
+            apply_logout_state(&mut st, false);
+            st.expired_username = Some(profile.username.clone());
+            Self::upsert_saved_account(&mut st, profile, String::new(), true);
+            save_state(&st);
         }
-        if changed {
-            // 同步彻底清除 WKHTTPCookieStore 与 NSHTTPCookieStorage 中的失效 _t / _forum_session（100% 保留 cf_clearance），
-            // 彻底根除死 Cookie 残留在浏览器中污染后续重新登录导致的无限「登录已过期」！
-            self.sweep_auth_cookies(true, None).await;
-            self.inner.lock().unwrap().last_seeded_token = String::new();
-            let _ = native_call(
-                "evaluate",
-                json!({ "script": "(() => { window.__lindoCsrf = null; window.__lindoIgnoreDomCsrf = true; return true; })()" }),
-                4,
-            )
-            .await;
-            self.set_dock_badge(0).await;
-            let _ = app.emit("lindo://state-updated", ());
-        }
+        self.session_generation.fetch_add(1, Ordering::SeqCst);
+        self.verify_coord.lock().unwrap().reset_on_session_change();
+        self.inner.lock().unwrap().last_seeded_token.clear();
+        self.set_dock_badge(0).await;
+        emit_diag(app, "INFO", "AUTH", "SessionExpired", "站点会话接口和论坛首页均确认访客身份", None);
+        let _ = app.emit("lindo://state-updated", ());
     }
 
     pub async fn upload(
@@ -4100,15 +4000,16 @@ impl BridgeEngine {
         self.stamp_leaving_nonce(&leaving).await;
         native_call("navigate", json!({ "url": target }), 10).await?;
         native_call("show", json!({ "dark": is_dark, "login": needs_user, "forumConnection": !needs_user }), 8).await?;
-        let forum_page = include_str!("../../../composeApp/src/androidMain/assets/visible-forum-page.js");
         let probe = if needs_user {
             let login_probe = include_str!("../../../composeApp/src/androidMain/assets/visible-login-session.js");
-            format!("JSON.parse(({})({}))", login_probe.trim(), json!(leaving))
+            format!("JSON.parse(({})({}, {FORUM_DOCUMENT}))", login_probe.trim(), json!(leaving))
         } else {
-            forum_page.trim().to_string()
+            format!("({FORUM_DOCUMENT})(document)")
         };
         let check = format!("window.__lindoLeavingNonce === {} ? null : ({probe})", json!(leaving));
         let mut saw_challenge = false;
+        let mut identity_ready_since = None;
+        let mut reported_cookie_wait = false;
         let mut forum_ready = false;
         emit_diag(app, "INFO", "AUTH", "SiteWindow", "已打开站点页面，等待用户完成操作", None);
         let deadline = Instant::now() + Duration::from_secs(300);
@@ -4128,13 +4029,22 @@ impl BridgeEngine {
                 Err(error) => return Err(error),
             };
             if needs_user {
+                if page["state"] != "ready" { identity_ready_since = None; }
                 match page["state"].as_str() {
                     Some("ready") => {
                         let Some(profile) = Self::user_from_json(&page["user"]) else { continue; };
-                        if !self.commit_browser_login(app, profile).await? { continue; }
+                        if !self.commit_browser_login(app, profile).await? {
+                            if identity_ready_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(3) && !reported_cookie_wait {
+                                reported_cookie_wait = true;
+                                let _ = app.emit("lindo://auth-notice", "站点已识别账号，正在等待浏览器保存登录会话。");
+                            }
+                            continue;
+                        }
                     }
                     Some("error") if page.get("rateLimitAttempt").is_some() =>
                         return Err("站点暂时限制了登录状态查询，请稍后重试".into()),
+                    Some("guest") => return Err("站点页面尚未确认登录账号，请重新打开登录。".into()),
+                    Some("lookupChallenge") => return Err("站点要求确认登录状态，请重新打开登录并按站点页面提示操作。".into()),
                     Some("error" | "denied") => return Err("站点未能确认当前登录账号，请稍后重试".into()),
                     _ => continue,
                 }
@@ -4163,6 +4073,9 @@ impl BridgeEngine {
             let _ = app.emit("lindo://cf-attention-needed", false);
             emit_diag(app, "INFO", "AUTH", "SiteWindow", "站点页面已就绪，将继续使用当前 WebView", None);
             return Ok(true);
+        }
+        if identity_ready_since.is_some() {
+            return Err("站点已识别账号，但浏览器尚未保存登录会话，请重新打开登录".into());
         }
         Ok(false)
     }
@@ -5376,6 +5289,23 @@ mod tests {
             false,
             now
         ));
+    }
+
+    #[test]
+    fn passive_expiry_discards_observations_after_rotation_switch_or_site_window() {
+        let mut state = PersistedState::default();
+        state.current_user = BridgeEngine::user_from_json(&json!({"id":1,"username":"fixture"}));
+        state.raw_cookies = "_t=first".into();
+        let engine = BridgeEngine::new(state);
+        let identity = engine.passive_identity(1, 1).unwrap();
+        engine.state.lock().unwrap().raw_cookies = "_t=second".into();
+        assert_ne!(engine.passive_identity(1, 1), Some(identity));
+        engine.next_nav_nonce();
+        assert!(engine.passive_identity(1, 1).is_none());
+        engine.session_generation.fetch_add(1, Ordering::SeqCst);
+        assert!(engine.passive_identity(1, 2).is_none());
+        engine.state.lock().unwrap().account_change_pending = true;
+        assert!(engine.passive_identity(2, 2).is_none());
     }
 
     #[test]

@@ -3,18 +3,19 @@ import vm from 'node:vm';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 const body=readFileSync(new URL('../composeApp/src/androidMain/assets/visible-login-session.js',import.meta.url),'utf8');
+const inspect=readFileSync(new URL('../composeApp/src/androidMain/assets/visible-forum-page.js',import.meta.url),'utf8');
 const user={id:42,username:'reader',name:'Reader'};
 const flush=()=>new Promise(resolve=>setImmediate(resolve));
 function page({path='/',challenge=false,preload=null,response,legacyThrows=false,scriptPreload=false,readyState='complete',embeddedWidget=false,csrf=true,forum=false}={}) {
  let now=0,calls=0;
  const context=vm.createContext({location:{origin:'https://linux.do',pathname:path},
   document:{readyState,title:'LINUX DO',querySelector:s=>s.includes('csrf-token')?(csrf?{content:'csrf'}:null):s.includes('data-discourse-setup')?(forum?{}:null):challenge || (embeddedWidget && s.includes('.cf-turnstile'))?{}:null,
-   getElementById:()=>preload?{textContent:scriptPreload?JSON.stringify({currentUser:preload}):'',dataset:scriptPreload?{}:{preloaded:JSON.stringify({currentUser:preload})}}:null},
+   getElementById:()=>preload?{textContent:scriptPreload?JSON.stringify({currentUser:preload}):'',getAttribute:()=>scriptPreload?null:JSON.stringify({currentUser:preload})}:null},
   Date:{now:()=>now,parse:Date.parse},AbortController,setTimeout:()=>1,clearTimeout:()=>{},
   fetch:async()=>{calls++;return response?response(calls):{ok:true,status:200,headers:{get:()=>null},json:async()=>({current_user:user})};}});
  context.window=context;
  if(legacyThrows) context.Discourse={__container__:{lookup(){throw Error('legacy removed');}}};
- return {poll(owner='unchanged-cookie'){return JSON.parse(vm.runInContext(body+'('+JSON.stringify(owner)+')',context));},
+ return {poll(owner='unchanged-cookie'){return JSON.parse(vm.runInContext(body+'('+JSON.stringify(owner)+','+inspect+')',context));},
   tick(ms){now+=ms;},get calls(){return calls;},context};
 }
 test('string and object preloads both complete immediately without requests',()=>{
@@ -76,4 +77,10 @@ test('a recognized forum document can confirm the user without a CSRF meta tag',
  forumPage.poll();await flush();
  assert.equal(forumPage.poll().state,'ready');assert.equal(forumPage.calls,1);
  const blank=page({csrf:false});assert.equal(blank.poll().state,'idle');assert.equal(blank.calls,0);
+});
+
+test('a blocked identity lookup is distinct from the visible page and only a manual retry repeats it',async()=>{
+ const p=page({response:n=>n===1?{status:403,headers:{get:()=>'challenge'}}:{ok:true,status:200,headers:{get:()=>null},json:async()=>({current_user:user})}});
+ p.poll();await flush();for(let i=0;i<5;i++)assert.equal(p.poll().state,'lookupChallenge');assert.equal(p.calls,1);
+ p.poll('manual');await flush();assert.equal(p.poll('manual').state,'ready');assert.equal(p.calls,2);
 });

@@ -46,7 +46,7 @@ class UpdatePromptTest {
             manager.cacheDirProvider = { cache }
             manager.lastPromptedRelease = ""
             manager.persistPromptedRelease = { saved.add(it) }
-            manager.apkInstaller = { file ->
+            manager.apkInstaller = { file, _ ->
                 assertContentEquals(bytes, file.readBytes())
                 installs++
                 Result.success(Unit)
@@ -72,6 +72,16 @@ class UpdatePromptTest {
             assertEquals(1, downloads)
             assertEquals(1, installs)
             assertFalse(manager.dialogVisible)
+            // A cache hit is also an install and must pass the same verification.
+            for (bad in listOf("", "z".repeat(64), "a".repeat(63))) {
+                manager.downloadAndInstall(release.copy(sha256 = bad)) { error("Unexpected fallback") }
+                assertEquals(1, installs)
+                assertEquals(1, downloads)
+                assertFalse(manager.cachedApkReady)
+            }
+            manager.downloadAndInstall(release.copy(sha256 = "0".repeat(64))) { error("Unexpected fallback") }
+            assertEquals(1, installs)
+            assertEquals(2, downloads)
             build++
             check()
             manager.openDialog(automatic = true)
