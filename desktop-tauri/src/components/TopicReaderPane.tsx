@@ -394,6 +394,23 @@ const MemoizedCookedBody = React.memo<{
     prev.className === next.className
 );
 
+function ToolbarTopicTitle({ title }: { title: string }) {
+  const [expanded, setExpanded] = useState(false);
+  return (
+    <button
+      type="button"
+      aria-expanded={expanded}
+      title={title}
+      onClick={() => setExpanded(!expanded)}
+      className="min-w-0 text-left text-[13px] font-semibold leading-5 text-[var(--ink-primary)]"
+    >
+      <span className={expanded ? "line-clamp-6 whitespace-normal [overflow-wrap:anywhere] py-1" : "block truncate"}>
+        {title}
+      </span>
+    </button>
+  );
+}
+
 export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
   summary,
   detail,
@@ -443,6 +460,8 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
   const header = usePaneHeader();
   const headerHeightRef = header.heightRef;
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const headlineRef = useRef<HTMLHeadingElement | null>(null);
+  const [headlineAboveToolbar, setHeadlineAboveToolbar] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [notifMenuOpen, setNotifMenuOpen] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
@@ -1301,6 +1320,36 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
     }
   }, [detail?.id, targetFloor, highlightTargetFloor, targetJumpNonce, triggerFloorFlash, clearFloorFlash]);
 
+  useLayoutEffect(() => {
+    const root = scrollContainerRef.current;
+    const headline = headlineRef.current;
+    const titleBlock = headline?.parentElement;
+    if (!root || !headline || !titleBlock) return;
+    let threshold = 0;
+    let previous: boolean | undefined;
+    const sync = () => {
+      const above = threshold > 0 && root.scrollTop >= threshold;
+      if (above !== previous) {
+        previous = above;
+        setHeadlineAboveToolbar(above);
+      }
+    };
+    const measure = () => {
+      // The body starts immediately below the sticky toolbar, even when its title expands.
+      threshold = headline.getBoundingClientRect().bottom - titleBlock.getBoundingClientRect().top;
+      sync();
+    };
+    measure();
+    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(measure) : null;
+    observer?.observe(titleBlock);
+    observer?.observe(headline);
+    root.addEventListener("scroll", sync, { passive: true });
+    return () => {
+      observer?.disconnect();
+      root.removeEventListener("scroll", sync);
+    };
+  }, [summary?.id]);
+
   // Smooth in-place scroll alignment when toggling 全部 / 热门回复 / 只看楼主 (NEVER resets scrollTop to 0!)
   useEffect(() => {
     if (!filterSettledNonce) return;
@@ -1823,6 +1872,9 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
   const firstPost = detail?.posts.find((p) => p.postNumber === 1) ?? detail?.posts[0];
   const currentNotifLabel =
     NOTIFICATION_LEVELS.find((l) => l.level === (detail?.notificationLevel ?? 1))?.label ?? "常规";
+  const topicTitle = detail?.title || summary.title;
+  const isPrivateMessage = detail?.archetype === "private_message";
+  const readerLabel = isPrivateMessage ? "私信" : summaryFilter ? "热门回复" : "话题";
 
   const topBar = (
     <div ref={header.ref} className="sticky top-0 z-20">
@@ -1830,7 +1882,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
         onMouseDown={handleTitlebarMouseDown}
         className="flex items-center justify-between gap-2 px-3 py-1.5"
       >
-        <div className="lindo-glass-pill no-scrollbar flex min-h-9 min-w-0 flex-1 items-center gap-2 overflow-x-auto whitespace-nowrap px-3">
+        <div className="lindo-glass-pill no-scrollbar flex min-h-9 min-w-0 flex-1 items-center gap-2 overflow-x-auto whitespace-nowrap px-3" style={{ borderRadius: 18 }}>
           {canGoBackHistory && onGoBackHistory ? (
             <button
               type="button"
@@ -1856,42 +1908,14 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
             </button>
           ) : null}
 
-          {detail?.archetype === "private_message" ? (
-            <span
-              className="inline-flex shrink-0 items-center gap-1.5 text-[12.5px] font-medium"
-              style={{ color: "var(--ink-secondary)" }}
-            >
-              <LinDoIcons.Mail size={13.5} />
-              <span>私信</span>
-            </span>
-          ) : detail?.categoryName || summary.categoryName ? (
-            <LinDoCategoryBadge
-              name={detail?.categoryName || summary.categoryName}
-              fallbackColor={catVis.dotColor}
-              iconSize={12.5}
-              className="text-[12.5px]"
-            />
-          ) : (
-            <span
-              className="text-[12.5px] font-medium"
-              style={{ color: "var(--ink-secondary)" }}
-            >
-              话题
+          {headlineAboveToolbar && topicTitle && topicTitle !== `话题 #${summary.id}` ? (
+            <ToolbarTopicTitle key={summary.id} title={topicTitle} />
+          ) : !onlyOpFilter && !(summaryFilter && onToggleSummaryFilter) && (
+            <span className="inline-flex items-center gap-1.5 text-[13px] font-semibold text-[var(--ink-primary)]">
+              {isPrivateMessage && <LinDoIcons.Mail size={13.5} />}
+              {readerLabel}
             </span>
           )}
-
-          <span
-            className="text-[12px] opacity-40 select-none"
-            style={{ color: "var(--ink-tertiary)" }}
-          >
-            /
-          </span>
-          <span
-            className="text-[12.2px] tabular-nums"
-            style={{ color: "var(--ink-tertiary)" }}
-          >
-            #{summary.id}
-          </span>
 
           {onlyOpFilter && (
             <button
@@ -2353,6 +2377,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
           style={{ borderBottom: "0.5px solid var(--hairline)" }}
         >
           <h1
+            ref={headlineRef}
             className="lindo-selectable lindo-topic-headline select-text text-[21px] font-semibold leading-[1.38]"
             style={{ color: "var(--ink-primary)" }}
           >
@@ -2363,7 +2388,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                 style={{ color: "var(--ink-tertiary)" }}
               />
             )}
-            {detail?.title || summary.title}
+            {topicTitle}
           </h1>
 
           <div className="mt-2 flex flex-wrap items-center justify-between gap-2.5">

@@ -318,6 +318,29 @@ describe("Desktop Native Craft & Zero-Layout-Jitter Stability", () => {
     expect(heartAfter?.className).toContain("w-[26px]");
   });
 
+  it("shows the toolbar title only after the whole headline scrolls away and resets expansion on return", () => {
+    vi.spyOn(HTMLHeadingElement.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 14, 360, 66));
+    const detail = makeDetail(makePost());
+    const container = mountElement(React.createElement(TopicReaderPane, { ...readerProps(), detail }));
+    const pane = container.querySelector<HTMLElement>(".lindo-reader-scroll")!;
+    const toolbar = pane.querySelector("header")!;
+    const scroll = (top: number) => act(() => {
+      pane.scrollTop = top;
+      pane.dispatchEvent(new Event("scroll"));
+    });
+    const title = () => toolbar.querySelector<HTMLButtonElement>("button[aria-expanded]");
+    scroll(79);
+    expect(toolbar.textContent).toBe("话题");
+    scroll(80);
+    expect(title()?.textContent).toBe(detail.title);
+    act(() => title()!.click());
+    expect(title()?.getAttribute("aria-expanded")).toBe("true");
+    scroll(0);
+    expect(toolbar.textContent).toBe("话题");
+    scroll(100);
+    expect(title()?.getAttribute("aria-expanded")).toBe("false");
+  });
+
   it("opens the floor picker and the topic composer from independent floating controls", () => {
     const props = readerProps();
     const container = mountElement(React.createElement(TopicReaderPane, {

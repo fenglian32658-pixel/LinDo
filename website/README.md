@@ -19,7 +19,9 @@ npm run build
 
 ## 界面截图
 
-首页从左到右并排展示 macOS、Pixel 9、Pixel 9 Pro Fold 内屏和 Pixel Tablet 的截图。窄屏可横向滑动，点击任一设备可查看大图。四台设备都打开 Neo 的置顶帖 [《请不要把互联网上的戾气带来这里！》](https://linux.do/t/topic/482293)。这组截图取自 v1.1.8 的 macOS 客户端和三台安装了 Android build 108 的模拟器。各设备在应用内切换深浅色后分别截图。原始分辨率的无损 WebP 存放在 `public/shots/v1.1.8/`，官网和仓库首页共用这八张图。
+首页、放大预览、首屏背景和仓库首页共用 `public/shots/2026-12-reader/` 中的八张 WebP。四种布局分别展示桌面、手机、展开的折叠屏和平板的浅色与深色界面，打开的是 Neo 的置顶帖 [《请不要把互联网上的戾气带来这里！》](https://linux.do/t/topic/482293)。
+
+2026 年 12 月这组截图使用项目已有的公开话题内容离线渲染。桌面图来自当前桌面阅读器的 macOS WKWebView，浅色图展示首屏，深色图展示下滑后的话题标题。移动端使用 Android build 129 的原生界面，在模拟器中分别按手机、折叠内屏和平板的分辨率取景。分享链接的预览图位于 `public/og.png`。
 
 运行 `npm run build` 后，可用 `npx playwright install chromium` 和 `npm run test:e2e` 验证截图布局、主题切换和放大操作。
 

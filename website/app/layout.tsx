@@ -7,6 +7,8 @@ import { AccentProvider } from "@/components/theme";
 import { assetPath, SITE } from "@/lib/site";
 import "./globals.css";
 
+const shareImage = `${SITE.url}/og.png?v=20261203-reader`;
+
 const inter = Inter({ subsets: ["latin"], variable: "--font-inter", display: "swap" });
 
 export const metadata: Metadata = {
@@ -27,13 +29,13 @@ export const metadata: Metadata = {
     title: "LinDo · LINUX DO 第三方客户端",
     description: SITE.description,
     url: SITE.url,
-    images: [{ url: `${SITE.url}/og.png`, width: 1200, height: 630, alt: "LinDo · LINUX DO 第三方客户端" }],
+    images: [{ url: shareImage, width: 1200, height: 630, alt: "LinDo · LINUX DO 第三方客户端" }],
   },
   twitter: {
     card: "summary_large_image",
     title: "LinDo · LINUX DO 第三方客户端",
     description: SITE.description,
-    images: [`${SITE.url}/og.png`],
+    images: [shareImage],
   },
 };
 
