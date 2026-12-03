@@ -948,8 +948,9 @@ static NSDictionary *lindoReadLocalMediaFile(NSString *path, NSUInteger maxBytes
     NSURL *url = action.request.URL;
     NSString *scheme = url.scheme.lowercaseString;
     if ([scheme isEqualToString:@"discourse"] || [scheme isEqualToString:@"lindo"]) {
-        if (gEventReply) sendReply(gEventReply, 0, @{@"redirect": url.absoluteString}, nil);
+        self.cancelled = YES;
         [self hide];
+        if (gEventReply) sendReply(gEventReply, 0, @{@"redirect": url.absoluteString, @"leftSiteWindow": @YES}, nil);
         decision(WKNavigationActionPolicyCancel);
         return;
     }

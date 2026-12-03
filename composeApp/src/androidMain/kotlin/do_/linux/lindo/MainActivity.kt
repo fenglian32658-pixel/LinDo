@@ -2655,28 +2655,65 @@ class MainActivity : ComponentActivity() {
         return host
     }
 
-    /**
-     * 通过独立 `1x1` 硬件加速顶层 WebView 导航读取 `https://connect.linux.do/` 真实 DOM：
-     * - 跨子域 `connect.linux.do` -> `linux.do/session/sso_provider` -> `connect.linux.do` 必须走顶层文档导航才能携带 `SameSite=Lax` 会话并绕开跨域 `fetch` 的 CORP/CORS 阻断；
-     * - 遇到非交互 Turnstile 挑战时静默等待最多 8s 自动放行；仅当确认需人工点击且 `allowInteractiveEscalation == true` 时直接在内置弹窗打开 `https://connect.linux.do/`（严禁调用主站 `/challenge` 预删 `linux.do` 的健康 `cf_clearance`！）。
-     */
-    private data class ConnectProbePassOutcome(
-        val html: String?,
-        val needsInteractiveVerify: Boolean,
-        val host: String = "connect.linux.do",
-        val path: String = "/",
-        val hasMarkers: Boolean = false,
-        val challenged: Boolean = false,
-        val needsOAuth: Boolean = false,
-        val clickedLogin: Boolean = false,
-        val clickedApprove: Boolean = false
-    )
+    private suspend fun fetchConnectPageHtmlViaWebView(interactive: Boolean): String? {
+        if (isFinishing || isDestroyed || !UserApiKeyAuthManager.isAuthorized()) return null
+        return connectProbeWebViewMutex.withLock {
+            val html = if (interactive) awaitEmbeddedConnectInteractiveModal() else readConnectDocument()
+            LinDoDiagnosticLogger.info(DiagnosticCategory.NETWORK, "Connect",
+                "Report read (interactive=$interactive, document=${!html.isNullOrBlank()})")
+            html
+        }
+    }
 
-    private suspend fun fetchConnectPageHtmlViaWebView(
-        allowInteractiveEscalation: Boolean
-    ): String? {
-        if (!allowInteractiveEscalation || isFinishing || isDestroyed || !UserApiKeyAuthManager.isAuthorized()) return null
-        return connectProbeWebViewMutex.withLock { awaitEmbeddedConnectInteractiveModal() }
+    /** One read of the report with the active profile. Remote scripts, subresources and sign-in redirects are disabled. */
+    private suspend fun readConnectDocument(): String? = withContext(Dispatchers.Main) {
+        val host = ensureConnectProbeHost() ?: return@withContext null
+        val url = "https://connect.linux.do/"
+        val result = CompletableDeferred<String?>()
+        val view = WebView(this@MainActivity)
+        try {
+            bindWebViewToActiveProfile(view)
+            view.settings.apply {
+                javaScriptEnabled = false
+                allowContentAccess = false
+                allowFileAccess = false
+                blockNetworkImage = true
+                cacheMode = WebSettings.LOAD_NO_CACHE
+            }
+            view.webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(v: WebView?, req: WebResourceRequest): Boolean {
+                    if (req.isForMainFrame) result.complete(null)
+                    return true
+                }
+                override fun shouldInterceptRequest(v: WebView?, req: WebResourceRequest): android.webkit.WebResourceResponse? {
+                    if (req.isForMainFrame && req.url.toString() == url && req.method == "GET") {
+                        return webViewTestInterceptor?.intercept(WebViewHostRole.CONNECT_PROBE, req)
+                    }
+                    return android.webkit.WebResourceResponse("text/plain", "UTF-8", null)
+                }
+                override fun onReceivedHttpError(v: WebView?, req: WebResourceRequest, error: android.webkit.WebResourceResponse) {
+                    if (req.isForMainFrame) result.complete(null)
+                }
+                override fun onReceivedError(v: WebView?, req: WebResourceRequest, error: WebResourceError) {
+                    if (req.isForMainFrame) result.complete(null)
+                }
+                override fun onPageFinished(v: WebView, finishedUrl: String?) {
+                    if (result.isCompleted || finishedUrl != url) return
+                    // Only inspect the already parsed document, with networking switched off.
+                    v.settings.blockNetworkLoads = true
+                    v.settings.javaScriptEnabled = true
+                    v.evaluateJavascript(do_.linux.lindo.core.connect.ConnectDomProbeContract.REPORT_SCRIPT) {
+                        result.complete(decodeJsStringResult(it)?.takeIf(String::isNotBlank))
+                    }
+                }
+            }
+            host.addView(view, ViewGroup.LayoutParams(1, 1))
+            view.loadUrl(url)
+            withTimeoutOrNull(10_000L) { result.await() }
+        } finally {
+            result.cancel()
+            releaseNativeWebView(view)
+        }
     }
 
     private suspend fun awaitEmbeddedConnectInteractiveModal(): String? = withContext(Dispatchers.Main) {
@@ -2715,9 +2752,7 @@ class MainActivity : ComponentActivity() {
             customTabsIntent.launchUrl(this, targetUri)
             true
         }.getOrDefault(false)
-        if (!launched) {
-            UserApiKeyAuthManager.openExternalUrlLauncher?.invoke(url)
-        }
+        if (!launched) startActivity(Intent(Intent.ACTION_VIEW, targetUri))
     }
 
     private suspend fun awaitEmbeddedVerificationModal(): VerificationDialogResult = withContext(Dispatchers.Main) {
@@ -3797,7 +3832,9 @@ class MainActivity : ComponentActivity() {
         if (dataUri.startsWith("discourse://auth_redirect") ||
             dataUri.startsWith("lindo://auth_redirect")
         ) {
-            val handled = UserApiKeyAuthManager.handleAuthRedirectUri(dataUri)
+            val handled = UserApiKeyAuthManager.handleAuthRedirectUri(dataUri) {
+                android.widget.Toast.makeText(this, "授权返回缺少有效的一次性登录码，请重新授权", android.widget.Toast.LENGTH_LONG).show()
+            }
             LinDoDiagnosticLogger.info(DiagnosticCategory.AUTH, "BrowserAuth", "Browser callback processed (accepted=$handled)")
             // 清空 intent.data 防止旋转或重建重复消费一次性 OTP
             intent.data = null
@@ -4674,6 +4711,7 @@ private fun AndroidWebLoginModal(
     var webViewRef by remember(initialUrl) { mutableStateOf<WebView?>(null) }
     var completed by remember(initialUrl) { mutableStateOf(false) }
     var host by remember(initialUrl) { mutableStateOf(Uri.parse(startUrl).host.orEmpty()) }
+    var loginHint by remember(initialUrl) { mutableStateOf<String?>(null) }
     val onClose by androidx.compose.runtime.rememberUpdatedState(onDismiss)
     val onSuccess by androidx.compose.runtime.rememberUpdatedState(onLoginSuccess)
     fun completeWithUserObject(u: JSONObject) {
@@ -4711,15 +4749,29 @@ private fun AndroidWebLoginModal(
     }
 
 
-    BackHandler { onClose(webViewRef) }
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    fun finishConnect(html: String?) {
+        if (completed) return
+        completed = true
+        val finish = PlatformSessionRecovery.completeEmbeddedConnectModal
+        if (finish != null) finish(html) else onClose(webViewRef)
+    }
+    fun closePage() {
+        if (!connect) onClose(webViewRef) else scope.launch {
+            finishConnect(webViewRef?.readVisibleConnectReport())
+        }
+    }
+    BackNavigationBridge.Handler(enabled = connect, onBack = ::closePage)
+    BackHandler { closePage() }
     Column(Modifier.fillMaxSize().background(androidx.compose.material3.MaterialTheme.colorScheme.surface)) {
         Row(Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.statusBars), verticalAlignment = Alignment.CenterVertically) {
-            androidx.compose.material3.TextButton(onClick = { onClose(webViewRef) }) { Text("关闭") }
+            androidx.compose.material3.TextButton(onClick = ::closePage) { Text("关闭") }
             Text(host, Modifier.weight(1f))
             if (verifying && forumReady) androidx.compose.material3.TextButton(onClick = {
                 if (!completed) { completed = true; onSuccess(webViewRef) }
             }) { Text("完成并返回") }
         }
+        loginHint?.let { Text(it, Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) }
         AndroidView(modifier = Modifier.fillMaxSize(), factory = { context ->
             WebView(context).also { view ->
                 MainActivity.bindWebViewToActiveProfile(view)
@@ -4748,24 +4800,29 @@ private fun AndroidWebLoginModal(
     }
     LaunchedEffect(webViewRef, initialUrl) {
         val view = webViewRef ?: return@LaunchedEffect
-        val forumPageScript = view.context.assets.open("visible-forum-page.js").bufferedReader().use { it.readText() }
-        val owner = UUID.randomUUID().toString()
+        val asset = if (login) "visible-login-session.js" else "visible-forum-page.js"
+        val probe = view.context.assets.open(asset).bufferedReader().use { it.readText() }
+        val script = if (login) "($probe)(" + JSONObject.quote(UUID.randomUUID().toString()) + ")"
+            else "JSON.stringify($probe)"
         var sawChallenge = false
         while (!completed && (login || verifying || connect)) {
-            val script = when {
-                login -> do_.linux.lindo.core.network.webLoginSessionProbeScript(owner)
-                connect -> do_.linux.lindo.core.connect.ConnectDomProbeContract.buildConnectProbeScript(false, false)
-                else -> "JSON.stringify($forumPageScript)"
+            if (connect) {
+                view.readVisibleConnectReport()?.let(::finishConnect)
+                delay(250)
+                continue
             }
             val result = CompletableDeferred<String?>()
             view.evaluateJavascript(script) { result.complete(it) }
             val raw = withTimeoutOrNull(1500L) { result.await() }
             val obj = decodeJsStringResult(raw)?.let { runCatching { JSONObject(it) }.getOrNull() }
-            if (login && obj?.optString("state") == "ready") obj.optJSONObject("user")?.let(::completeWithUserObject)
-            if (connect && obj?.optBoolean("hasMarkers") == true && obj.optString("host") == "connect.linux.do") {
-                completed = true
-                PlatformSessionRecovery.completeEmbeddedConnectModal?.invoke(obj.optString("html"))
-                onSuccess(view)
+            if (login && obj != null) {
+                loginHint = when (obj.optString("state")) {
+                    "denied" -> "站点拒绝了登录状态查询，可关闭后重新登录。"
+                    "error" -> if (obj.has("rateLimitAttempt")) "站点暂时限制了登录状态查询，请稍后重试。"
+                        else "暂时无法确认登录状态，可关闭后重试。"
+                    else -> null
+                }
+                if (obj.optString("state") == "ready") obj.optJSONObject("user")?.let(::completeWithUserObject)
             }
             if (verifying) {
                 forumReady = obj?.optBoolean("forum") == true
@@ -4776,6 +4833,21 @@ private fun AndroidWebLoginModal(
                 onSuccess(view)
             }
             delay(250)
+        }
+    }
+}
+
+private suspend fun WebView.readVisibleConnectReport(): String? {
+    val result = CompletableDeferred<String?>()
+    evaluateJavascript(do_.linux.lindo.core.connect.ConnectDomProbeContract.REPORT_SCRIPT) {
+        result.complete(decodeJsStringResult(it)?.takeIf(String::isNotBlank))
+    }
+    val html = withTimeoutOrNull(1200L) { result.await() } ?: return null
+    return withContext(Dispatchers.Default) {
+        // A dashboard shell can render before its numbers. Keep the page open until a report is available.
+        html.takeIf {
+            do_.linux.lindo.core.connect.ConnectStatsParser.parseConnectHtml(it) != null ||
+                do_.linux.lindo.core.connect.ConnectStatsParser.promotionLevel(it) != null
         }
     }
 }

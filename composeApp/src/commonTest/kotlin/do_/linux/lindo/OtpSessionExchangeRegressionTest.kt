@@ -29,6 +29,19 @@ class OtpSessionExchangeRegressionTest {
     }
     @AfterTest fun cleanUp() = reset()
 
+    @Test fun browserLaunchFailureDiscardsOnlyTheFailedGrant() {
+        val previous = UserApiKeyAuthManager.openAuthTabLauncher
+        try {
+            UserApiKeyAuthManager.openAuthTabLauncher = { error("fixture opener unavailable") }
+            assertFailsWith<IllegalStateException> { UserApiKeyAuthManager.startBrowserOneClickAuth() }
+            assertNull(UserApiKeyAuthManager.exportPendingPrivateKeyBase64())
+            assertNull(UserApiKeyAuthManager.consumePendingOtpToken())
+            assertFalse(UserApiKeyAuthManager.isAuthorized())
+        } finally {
+            UserApiKeyAuthManager.openAuthTabLauncher = previous
+        }
+    }
+
     @Test fun explicitOtpCanRecoverAnOldChallengeWithoutReplayingTheOtp() = runTest {
         NetworkRecoveryPolicy.androidEnabled = true
         UserApiKeyAuthManager.requireBrowserTransportOnly = true

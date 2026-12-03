@@ -456,13 +456,14 @@ function buildChallengeSiteError(res: SiteHttpResponse, defaultMsg: string): Sit
 }
 
 export async function startBrowserOneClickAuth(): Promise<string> {
+  const url = await invoke<string>("start_browser_auth");
   diagLog(
     "INFO",
     "AUTH",
     "AuthPending",
     "已打开默认浏览器授权页，等待点击「授权」返回应用"
   );
-  return invoke<string>("start_browser_auth");
+  return url;
 }
 
 export async function updateCurrentUserInRust(profile: UserProfile): Promise<void> {
@@ -2267,7 +2268,8 @@ export async function fetchPostsByIds(
   const data = await getJsonOrThrow(`https://linux.do/t/${topicId}/posts.json?${qs}`, background);
   const parsedMap = readTopicAuthorBadgesMap(data);
   const effectiveBadges = parsedMap.size > 0 ? parsedMap : fallbackAuthorBadges;
-  const rawPosts: any[] = data?.post_stream?.posts ?? [];
+  const rawPosts = data?.post_stream?.posts;
+  if (!Array.isArray(rawPosts)) throw new SiteError("楼层数据格式异常");
   return rawPosts.map((p) => parsePostModel(p, topicId, effectiveBadges, lastReadPostNumber));
 }
 
@@ -2370,7 +2372,8 @@ export async function fetchPostByNumber(
 
 export async function fetchPostReplies(postId: number, fallbackTopicId: number): Promise<PostItemModel[]> {
   const data = await getJsonOrThrow(`https://linux.do/posts/${postId}/replies.json`);
-  const arr: any[] = Array.isArray(data) ? data : data?.replies ?? [];
+  const arr = Array.isArray(data) ? data : data?.replies;
+  if (!Array.isArray(arr)) throw new SiteError("回复数据格式异常");
   return arr.map((r) => parsePostModel(r, fallbackTopicId));
 }
 

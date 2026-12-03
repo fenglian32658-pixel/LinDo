@@ -403,7 +403,7 @@ fn install_linux_webview_hooks(wv: &WebviewWindow, app: &AppHandle, is_bridge_ho
 fn configure_forum_webview<'a, R: tauri::Runtime, M: Manager<R>>(
     mut builder: WebviewWindowBuilder<'a, R, M>,
     app: &AppHandle,
-    hide_on_redirect: bool,
+    window_label: &'static str,
 ) -> WebviewWindowBuilder<'a, R, M> {
     let mode_pref = app
         .try_state::<std::sync::Arc<crate::bridge::BridgeEngine>>()
@@ -420,17 +420,12 @@ fn configure_forum_webview<'a, R: tauri::Runtime, M: Manager<R>>(
         if is_auth_redirect_scheme(nav_url) {
             let raw = nav_url.as_str().to_string();
             let app_clone = app_for_nav.clone();
-            if hide_on_redirect {
-                if let Some(bw) = app_for_nav.get_webview_window(BROWSER_WINDOW_LABEL) {
-                    let _ = bw.hide();
-                }
-                if let Some(hw) = app_for_nav.get_webview_window(BRIDGE_WINDOW_LABEL) {
-                    let _ = hw.hide();
-                }
-            }
+            let left_site_window = window_label == BRIDGE_WINDOW_LABEL;
+            if left_site_window { VERIFY_CANCELLED.store(true, Ordering::SeqCst); }
+            if let Some(window) = app_for_nav.get_webview_window(window_label) { let _ = window.hide(); }
             tauri::async_runtime::spawn(async move {
                 if let Some(eng) = app_clone.try_state::<std::sync::Arc<crate::bridge::BridgeEngine>>() {
-                    let _ = eng.handle_auth_redirect(&app_clone, &raw).await;
+                    let _ = eng.handle_window_redirect(&app_clone, &raw, left_site_window).await;
                 }
             });
             return false;
@@ -451,7 +446,7 @@ fn ensure_bridge_window(app: &AppHandle) -> Result<WebviewWindow, String> {
     let wv = configure_forum_webview(
         WebviewWindowBuilder::new(app, BRIDGE_WINDOW_LABEL, WebviewUrl::External(init_url)),
         app,
-        true,
+        BRIDGE_WINDOW_LABEL,
     )
     .title("安全确认")
     .inner_size(480.0, 380.0)
@@ -515,7 +510,7 @@ fn open_or_reuse_browser_window(app: &AppHandle, target_url: Url, dark: bool) ->
     let browser = configure_forum_webview(
         WebviewWindowBuilder::new(app, BROWSER_WINDOW_LABEL, WebviewUrl::External(blank_url)),
         app,
-        true,
+        BROWSER_WINDOW_LABEL,
     )
     .title("linux.do")
     .inner_size(1120.0, 780.0)

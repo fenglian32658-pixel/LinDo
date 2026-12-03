@@ -543,11 +543,15 @@ internal fun PostInlineBoostComposerPanel(
     }
 }
 
+internal data class InlineReplyResult(val count: Int, val posts: List<PostItemModel>, val error: String? = null)
+
 @Composable
 internal fun PostInlineChildRepliesSection(
     post: PostItemModel,
     childReplies: List<PostItemModel>,
     showInlineReplies: Boolean,
+    cache: MutableMap<Int, InlineReplyResult>,
+    includeRemoteReplies: Boolean,
     opUsername: String,
     enableAnimations: Boolean,
     onJumpToFloorNumber: (Int) -> Unit,
@@ -559,28 +563,30 @@ internal fun PostInlineChildRepliesSection(
     val scope = rememberCoroutineScope()
     val requestGuestLogin = LocalRequestGuestLogin.current
 
-    var remoteChildReplies by remember(post.id) { mutableStateOf<List<PostItemModel>?>(null) }
-    var loadingRemoteReplies by remember(post.id) { mutableStateOf(false) }
+    val cached = if (includeRemoteReplies) cache[post.id] else null
+    val needsMore = includeRemoteReplies && post.id > 0 && childReplies.size < post.replyCount
+    val loadingRemoteReplies = showInlineReplies && needsMore && cached?.count != post.replyCount
+    val failure = cached?.takeIf { needsMore && it.count == post.replyCount }?.error
     var inlineLikedChildOverrides by remember(post.id) { mutableStateOf<Map<Int, Boolean>>(emptyMap()) }
 
-    LaunchedEffect(showInlineReplies, post.id) {
-        if (showInlineReplies && remoteChildReplies == null && post.id > 0) {
-            loadingRemoteReplies = true
-            val fetched = runCatching { LinuxDoRepository.fetchPostReplies(post.id, post.topicId) }.getOrNull()
-            if (!fetched.isNullOrEmpty()) {
-                remoteChildReplies = fetched
+    LaunchedEffect(post.id, post.replyCount, loadingRemoteReplies) {
+        if (loadingRemoteReplies) {
+            cache[post.id] = try {
+                InlineReplyResult(post.replyCount, LinuxDoRepository.fetchPostReplies(post.id, post.topicId))
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                InlineReplyResult(post.replyCount, cached?.posts.orEmpty(), error.message ?: "回复加载失败")
             }
-            loadingRemoteReplies = false
         }
     }
 
-    val mergedChildReplies = remember(childReplies, remoteChildReplies) {
-        val remote = remoteChildReplies.orEmpty()
-        if (remote.isEmpty()) childReplies
-        else (childReplies + remote).distinctBy { it.id }.sortedBy { it.postNumber }
+    val mergedChildReplies = remember(childReplies, cached) {
+        (childReplies + cached?.posts.orEmpty()).distinctBy { it.id }.sortedBy { it.postNumber }
     }
 
-    AnimatedVisibility(visible = showInlineReplies && (mergedChildReplies.isNotEmpty() || loadingRemoteReplies)) {
+    val emptyResult = needsMore && cached?.count == post.replyCount && failure == null && mergedChildReplies.isEmpty()
+    AnimatedVisibility(visible = showInlineReplies && (mergedChildReplies.isNotEmpty() || loadingRemoteReplies || failure != null || emptyResult)) {
         val threadLineColor = if (palette.isDark) {
             palette.hairline.copy(alpha = 0.95f)
         } else {
@@ -608,6 +614,13 @@ internal fun PostInlineChildRepliesSection(
         ) {
             if (loadingRemoteReplies && mergedChildReplies.isEmpty()) {
                 Text("正在加载回复…", fontSize = 12.sp, color = palette.inkTertiary, modifier = Modifier.padding(vertical = 4.dp))
+            }
+            if (emptyResult) {
+                Text("暂无可见回复", fontSize = 12.sp, color = palette.inkSecondary)
+            }
+            if (failure != null) {
+                Text("$failure · 点击重试", fontSize = 12.sp, color = palette.inkSecondary,
+                    modifier = Modifier.clickable { cache.remove(post.id) }.padding(vertical = 4.dp))
             }
             mergedChildReplies.forEachIndexed { cIdx, child ->
                 if (cIdx > 0) {

@@ -1806,8 +1806,8 @@ export const App: React.FC = () => {
       } else {
         setAuthStatusHint("登录尚未完成，请重试。");
       }
-    } catch {
-      setAuthStatusHint("暂时无法打开登录，请重试或使用浏览器授权。");
+    } catch (error) {
+      setAuthStatusHint(typeof error === "string" ? error : "暂时无法打开登录，请重试或使用浏览器授权。");
     }
   }, [isDark, syncFromRustState]);
 
@@ -1828,8 +1828,8 @@ export const App: React.FC = () => {
           .then(setCategories)
           .catch(() => {});
       }
-    } catch {
-      setGlobalNotice("添加账号未完成，请重试");
+    } catch (error) {
+      setGlobalNotice(typeof error === "string" ? error : "添加账号未完成，请重试");
     }
   }, [isDark, syncFromRustState]);
 
@@ -1858,8 +1858,9 @@ export const App: React.FC = () => {
         );
         setAuthStatusHint("未收到浏览器返回，请重试或换一种方式登录");
       }, 45000);
-    } catch (err: any) {
-      setAuthStatusHint(err?.message || "无法打开系统浏览器授权");
+    } catch (err) {
+      const message = typeof err === "string" ? err : err instanceof Error ? err.message : "";
+      setAuthStatusHint(message || "无法打开系统浏览器授权");
       setAuthModalStartAdding(true);
       setShowAuthModal(true);
     }

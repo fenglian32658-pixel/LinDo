@@ -37,6 +37,7 @@ fn now_wall_ms() -> u64 {
 fn configure_forum_webview<'a, R: tauri::Runtime, M: Manager<R>>(
     mut builder: WebviewWindowBuilder<'a, R, M>,
     app: &AppHandle,
+    window_label: &'static str,
 ) -> WebviewWindowBuilder<'a, R, M> {
     let mode_pref = app
         .try_state::<std::sync::Arc<crate::bridge::BridgeEngine>>()
@@ -47,7 +48,24 @@ fn configure_forum_webview<'a, R: tauri::Runtime, M: Manager<R>>(
             .data_directory(data_dir)
             .additional_browser_args(&args);
     }
-    builder
+    let host = app.clone();
+    builder.on_navigation(move |url| {
+        if !matches!(url.scheme(), "discourse" | "lindo") ||
+            !matches!(url.host_str(), Some("auth_redirect" | "qr-login")) {
+            return true;
+        }
+        let left_site_window = window_label == BRIDGE_WINDOW_LABEL;
+        if left_site_window { VERIFY_CANCELLED.store(true, Ordering::SeqCst); }
+        if let Some(window) = host.get_webview_window(window_label) { let _ = window.hide(); }
+        let app = host.clone();
+        let raw = url.to_string();
+        tauri::async_runtime::spawn(async move {
+            if let Some(engine) = app.try_state::<std::sync::Arc<crate::bridge::BridgeEngine>>() {
+                let _ = engine.handle_window_redirect(&app, &raw, left_site_window).await;
+            }
+        });
+        false
+    })
 }
 
 fn cached_bridge_ua() -> &'static std::sync::Mutex<String> {
@@ -103,6 +121,7 @@ fn ensure_bridge_window(app: &AppHandle) -> Result<WebviewWindow, String> {
     let wv = configure_forum_webview(
         WebviewWindowBuilder::new(app, BRIDGE_WINDOW_LABEL, WebviewUrl::External(init_url)),
         app,
+        BRIDGE_WINDOW_LABEL,
     )
         .title("linux.do · 安全验证与登录")
         .inner_size(680.0, 560.0)
@@ -145,6 +164,7 @@ fn open_or_reuse_browser_window(app: &AppHandle, target_url: Url, dark: bool) ->
             WebviewUrl::External(target_url),
         ),
         app,
+        BROWSER_WINDOW_LABEL,
     )
     .title("linux.do")
     .inner_size(1120.0, 780.0)

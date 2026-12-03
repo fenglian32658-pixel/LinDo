@@ -263,9 +263,7 @@ async fn start_browser_auth(
     app: AppHandle,
     engine: State<'_, Arc<BridgeEngine>>,
 ) -> Result<String, String> {
-    let url = engine.start_browser_one_click_auth().await?;
-    let _ = app.opener().open_url(&url, None::<&str>);
-    Ok(url)
+    engine.start_browser_one_click_auth(&app)
 }
 
 #[tauri::command]
@@ -273,16 +271,7 @@ async fn update_current_user(
     engine: State<'_, Arc<BridgeEngine>>,
     profile: UserProfile,
 ) -> Result<(), String> {
-    {
-        let mut st = engine.state.lock().unwrap();
-        st.current_user = Some(profile.clone());
-        st.expired_username = None;
-        save_state(&st);
-    }
-    let _ = engine.sync_cookies_from_webkit(false).await;
-    // CRITICAL: Do NOT emit `lindo://state-updated` here! `update_current_user` is invoked by JS `refreshCurrentUserSession()`
-    // after React state is already updated; emitting `lindo://state-updated` here previously caused a recursive refresh loop!
-    Ok(())
+    engine.refresh_active_profile(profile).await
 }
 
 #[tauri::command]

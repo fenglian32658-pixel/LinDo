@@ -8,6 +8,15 @@ export type Release = {
 export const CHANGELOG: Release[] = [
   {
     date: "2026-12-03",
+    version: "v1.1.27",
+    items: [
+      "Android 和桌面端在登录页面确认当前账号后即可返回首页。Android 浏览器添加账号时可取消并继续使用原账号，重复扫码也只打开一个确认窗口。",
+      "桌面端切换账号时分别保存会话、草稿和阅读进度，取消登录可返回原账号。",
+      "话题中的楼层随滚动分批加载。Android 从 Connect 网页返回时会把已读到的报告带回原生页面。",
+    ],
+  },
+  {
+    date: "2026-12-03",
     version: "v1.1.26",
     items: [
       "Android 浏览器登录确认后会直接返回可操作的首页，取消确认后也可以立即重新登录。",

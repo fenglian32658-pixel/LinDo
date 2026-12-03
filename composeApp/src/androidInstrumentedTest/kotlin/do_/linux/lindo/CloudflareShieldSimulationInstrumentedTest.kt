@@ -3,6 +3,7 @@ package do_.linux.lindo
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import android.webkit.WebView
 import android.webkit.CookieManager
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -32,6 +33,8 @@ import do_.linux.lindo.core.network.CookieSentinel
 import do_.linux.lindo.core.network.LinuxDoRepository
 import do_.linux.lindo.core.network.NetworkPolicyEngine
 import do_.linux.lindo.core.network.NetworkRecoveryPolicy
+import do_.linux.lindo.core.network.QrLoginManager
+import do_.linux.lindo.core.network.SavedAccounts
 import do_.linux.lindo.core.network.PostSubmission
 import do_.linux.lindo.core.network.UserApiKeyAuthManager
 import do_.linux.lindo.ech.EchGatewayManager
@@ -255,6 +258,89 @@ class CloudflareShieldSimulationInstrumentedTest {
     }
 
     @Test
+    fun connectOpensNativelyAndReturnsRenderedValuesAfterWebSync() {
+        val passiveReads = java.util.concurrent.atomic.AtomicInteger()
+        val visibleReads = java.util.concurrent.atomic.AtomicInteger()
+        fun dashboard(value: Int) = """
+            <a href="/oauth/account">账户</a><div class="tl3-ring">
+            <div class="tl3-ring-circle"><span class="tl3-ring-current">$value</span>
+            <span class="tl3-ring-target">/ 50</span></div><span class="tl3-ring-label">访问天数</span></div>
+        """.trimIndent()
+        val shell = """<div class="tl3-ring"><div class="tl3-ring-circle"></div></div>"""
+        MainActivity.webViewTestInterceptor = MainActivity.WebViewTestInterceptor { role, req ->
+            when {
+                req.url.host == "connect.linux.do" && req.isForMainFrame -> when (role) {
+                    MainActivity.WebViewHostRole.CONNECT_PROBE -> if (passiveReads.incrementAndGet() == 1) {
+                        htmlResp(200, "OK", dashboard(37) +
+                            """<script>document.querySelector('.tl3-ring-current').textContent='999'</script>""")
+                    } else htmlResp(403, "Forbidden", "<p>请登录</p>")
+                    MainActivity.WebViewHostRole.INTERACTIVE_MODAL -> {
+                        visibleReads.incrementAndGet()
+                        htmlResp(200, "OK", shell)
+                    }
+                    else -> empty204()
+                }
+                req.isForMainFrame -> bridgeBootstrap200Resp()
+                else -> jsonResp(200, "OK", "{}")
+            }
+        }
+        seedLoggedInPrefsAndCookies()
+        launchAndWaitReady()
+        do_.linux.lindo.core.connect.ConnectReportCache.clearAll(persistEmpty = true)
+        fun waitForText(text: String) = composeRule.waitUntil(15_000) {
+            composeRule.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithText("发现").performTouchInput { click() }
+        composeRule.onAllNodes(hasScrollToNodeAction()).onLast().performScrollToNode(hasText("Connect 中心"))
+        composeRule.onNodeWithText("Connect 中心").performClick()
+        waitForText("37")
+        assertEquals(0, visibleReads.get())
+
+        composeRule.onNodeWithTag("connect_open_web_btn").performClick()
+        waitForText("关闭")
+        composeRule.onNodeWithText("关闭").performClick()
+        waitForText("显示上次同步的 Connect 报告")
+        waitForText("37")
+        for ((index, value) in listOf(41, 44).withIndex()) {
+            composeRule.onNodeWithTag("connect_open_web_btn").performClick()
+            composeRule.waitUntil(10_000) { visibleReads.get() == index + 2 }
+            val rendered = CountDownLatch(1)
+            val document = org.json.JSONObject.quote(dashboard(value))
+            composeRule.waitUntil(10_000) {
+                var found = false
+                scenario!!.onActivity { activity ->
+                    val view = (activity.window.decorView as android.view.ViewGroup).descendants
+                        .filterIsInstance<WebView>().firstOrNull { it.url?.startsWith("https://connect.linux.do/") == true }
+                    if (view != null) {
+                        view.evaluateJavascript("document.body ? (document.body.innerHTML = $document, true) : false") { ok ->
+                            if (ok == "true") {
+                                if (index == 0) activity.onBackPressedDispatcher.onBackPressed()
+                                rendered.countDown()
+                            }
+                        }
+                        found = true
+                    }
+                }
+                found && rendered.await(200, TimeUnit.MILLISECONDS)
+            }
+            waitForText(value.toString())
+            assertEquals(value, do_.linux.lindo.core.connect.ConnectReportCache.get("jedilus")?.daysVisited)
+        }
+        scenario!!.onActivity { it.onBackPressedDispatcher.onBackPressed() }
+        composeRule.onNodeWithText("Connect 中心").performClick()
+        waitForText("显示上次同步的 Connect 报告")
+        waitForText("44")
+        assertEquals(3, visibleReads.get())
+
+        scenario!!.onActivity { it.onBackPressedDispatcher.onBackPressed() }
+        do_.linux.lindo.core.connect.ConnectReportCache.clearAll(persistEmpty = true)
+        composeRule.onNodeWithText("Connect 中心").performClick()
+        waitForText("尚未取得 Connect 报告。若需登录或授权，请点右上角「网页同步」。")
+        assertEquals(3, passiveReads.get())
+        assertEquals(3, visibleReads.get())
+    }
+
+    @Test
     fun replyTraceReportsTheProfileOfTheDispatchedViewAfterReplacement() {
         org.junit.Assume.assumeTrue(MainActivity.isMultiProfileSupported())
         val instrumentation = InstrumentationRegistry.getInstrumentation()
@@ -398,7 +484,13 @@ class CloudflareShieldSimulationInstrumentedTest {
 
 
     @Test
-    fun browserOtpWaitsForUserInOneVisibleWindow() {
+    fun browserOtpWaitsForUserInOneVisibleWindow() = confirmVisibleOtp(qr = false)
+
+    @Test
+    fun qrLoginRevokesOnlyItsKeyAfterVisibleConfirmation() = confirmVisibleOtp(qr = true)
+
+    private fun confirmVisibleOtp(qr: Boolean) {
+        val revocations = CopyOnWriteArrayList<String?>()
         val documentLoads = java.util.concurrent.atomic.AtomicInteger()
         val backgroundOtp = java.util.concurrent.atomic.AtomicInteger()
         MainActivity.webViewTestInterceptor = MainActivity.WebViewTestInterceptor { role, req ->
@@ -411,6 +503,10 @@ class CloudflareShieldSimulationInstrumentedTest {
                 }
                 role == MainActivity.WebViewHostRole.INTERACTIVE_MODAL && req.url.path == "/confirmed" ->
                     htmlResp(200, "OK", """<script>document.cookie="_t=fixture_login; Path=/; Secure"</script><script id="data-preloaded" type="application/json">{"currentUser":{"id":81,"username":"window_user"}}</script>""")
+                req.url.path == "/user-api-key/revoke.json" && req.method == "POST" -> {
+                    revocations.add(req.requestHeaders.entries.find { it.key.equals("User-Api-Key", true) }?.value)
+                    jsonResp(200, "OK", "{}")
+                }
                 req.url.path == "/session/csrf.json" -> jsonResp(200, "OK", """{"csrf":"fixture"}""")
                 req.isForMainFrame -> bridgeBootstrap200Resp()
                 else -> jsonResp(200, "OK", "{}")
@@ -418,8 +514,14 @@ class CloudflareShieldSimulationInstrumentedTest {
         }
         launchAndWaitReady()
         scenario!!.onActivity { UserApiKeyAuthManager.logout() }
-        scenario!!.onActivity { UserApiKeyAuthManager.acceptExternalOtpLogin("fixture") }
+        scenario!!.onActivity {
+            if (qr) QrLoginManager.acceptScannedQrPayload(QrLoginManager.encodePayload("fixture-key", "fixture", "window_user")).getOrThrow()
+            else UserApiKeyAuthManager.acceptExternalOtpLogin("fixture")
+        }
         composeRule.waitUntil(15_000) { documentLoads.get() == 1 }
+        if (qr) scenario!!.onActivity {
+            QrLoginManager.acceptScannedQrPayload(QrLoginManager.encodePayload("fixture-key", "fixture", "window_user")).getOrThrow()
+        }
         composeRule.waitUntil(15_000) {
             var found = false
             scenario!!.onActivity { activity ->
@@ -439,8 +541,48 @@ class CloudflareShieldSimulationInstrumentedTest {
         }
         composeRule.onNodeWithText("发现").performTouchInput { click() }
         composeRule.onNodeWithTag("discover_hot_topics_section").assertExists()
+        if (qr) composeRule.waitUntil(10_000) { revocations.isNotEmpty() }
+        assertEquals(if (qr) listOf("fixture-key") else emptyList<String>(), revocations.toList())
         assertEquals(1, documentLoads.get())
         assertEquals(0, backgroundOtp.get())
+    }
+
+    @Test
+    fun addingFromBrowserKeepsCurrentAccountUntilAuthorizationAndRestoresItOnCancel() {
+        seedLoggedInPrefsAndCookies()
+        val opened = AtomicBoolean()
+        val confirmation = AtomicBoolean()
+        MainActivity.webViewTestInterceptor = MainActivity.WebViewTestInterceptor { role, req ->
+            when {
+                req.url.host != "linux.do" -> empty204()
+                role == MainActivity.WebViewHostRole.INTERACTIVE_MODAL && req.isForMainFrame -> {
+                    if (req.url.path == "/session/otp/second") confirmation.set(true)
+                    htmlResp(200, "OK", "<p>等待确认</p>")
+                }
+                req.isForMainFrame -> bridgeBootstrap200Resp()
+                else -> jsonResp(200, "OK", "{}")
+            }
+        }
+        launchAndWaitReady()
+        scenario!!.onActivity { UserApiKeyAuthManager.openAuthTabLauncher = { opened.set(true) } }
+        composeRule.onNodeWithText("我的").performTouchInput { click() }
+        composeRule.onAllNodes(hasScrollToNodeAction()).onLast().performScrollToNode(hasText("账号管理"))
+        composeRule.onNodeWithText("账号管理").performClick()
+        composeRule.onNodeWithText("添加账号").performClick()
+        composeRule.onNodeWithText("浏览器授权").performClick()
+        composeRule.waitUntil(10_000) { opened.get() }
+        assertEquals("jedilus", UserApiKeyAuthManager.currentUser?.username)
+        assertFalse(SavedAccounts.adding)
+        assertFalse(confirmation.get())
+        scenario!!.onActivity { UserApiKeyAuthManager.acceptExternalOtpLogin("second") }
+        composeRule.waitUntil(15_000) { confirmation.get() }
+        assertTrue(SavedAccounts.adding)
+        composeRule.onNodeWithText("关闭").performClick()
+        composeRule.waitUntil(15_000) { !SavedAccounts.adding && UserApiKeyAuthManager.currentUser?.username == "jedilus" }
+        scenario!!.onActivity {
+            val cookies = MainActivity.currentWebViewCookieManager().getCookie("https://linux.do").orEmpty()
+            assertTrue("_t=sim_session_t_token" in cookies)
+        }
     }
 
     @Test

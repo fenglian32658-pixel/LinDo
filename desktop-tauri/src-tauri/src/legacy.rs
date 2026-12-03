@@ -128,6 +128,9 @@ pub struct LocalDraftRecord {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistedState {
+    // A crash before identity confirmation must restore the last committed account on startup.
+    #[serde(default)]
+    pub account_change_pending: bool,
     pub current_user: Option<UserProfile>,
     #[serde(default)]
     pub raw_cookies: String,

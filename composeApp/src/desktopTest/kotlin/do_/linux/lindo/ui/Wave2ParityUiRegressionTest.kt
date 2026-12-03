@@ -429,6 +429,44 @@ class Wave2ParityUiRegressionTest {
         }
 
     @Test
+    fun visibleMiddleGapLoadsInPagesAndRetriesOnlyOnTap() = runDesktopComposeUiTest(width = 440, height = 920) {
+        val batches = CopyOnWriteArrayList<List<Int>>()
+        UserApiKeyAuthManager.requireBrowserTransportOnly = true
+        UserApiKeyAuthManager.webViewHttpExecutor = { url, _, _, _ ->
+            if ("/t/875/posts.json" in url) {
+                val ids = url.substringAfter('?').split('&').map { it.substringAfter('=').toInt() }
+                batches.add(ids)
+                if (batches.size == 1) 200 to """{"post_stream":{}}"""
+                else {
+                    val rows = ids.filter { it != 3 }.joinToString(",") { id ->
+                        """{"id":$id,"post_number":$id,"username":"alice","cooked":"<p>第 $id 楼</p>"}"""
+                    }
+                    200 to """{"post_stream":{"posts":[$rows]}}"""
+                }
+            } else 200 to "{}"
+        }
+        val op = TopicUser(10, "alice", "Alice")
+        val summary = TopicSummary(id = 875, title = "中间楼层分页", slug = "gap", postsCount = 60, views = 1, originalPoster = op)
+        val first = PostItemModel(id = 1, topicId = 875, postNumber = 1, userId = 10, username = "alice", cookedHtml = "<p>主楼</p>")
+        var detail by mutableStateOf(TopicDetailModel(id = 875, title = summary.title, categoryName = "测试", postsCount = 60, views = 1,
+            posts = listOf(first, first.copy(id = 60, postNumber = 60)), streamIds = (1..60).toList()))
+        setContent {
+            TestTheme {
+                CommunityTopicReaderPane(summary = summary, detail = detail, isLoading = false, enableAnimations = false,
+                    isAuthorized = false, showBackButton = true, onBack = {}, onUnavailable = {}, onRefresh = {},
+                    onDetailUpdated = { detail = it }, onInspectBadge = {}, onInspectUser = {}, onSelectTag = {}, onRequestLogin = {})
+            }
+        }
+        waitForText("点击重试", substring = true)
+        assertEquals(listOf((2..21).toList()), batches.toList())
+        edt { onNodeWithText("点击重试", substring = true).performClick() }
+        waitUntil(timeoutMillis = 5_000) { detail.posts.size == 21 }
+        assertEquals(listOf((2..21).toList(), (2..21).toList()), batches.toList())
+        assertTrue(3 !in detail.streamIds)
+        assertEquals(60, detail.posts.last().postNumber)
+    }
+
+    @Test
     fun p1_18_remoteRepliesParentAutoFetchRevisionBadgeAndPollProgressBars() =
         runDesktopComposeUiTest(width = 440, height = 920) {
             UserApiKeyAuthManager.requireBrowserTransportOnly = true
@@ -577,8 +615,7 @@ class Wave2ParityUiRegressionTest {
             waitForText("这是自动补拉的一楼完整原帖正文内容", substring = true)
             edt { onNodeWithTag("reply_parent_expand_toggle").assertDoesNotExist() }
 
-            // 2. Remote child replies toggle fetches /posts/7002/replies.json AND already-liked child reply can unlike (3 -> 2)
-            edt { onNodeWithTag("post_child_replies_toggle_2").performClick() }
+            // 2. Remote child replies load on display; an already-liked child reply can unlike (3 -> 2).
             waitForText("这是远程拉取的子回复文本", substring = true)
             waitForTag("child_reply_like_btn_7003")
             edt {

@@ -140,7 +140,7 @@ private fun normalizeGuestAuthMessage(serverMsg: String?): String? {
     return if (isGenericDiscourseDenial) LinDoNetworkCopy.GUEST_CONTENT_LOGIN_REQUIRED.text else trimmed
 }
 
-internal fun readApiObject(response: Pair<Int, String>?): JsonObject {
+internal fun checkedApiBody(response: Pair<Int, String>?): String {
     if (response == null || response.first == 0) throw ApiReadException(ApiFailureKind.Connection)
     val (status, rawBody) = response
     val body = rawBody.removePrefix(CF_MITIGATED_CHALLENGE_PREFIX)
@@ -187,6 +187,11 @@ internal fun readApiObject(response: Pair<Int, String>?): JsonObject {
     if (looksLikeCloudflareChallenge(rawBody)) {
         throw ApiReadException(ApiFailureKind.Verification)
     }
+    return body
+}
+
+internal fun readApiObject(response: Pair<Int, String>?): JsonObject {
+    val body = checkedApiBody(response)
     try {
         val root = Json.parseToJsonElement(body) as? JsonObject ?: throw ApiReadException(ApiFailureKind.InvalidPayload)
         if ((root["errors"] as? JsonArray)?.isNotEmpty() == true ||

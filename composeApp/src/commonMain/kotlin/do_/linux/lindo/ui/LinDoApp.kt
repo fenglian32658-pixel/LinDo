@@ -1,6 +1,7 @@
 package do_.linux.lindo.ui
 
 import do_.linux.lindo.core.update.AppUpdateManager
+import do_.linux.lindo.core.network.QrLoginManager
 import do_.linux.lindo.core.network.ForumConnectionStage
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -133,6 +134,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -2082,7 +2084,10 @@ internal fun LinDoApp(
             openingVerifyModal = false
         }
     }
+    var windowOtp by remember { mutableStateOf<String?>(null) }
     fun openEmbeddedPage(url: String) {
+        QrLoginManager.dismiss(windowOtp)
+        windowOtp = null
         networkOpenedPageGeneration = null
         embeddedPageGeneration++
         activeWebLoginUrl = url
@@ -2209,8 +2214,14 @@ internal fun LinDoApp(
         showSiteVerifySheet = false
         showAuthSheet = false
         authStatusHint = null
-        val url = UserApiKeyAuthManager.startBrowserOneClickAuth()
-        if (UserApiKeyAuthManager.openExternalUrlLauncher == null && hasEmbeddedWebLogin) openWebPage(url)
+        try {
+            val url = UserApiKeyAuthManager.startBrowserOneClickAuth()
+            if (UserApiKeyAuthManager.openAuthTabLauncher == null &&
+                UserApiKeyAuthManager.openExternalUrlLauncher == null && hasEmbeddedWebLogin) openWebPage(url)
+        } catch (_: Exception) {
+            authStatusHint = "无法打开系统浏览器，请检查默认浏览器设置或使用站内登录。"
+            showAuthSheet = true
+        }
     }
 
     fun triggerPrimaryLogin() {
@@ -2261,7 +2272,7 @@ internal fun LinDoApp(
     fun addAccount(browser: Boolean = false) {
         scope.launch {
             try {
-                if (!SavedAccounts.adding) SavedAccounts.beginAdd()
+                if (!browser && !SavedAccounts.adding) SavedAccounts.beginAdd()
                 if (browser) triggerBrowserOneClickLogin() else triggerPrimaryLogin()
             } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
             catch (_: Exception) { authStatusHint = "暂时无法添加账号，请重试"; showAuthSheet = true }
@@ -3082,12 +3093,14 @@ internal fun LinDoApp(
             otpExchangeInProgress = true
             try {
                 val platformOwnsVerification = UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit
+                if (UserApiKeyAuthManager.isAuthorized() && !SavedAccounts.adding) SavedAccounts.beginAdd()
                 if (otp.isNotBlank() && hasEmbeddedWebLogin && platformOwnsVerification) {
-                    UserApiKeyAuthManager.onPrepareFreshAuthExchange?.invoke()
+                    if (!SavedAccounts.adding) UserApiKeyAuthManager.onPrepareFreshAuthExchange?.invoke()
                     showAuthSheet = false
                     authStatusHint = null
                     val segment = java.net.URLEncoder.encode(otp, "UTF-8").replace("+", "%20")
                     openWebPage("https://linux.do/session/otp/$segment")
+                    windowOtp = otp
                     LinDoDiagnosticLogger.info(DiagnosticCategory.AUTH, "BrowserAuth", "已打开站点的一次性授权确认页")
                     return@collect
                 }
@@ -3153,6 +3166,7 @@ internal fun LinDoApp(
                     showAuthSheet = true
                 } else if (needsLoginVerification && hasEmbeddedWebLogin && !verifyAttemptedAndFailed && verifyHandler == null && !LinuxDoRepository.isRateLimitedNow()) {
                     openWebPage("https://linux.do/session/otp/$otp")
+                    windowOtp = otp
                 } else {
                     if (SavedAccounts.adding) runCatching { SavedAccounts.cancelAdd() }
                     authStatusHint = when {
@@ -3162,7 +3176,14 @@ internal fun LinDoApp(
                     }
                     showAuthSheet = true
                 }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                if (SavedAccounts.adding) runCatching { SavedAccounts.cancelAdd() }
+                authStatusHint = "无法准备登录会话，请重新授权。"
+                showAuthSheet = true
             } finally {
+                if (windowOtp != otp) QrLoginManager.dismiss(otp)
                 otpExchangeInProgress = false
             }
         }
@@ -3387,6 +3408,8 @@ internal fun LinDoApp(
     fun closeWebPage() {
         val closedUrl = activeWebLoginUrl
 
+        QrLoginManager.dismiss(windowOtp)
+        windowOtp = null
         val wasEditingProfile = closedUrl?.endsWith("/preferences/profile") == true
         val wasLinuxDoPage = closedUrl != null && (
             closedUrl.startsWith("https://linux.do") || closedUrl.contains(".linux.do")
@@ -3662,6 +3685,10 @@ internal fun LinDoApp(
                 inspectedUsername = uname
                 return
             }
+        }
+        if (Regex("""^https?://connect\.linux\.do/?$""", RegexOption.IGNORE_CASE).matches(trimmed)) {
+            if (isAuthorized) showConnectSheet = true else requestGuestLogin(GuestGateScenario.CONNECT)
+            return
         }
         if (Regex("""^https?://connect\.linux\.do(?:/.*)?$""", RegexOption.IGNORE_CASE).matches(trimmed)) {
             openWebPage(trimmed)
@@ -5505,14 +5532,9 @@ internal fun LinDoApp(
                         onAddAccount = { addAccount() },
                         onSelectAccount = ::selectSavedAccount,
                         onScanQrLogin = {
-                            scope.launch {
-                                if (isAuthorized && !SavedAccounts.adding) {
-                                    runCatching { SavedAccounts.beginAdd() }
-                                }
-                                showAuthSheet = false
-                                authStatusHint = null
-                                qrLoginSheetMode = QrLoginMode.REDEEM
-                            }
+                            showAuthSheet = false
+                            authStatusHint = null
+                            qrLoginSheetMode = QrLoginMode.REDEEM
                         },
                         onGenerateQrLogin = {
                             showAuthSheet = false
@@ -5596,11 +5618,6 @@ internal fun LinDoApp(
                         avatarTemplate = fullUserProfile?.avatarTemplate ?: currentUser?.avatarTemplate,
                         animatedAvatar = fullUserProfile?.animatedAvatar ?: currentUser?.animatedAvatar,
                         initialMode = initialQrMode,
-                        onBeforeRedeem = {
-                            if (isAuthorized && !SavedAccounts.adding) {
-                                runCatching { SavedAccounts.beginAdd() }
-                            }
-                        },
                         onDismiss = {
                             qrLoginSheetMode = null
                             if (SavedAccounts.adding) {
@@ -5658,6 +5675,8 @@ internal fun LinDoApp(
                                     }
                                     finishVerifyWaiters(VerificationDialogResult.Passed)
                                     if (completingLogin && UserApiKeyAuthManager.isAuthorized()) {
+                                        windowOtp?.let(LinuxDoRepository::completeQrLogin)
+                                        windowOtp = null
                                         currentTab = MainTab.HOME
                                         LinDoDiagnosticLogger.info(DiagnosticCategory.AUTH, "WebLogin", "已关闭登录页并返回首页")
                                         mobileShowingDetail = false
@@ -9061,6 +9080,11 @@ internal fun CommunityTopicReaderPane(
     var isLoadingMorePosts by remember(summary.id) { mutableStateOf(false) }
     var loadingEarlierPosts by remember(summary.id) { mutableStateOf(false) }
     var isLoadingGapPosts by remember(summary.id) { mutableStateOf(false) }
+    val readerWindow = remember(summary.id, filterMode) { Any() }
+    val currentReaderWindow by rememberUpdatedState(readerWindow)
+    var appliedGapBatch by remember(readerWindow, detail?.posts, detail?.streamIds) { mutableStateOf<List<Int>?>(null) }
+    val failedGaps = remember(readerWindow) { mutableStateMapOf<Int, String>() }
+    val inlineReplyCache = remember(summary.id) { mutableStateMapOf<Int, InlineReplyResult>() }
     var isRefreshingTail by remember(summary.id) { mutableStateOf(false) }
     var tailRefreshFeedback by remember(summary.id) { mutableStateOf<String?>(null) }
     LaunchedEffect(tailRefreshFeedback) {
@@ -9520,27 +9544,32 @@ internal fun CommunityTopicReaderPane(
         }
     }
 
-    fun loadMiddleGapBatch(gapIds: List<Int>, batchSize: Int = 20) {
-        val currentDetail = detail ?: return
-        if (changingReaderFilter || isLoadingMorePosts || isLoadingGapPosts || gapIds.isEmpty()) return
+    fun loadMiddleGapBatch(gapIds: List<Int>, fromBelow: Boolean, retry: Boolean) {
+        val current = detail ?: return
+        if (changingReaderFilter || filterMode != TopicRepliesFilterMode.ALL ||
+            isLoadingMorePosts || isLoadingGapPosts || gapIds.isEmpty()) return
+        if (!retry && failedGaps.containsKey(gapIds.first())) return
+        val batch = if (fromBelow) gapIds.takeLast(20) else gapIds.take(20)
+        if (batch == appliedGapBatch) return
+        isLoadingGapPosts = true
+        failedGaps.remove(gapIds.first())
         scope.launch {
-            isLoadingGapPosts = true
             try {
-                val batchIds = gapIds.take(batchSize)
-                val knownAuthorBadges = currentDetail.posts.associate { it.userId to it.authorBadges }
-                val morePosts = LinuxDoRepository.fetchMoreTopicPosts(summary.id, batchIds, knownAuthorBadges)
-                val missingIds = batchIds.toSet() - morePosts.map { it.id }.toSet()
-                latestDetail?.let { cur ->
-                    val merged = if (morePosts.isNotEmpty()) mergeTopicPosts(cur.posts, morePosts) else cur.posts
-                    val prunedStream = if (missingIds.isEmpty()) cur.streamIds else cur.streamIds.filterNot { it in missingIds }
-                    if (morePosts.isNotEmpty() || missingIds.isNotEmpty()) {
-                        onDetailUpdated(cur.copy(posts = merged, streamIds = prunedStream))
-                    }
-                }
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (_: Throwable) {
-                // Keep gap bar clickable for retry
+                val badges = current.posts.associate { it.userId to it.authorBadges }
+                val more = LinuxDoRepository.fetchMoreTopicPosts(current.id, batch, badges)
+                val latest = latestDetail ?: return@launch
+                if (readerWindow !== currentReaderWindow || latest.id != current.id) return@launch
+                val missing = batch.toSet() - more.map { it.id }.toSet() - latest.posts.map { it.id }.toSet()
+                // The prior lazy-list item may run once more before its parent publishes the merged detail.
+                appliedGapBatch = batch
+                onDetailUpdated(latest.copy(
+                    posts = mergeTopicPosts(latest.posts, more),
+                    streamIds = if (missing.isEmpty()) latest.streamIds else latest.streamIds.filterNot { it in missing }
+                ))
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                failedGaps[gapIds.first()] = error.message ?: LinDoReaderCopy.FLOOR_LOAD_FAILED.text
             } finally {
                 isLoadingGapPosts = false
             }
@@ -10826,42 +10855,6 @@ internal fun CommunityTopicReaderPane(
                 posts, key = { _, it -> it.id },
                 contentType = { _, post -> if (post.postNumber == 1) "original-post" else "reply" }
             ) { index, post ->
-                val gapIds = if (index > 0) {
-                    middleGapStreamIdsBetween(streamIds, posts[index - 1].id, post.id, loadedIds)
-                } else emptyList()
-                if (gapIds.isNotEmpty()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(palette.subtleSurface.copy(alpha = 0.65f))
-                            .clickable(enabled = !isLoadingGapPosts && !changingReaderFilter) {
-                                loadMiddleGapBatch(gapIds)
-                            }
-                            .padding(horizontal = 16.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.Center,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(
-                            imageVector = LinDoIcons.ChevronDown,
-                            contentDescription = null,
-                            modifier = Modifier.size(14.dp),
-                            tint = palette.activeChipText
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = if (isLoadingGapPosts) {
-                                LinDoReaderCopy.EXPANDING_MIDDLE_FLOORS.text
-                            } else {
-                                LinDoReaderCopy.EXPAND_MIDDLE_GAP_COUNT.format(gapIds.size)
-                            },
-                            fontSize = 12.2.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = palette.activeChipText
-                        )
-                    }
-                    HorizontalDivider(thickness = 0.5.dp, color = palette.hairline)
-                }
-
                 val repliedPost = postsByNumber[post.replyToPostNumber]
                 val childReplies = repliesByParent[post.postNumber].orEmpty()
                 val isFloorUnread = rememberFloorUnread(summary.id, post, isAuthorized)
@@ -10875,6 +10868,8 @@ internal fun CommunityTopicReaderPane(
                     post = post,
                     repliedPost = repliedPost,
                     childReplies = childReplies,
+                    includeRemoteReplies = filterMode == TopicRepliesFilterMode.ALL && !changingReaderFilter,
+                    inlineReplyCache = inlineReplyCache,
                     isTopicArchived = detail?.archived == true,
                     isUnread = isFloorUnread,
                     isJumpTarget = post.postNumber == highlightedFloor,
@@ -11105,6 +11100,45 @@ internal fun CommunityTopicReaderPane(
                     HorizontalDivider(thickness = 0.5.dp, color = palette.hairline)
                 } else if (post.postNumber == 1) {
                     HorizontalDivider(thickness = 0.5.dp, color = palette.hairline)
+                }
+
+                val nextPost = posts.getOrNull(index + 1)
+                val gapIds = remember(streamIds, loadedIds, post.id, nextPost?.id, changingReaderFilter, filterMode) {
+                    if (nextPost != null && !changingReaderFilter && filterMode == TopicRepliesFilterMode.ALL) {
+                        middleGapStreamIdsBetween(streamIds, post.id, nextPost.id, loadedIds)
+                    } else emptyList()
+                }
+                if (gapIds.isNotEmpty()) {
+                    val failure = failedGaps[gapIds.first()]
+                    val margin = with(LocalDensity.current) { 160.dp.roundToPx() }
+                    val nearGap by remember(readerListState, post.id, margin) {
+                        derivedStateOf {
+                            val layout = readerListState.layoutInfo
+                            val item = layout.visibleItemsInfo.firstOrNull { it.key == post.id }
+                            item != null && item.offset + item.size in
+                                (layout.viewportStartOffset - margin)..(layout.viewportEndOffset + margin)
+                        }
+                    }
+                    fun requestGap(retry: Boolean = false) {
+                        val layout = readerListState.layoutInfo
+                        val item = layout.visibleItemsInfo.firstOrNull { it.key == post.id }
+                        val fromBelow = item != null && item.offset + item.size <= layout.viewportStartOffset + margin
+                        loadMiddleGapBatch(gapIds, fromBelow, retry)
+                    }
+                    LaunchedEffect(nearGap, gapIds.first(), gapIds.last(), failure, isLoadingMorePosts, isLoadingGapPosts) {
+                        if (nearGap && failure == null) requestGap()
+                    }
+                    Box(
+                        modifier = Modifier.fillMaxWidth().then(
+                            if (failure != null) Modifier.clickable { requestGap(retry = true) } else Modifier
+                        ).padding(vertical = 6.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = if (failure == null) "正在加载中间楼层…" else "$failure · 点击重试",
+                            fontSize = 12.sp, color = palette.inkSecondary
+                        )
+                    }
                 }
             }
 
@@ -12178,7 +12212,9 @@ internal fun CommunityPostFloor(
     post: PostItemModel,
     repliedPost: PostItemModel? = null,
     childReplies: List<PostItemModel> = emptyList(),
-    initiallyExpandInlineReplies: Boolean = false,
+    initiallyExpandInlineReplies: Boolean = true,
+    includeRemoteReplies: Boolean = true,
+    inlineReplyCache: MutableMap<Int, InlineReplyResult> = remember { mutableStateMapOf() },
     isTopicArchived: Boolean = false,
     isUnread: Boolean = false,
     isJumpTarget: Boolean = false,
@@ -12267,7 +12303,7 @@ internal fun CommunityPostFloor(
     var showReactionPopover by remember(post.id) { mutableStateOf(false) }
     var showBoostComposer by remember(post.id) { mutableStateOf(false) }
     var showFloorMoreMenu by remember(post.id) { mutableStateOf(false) }
-    var showInlineReplies by remember(post.id) { mutableStateOf(initiallyExpandInlineReplies) }
+    var showInlineReplies by rememberSaveable(post.id, initiallyExpandInlineReplies) { mutableStateOf(initiallyExpandInlineReplies) }
     var copiedFloorLink by remember(post.id) { mutableStateOf(false) }
 
     BackNavigationBridge.Handler(
@@ -13125,7 +13161,7 @@ internal fun CommunityPostFloor(
                     }
                 }
 
-                val effectiveChildReplyCount = maxOf(childReplies.size, post.replyCount)
+                val effectiveChildReplyCount = if (includeRemoteReplies) maxOf(childReplies.size, post.replyCount) else childReplies.size
                 if (effectiveChildReplyCount > 0) {
                     if (localReactions.isNotEmpty()) {
                         Text(
@@ -13566,6 +13602,8 @@ internal fun CommunityPostFloor(
             post = post,
             childReplies = childReplies,
             showInlineReplies = showInlineReplies,
+            cache = inlineReplyCache,
+            includeRemoteReplies = includeRemoteReplies,
             opUsername = opUsername,
             enableAnimations = enableAnimations,
             onJumpToFloorNumber = onJumpToFloorNumber,
@@ -16858,20 +16896,20 @@ internal fun ConnectTrustLevelSheet(
     var report by remember(activeUsername) { mutableStateOf<ConnectTrustLevelReport?>(initialCached) }
     var isLoading by remember(activeUsername) { mutableStateOf(initialCached == null) }
     var isRefreshing by remember(activeUsername) { mutableStateOf(false) }
-    suspend fun refresh(isManualRetry: Boolean = false) {
-        if (report == null) isLoading = true
+    var showingCached by remember(activeUsername) { mutableStateOf(initialCached != null) }
+    suspend fun refresh(openWebsite: Boolean = false) {
+        if (isRefreshing) return
         isRefreshing = true
+        if (report == null) isLoading = true
         try {
-            if (isManualRetry) {
-                LinuxDoRepository.prepareForManualRecovery()
-            }
-            val allowEscalation = isManualRetry || report?.isLiveConnectData != true
-            report = LinuxDoRepository.fetchConnectTrustLevelReport(
-                allowInteractiveEscalation = allowEscalation
-            )
+            val previous = do_.linux.lindo.core.connect.ConnectReportCache.get(activeUsername)
+            val updated = LinuxDoRepository.fetchConnectTrustLevelReport(allowInteractiveEscalation = openWebsite)
+            report = updated
+            showingCached = previous != null && updated === previous
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
         } catch (_: Exception) {
+            showingCached = report?.isLiveConnectData == true
         } finally {
             isLoading = false
             isRefreshing = false
@@ -16881,9 +16919,7 @@ internal fun ConnectTrustLevelSheet(
     LaunchedEffect(netRestoreVer) {
         if (netRestoreVer > 0 && netRestoreVer != lastHandledNetRestoreVer) {
             lastHandledNetRestoreVer = netRestoreVer
-            if (!isRefreshing && (report?.metrics.isNullOrEmpty() || report?.isLiveConnectData != true)) {
-                refresh(isManualRetry = true)
-            }
+            if (report?.isLiveConnectData != true) refresh()
         }
     }
 
@@ -16907,7 +16943,10 @@ internal fun ConnectTrustLevelSheet(
                             .background(palette.subtleSurface)
                             .border(0.6.dp, palette.hairline, RoundedCornerShape(999.dp))
                             .pointerHoverIcon(PointerIcon.Hand)
-                            .clickable(onClick = onOpenWebConnect)
+                            .clickable(enabled = UserApiKeyAuthManager.webViewConnectHtmlFetcher == null || !isRefreshing) {
+                                if (UserApiKeyAuthManager.webViewConnectHtmlFetcher != null) scope.launch { refresh(openWebsite = true) }
+                                else onOpenWebConnect()
+                            }
                             .padding(horizontal = 10.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp)
@@ -16919,7 +16958,7 @@ internal fun ConnectTrustLevelSheet(
                             tint = palette.inkSecondary
                         )
                         Text(
-                            text = "网页版 Connect",
+                            text = if (UserApiKeyAuthManager.webViewConnectHtmlFetcher != null) "网页同步" else "网页版 Connect",
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium,
                             color = palette.inkPrimary
@@ -16927,7 +16966,7 @@ internal fun ConnectTrustLevelSheet(
                     }
                     IconButton(
                         enabled = !isLoading && !isRefreshing,
-                        onClick = { scope.launch { refresh(isManualRetry = true) } }
+                        onClick = { scope.launch { refresh() } }
                     ) {
                         Icon(
                             imageVector = LinDoIcons.Refresh,
@@ -16957,10 +16996,12 @@ internal fun ConnectTrustLevelSheet(
             } else if (!isLoading && current?.metrics.isNullOrEmpty()) {
                 LinDoStatePanel(
                     LinDoMascotState.NetworkError,
-                    detail = LinDoMessagesCopy.CONNECT_STATS_UNAVAILABLE.text,
-                    onRetry = { scope.launch { refresh(isManualRetry = true) } }
+                    detail = if (UserApiKeyAuthManager.webViewConnectHtmlFetcher != null) "尚未取得 Connect 报告。若需登录或授权，请点右上角「网页同步」。"
+                        else LinDoMessagesCopy.CONNECT_STATS_UNAVAILABLE.text,
+                    onRetry = { scope.launch { refresh() } }
                 )
             } else if (current != null) {
+                if (showingCached) Text("显示上次同步的 Connect 报告", fontSize = 12.sp, color = palette.inkSecondary)
                 // 顶部摘要头卡
                 Column(
                     modifier = Modifier
@@ -17025,19 +17066,7 @@ internal fun ConnectTrustLevelSheet(
                 val rings = remember(current.metrics) { current.metrics.filter { it.kind == ConnectMetricKind.RING } }
                 val bars = remember(current.metrics) { current.metrics.filter { it.kind == ConnectMetricKind.BAR } }
                 val quotas = remember(current.metrics) { current.metrics.filter { it.kind == ConnectMetricKind.QUOTA } }
-                val parsedStatuses = remember(current.metrics) { current.metrics.filter { it.kind == ConnectMetricKind.STATUS } }
-                val effectiveStatuses = remember(parsedStatuses, rings, quotas, current.isLiveConnectData, current.isQualified) {
-                    if (parsedStatuses.isNotEmpty()) {
-                        parsedStatuses
-                    } else if (current.isLiveConnectData && current.isQualified && (rings.isNotEmpty() || quotas.isNotEmpty())) {
-                        listOf(
-                            ConnectMetricItem("被禁言", 0, 0, "0", "0", true, ConnectMetricKind.STATUS, "过去 6 个月"),
-                            ConnectMetricItem("被封禁", 0, 0, "0", "0", true, ConnectMetricKind.STATUS, "过去 6 个月")
-                        )
-                    } else {
-                        emptyList()
-                    }
-                }
+                val effectiveStatuses = remember(current.metrics) { current.metrics.filter { it.kind == ConnectMetricKind.STATUS } }
                 val isStructuredLive = current.isLiveConnectData &&
                     (rings.isNotEmpty() || bars.isNotEmpty() || quotas.isNotEmpty() || effectiveStatuses.isNotEmpty())
 

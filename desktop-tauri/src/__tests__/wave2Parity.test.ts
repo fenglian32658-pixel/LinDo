@@ -75,7 +75,7 @@ import {
   isValidSearchQuery,
 } from "../components/SecondaryScreens";
 import { HomeFeedPane } from "../components/HomeFeedPane";
-import { TopicReaderPane, computeMiddlePostGapIds } from "../components/TopicReaderPane";
+import { TopicReaderPane, middleGapsByNextPost } from "../components/TopicReaderPane";
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -227,6 +227,7 @@ beforeEach(() => {
 
 afterEach(() => {
   unmountActive();
+  vi.unstubAllGlobals();
 });
 
 describe("forum writing and reading", () => {
@@ -1224,10 +1225,20 @@ describe("P1-10: Search 1-char CJK, hot keywords, retryable pagination & Home ca
 });
 
 describe("P1-11: Reader archived reply lock & non-contiguous middle-gap floor loader", () => {
-  it("locks archived topic reply for regular users, unlocks for staff, and renders inline middle-gap expansion button", async () => {
-    expect(computeMiddlePostGapIds([10, 11, 12, 13, 14], 10, 14)).toEqual([11, 12, 13]);
-    expect(computeMiddlePostGapIds([10, 11, 12], 10, 11)).toEqual([]);
+  it("locks archived topic reply for regular users, unlocks for staff, and loads a visible middle gap without a click", async () => {
+    expect(middleGapsByNextPost([10, 11, 12, 13, 14], [makePost(10, 1), makePost(14, 5)], new Set([12])).get(14)).toEqual([11, 13]);
+    expect(middleGapsByNextPost([10, 11, 12], [makePost(10, 1), makePost(11, 2)], new Set()).size).toBe(0);
 
+    const intersections = new Map<Element, (visible: boolean) => void>();
+    vi.stubGlobal("IntersectionObserver", class {
+      private element?: Element;
+      constructor(private callback: (entries: {isIntersecting: boolean}[]) => void) {}
+      observe(el: Element) {
+        this.element = el;
+        intersections.set(el, visible => this.callback([{ isIntersecting: visible }]));
+      }
+      disconnect() { if (this.element) intersections.delete(this.element); }
+    });
     const summary = makeTopicSummary(900);
     const detail: TopicDetailModel = {
       id: 900,
@@ -1243,7 +1254,7 @@ describe("P1-11: Reader archived reply lock & non-contiguous middle-gap floor lo
       opUsername: "user1",
       hasSummary: false,
       streamIds: [10, 11, 12, 13, 14],
-      posts: [makePost(10, 1), makePost(14, 5)],
+      posts: [{ ...makePost(10, 1), replyCount: 1 }, { ...makePost(14, 5), replyToPostNumber: 1 }],
     };
 
     invokeMock.mockImplementation(async (cmd: string, args: any) => {
@@ -1293,13 +1304,19 @@ describe("P1-11: Reader archived reply lock & non-contiguous middle-gap floor lo
     expect(replyBtn).toBeTruthy();
     expect(replyBtn!.disabled).toBe(true);
 
-    // 2) Inline middle-gap button renders between post #1 (id 10) and post #5 (id 14)
-    const gapBtn = findButtonByText(el, "展开中间 3 条楼层");
-    expect(gapBtn).toBeTruthy();
-    await act(async () => {
-      gapBtn!.click();
-      await Promise.resolve();
-    });
+    // Local replies render immediately. Offscreen gaps make no request.
+    const toggle = findButtonByText(el, "1 条回复")!;
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    act(() => toggle.click());
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    act(() => toggle.click());
+    expect(invokeMock.mock.calls.some(([, args]) => args?.url?.includes("/posts/10/replies.json"))).toBe(false);
+    expect(intersections.size).toBe(1);
+    const visible = [...intersections.values()][0];
+    act(() => visible(false));
+    await flushPromises();
+    expect(onAppendPosts).not.toHaveBeenCalled();
+    act(() => { visible(true); visible(true); });
     await flushPromises();
     expect(onAppendPosts).toHaveBeenCalledTimes(1);
     expect(onAppendPosts.mock.calls[0][1]).toBe("after");

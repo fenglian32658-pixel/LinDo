@@ -2,20 +2,19 @@ import {readFileSync} from 'node:fs';
 import vm from 'node:vm';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-const kotlin=readFileSync(new URL('../composeApp/src/commonMain/kotlin/do_/linux/lindo/core/network/WebLoginSessionProbe.kt',import.meta.url),'utf8');
-const body=kotlin.split('= """')[1].split('""".trimIndent()')[0];
+const body=readFileSync(new URL('../composeApp/src/androidMain/assets/visible-login-session.js',import.meta.url),'utf8');
 const user={id:42,username:'reader',name:'Reader'};
 const flush=()=>new Promise(resolve=>setImmediate(resolve));
-function page({path='/',challenge=false,preload=null,response,legacyThrows=false,scriptPreload=false,readyState='complete',embeddedWidget=false}={}) {
+function page({path='/',challenge=false,preload=null,response,legacyThrows=false,scriptPreload=false,readyState='complete',embeddedWidget=false,csrf=true,forum=false}={}) {
  let now=0,calls=0;
  const context=vm.createContext({location:{origin:'https://linux.do',pathname:path},
-  document:{readyState,title:'LINUX DO',querySelector:s=>s.includes('csrf-token')?{content:'csrf'}:challenge || (embeddedWidget && s.includes('.cf-turnstile'))?{}:null,
+  document:{readyState,title:'LINUX DO',querySelector:s=>s.includes('csrf-token')?(csrf?{content:'csrf'}:null):s.includes('data-discourse-setup')?(forum?{}:null):challenge || (embeddedWidget && s.includes('.cf-turnstile'))?{}:null,
    getElementById:()=>preload?{textContent:scriptPreload?JSON.stringify({currentUser:preload}):'',dataset:scriptPreload?{}:{preloaded:JSON.stringify({currentUser:preload})}}:null},
   Date:{now:()=>now,parse:Date.parse},AbortController,setTimeout:()=>1,clearTimeout:()=>{},
   fetch:async()=>{calls++;return response?response(calls):{ok:true,status:200,headers:{get:()=>null},json:async()=>({current_user:user})};}});
  context.window=context;
  if(legacyThrows) context.Discourse={__container__:{lookup(){throw Error('legacy removed');}}};
- return {poll(owner='unchanged-cookie'){return JSON.parse(vm.runInContext(body.replace('${JsonPrimitive(sessionOwner)}',JSON.stringify(owner)),context));},
+ return {poll(owner='unchanged-cookie'){return JSON.parse(vm.runInContext(body+'('+JSON.stringify(owner)+')',context));},
   tick(ms){now+=ms;},get calls(){return calls;},context};
 }
 test('string and object preloads both complete immediately without requests',()=>{
@@ -64,4 +63,17 @@ test('session change discards an older pending user response',async()=>{
  p.poll('first');p.poll('second');await flush();
  finish({ok:true,status:200,headers:{get:()=>null},json:async()=>({current_user:user})});await flush();
  assert.equal(p.poll('second').user.username,'second');
+});
+
+test('a denied session lookup never repeats when the user keeps the window open',async()=>{
+ const p=page({response:()=>({ok:false,status:403,headers:{get:()=>null}})});
+ p.poll();await flush();p.tick(60000);
+ assert.equal(p.poll().state,'denied');assert.equal(p.calls,1);
+});
+
+test('a recognized forum document can confirm the user without a CSRF meta tag',async()=>{
+ const forumPage=page({csrf:false,forum:true});
+ forumPage.poll();await flush();
+ assert.equal(forumPage.poll().state,'ready');assert.equal(forumPage.calls,1);
+ const blank=page({csrf:false});assert.equal(blank.poll().state,'idle');assert.equal(blank.calls,0);
 });

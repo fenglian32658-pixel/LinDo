@@ -1024,8 +1024,19 @@ object UserApiKeyAuthManager {
      * 启动系统浏览器进行一键授权
      */
     fun startBrowserOneClickAuth(): String {
-        val (url, _) = generateAuthorizationUrl(scopes = "one_time_password")
-        (openAuthTabLauncher ?: openExternalUrlLauncher)?.invoke(url)
+        val (url, nonce) = generateAuthorizationUrl(scopes = "one_time_password")
+        try {
+            (openAuthTabLauncher ?: openExternalUrlLauncher)?.invoke(url)
+        } catch (e: Exception) {
+            if (pendingNonce == nonce) {
+                pendingPrivateKey = null
+                pendingNonce = null
+                pendingAuthCreatedAt = 0L
+                onPersistPendingKey?.invoke(null, null)
+            }
+            LinDoDiagnosticLogger.warn(DiagnosticCategory.AUTH, "BrowserAuth", "无法打开系统浏览器授权页")
+            throw e
+        }
         return url
     }
 
@@ -1049,7 +1060,8 @@ object UserApiKeyAuthManager {
     /**
      * 处理 `discourse://auth_redirect?payload=...&oneTimePassword=...` 深链回调，RSA/ECB/PKCS1Padding 解密
      */
-    fun handleAuthRedirectUri(uriString: String): Boolean {
+    @Synchronized
+    fun handleAuthRedirectUri(uriString: String, onInvalidOtp: (() -> Unit)? = null): Boolean {
         val privateKey = pendingPrivateKey ?: return false
         val expectedNonce = pendingNonce ?: return false
         if (System.currentTimeMillis() - pendingAuthCreatedAt !in 0..900_000L) return false
@@ -1069,22 +1081,25 @@ object UserApiKeyAuthManager {
             val encryptedOtp = (params["oneTimePassword"] ?: params["one_time_password"])?.takeIf { it.isNotBlank() }
             val otp = if (encryptedOtp != null) {
                 decryptRsaBase64(encryptedOtp, privateKey)?.trim()?.takeIf { it.isNotEmpty() }
-                    ?: if (key == null) return false else null
             } else {
                 obj["one_time_password"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
             }
-            if (key == null && otp.isNullOrBlank()) return false
             val keyHasApiRoutePermissions = pendingRequestedScopes
                 .split(',')
                 .map { it.trim().lowercase() }
                 .any { it == "read" || it == "write" }
+            if (otp.isNullOrBlank() && (key == null || !keyHasApiRoutePermissions)) {
+                LinDoDiagnosticLogger.warn(DiagnosticCategory.AUTH, "BrowserAuth", "授权回调缺少有效的一次性登录码")
+                onInvalidOtp?.invoke()
+                return false
+            }
             // Consume before notifying observers so a duplicate deep link cannot replay the grant.
             pendingPrivateKey = null
             pendingNonce = null
             pendingAuthCreatedAt = 0L
             pendingRequestedScopes = "one_time_password"
             onPersistPendingKey?.invoke(null, null)
-            if (key != null && (otp.isNullOrBlank() || keyHasApiRoutePermissions)) {
+            if (key != null && keyHasApiRoutePermissions) {
                 activeUserApiKey = key
             }
             if (!otp.isNullOrBlank()) pendingOtpToken = otp
@@ -3946,9 +3961,7 @@ object LinuxDoRepository {
                     onSessionAccepted?.invoke()
                     LinDoDiagnosticLogger.info(DiagnosticCategory.AUTH, "BrowserAuth", "OTP exchange accepted (HTTP ${otpRes.first})")
                     val finalized = verifyAndFinalizeOtpSession(previousT)
-                    QrLoginManager.consumePendingRevokeApiKey()?.let { qrKey ->
-                        launchDetachedDraftOp { revokeUserApiKeySilently(qrKey) }
-                    }
+                    if (finalized) completeQrLogin(otp)
                     return@withContext finalized
                 }
                 if (otpRes != null && looksLikeCloudflareChallenge(otpRes.second) &&
@@ -3967,9 +3980,7 @@ object LinuxDoRepository {
             if (exchangeOtpSessionCookies(otp, otpExchangeClient, onOtpRejected, onSiteChallenge)) {
                 onSessionAccepted?.invoke()
                 val finalized = verifyAndFinalizeOtpSession(previousT)
-                QrLoginManager.consumePendingRevokeApiKey()?.let { qrKey ->
-                    launchDetachedDraftOp { revokeUserApiKeySilently(qrKey) }
-                }
+                if (finalized) completeQrLogin(otp)
                 return@withContext finalized
             }
         } catch (ce: kotlinx.coroutines.CancellationException) {
@@ -8264,95 +8275,54 @@ object LinuxDoRepository {
         statusCode
     }
 
-    private val connectReportMutex = kotlinx.coroutines.sync.Mutex()
-    @Volatile
-    private var activeConnectReportDeferred: kotlinx.coroutines.CompletableDeferred<ConnectTrustLevelReport>? = null
+    private data class ConnectRequest(val generation: Long, val username: String?, val interactive: Boolean)
+    private val connectRequests = java.util.concurrent.ConcurrentHashMap<ConnectRequest, kotlinx.coroutines.CompletableDeferred<ConnectTrustLevelReport>>()
 
-    /**
-     * 获取 `connect.linux.do` 信任等级概览（优先通过顶层 WebView 导航跟随 SSO 获取实时 100 天滚动周期数据并按账号缓存）：
-     * 注意：在已挂载 WebView 的平台严禁通过 OkHttp 直连 `connect.linux.do` 发送 `cf_clearance`，防止跨 TLS 栈污染会话。
-     */
     suspend fun fetchConnectTrustLevelReport(
-        allowInteractiveEscalation: Boolean = true
+        allowInteractiveEscalation: Boolean = false
     ): ConnectTrustLevelReport = withContext(Dispatchers.IO) {
-        if (!UserApiKeyAuthManager.isAuthorized()) {
-            return@withContext ConnectStatsParser.buildSessionBaselineReport(
-                sessionTopicsEntered = ScreenTrackEngine.sessionTopicsEntered,
-                sessionPostsRead = ScreenTrackEngine.sessionPostsRead
-            )
-        }
-
-        activeConnectReportDeferred?.takeIf { it.isActive }?.let { inflight ->
-            return@withContext inflight.await()
-        }
-
-        connectReportMutex.withLock {
-            activeConnectReportDeferred?.takeIf { it.isActive }?.let { inflight ->
-                return@withLock inflight.await()
-            }
-            val deferred = kotlinx.coroutines.CompletableDeferred<ConnectTrustLevelReport>()
-            activeConnectReportDeferred = deferred
-            try {
-                val computed = fetchConnectTrustLevelReportInternal(allowInteractiveEscalation)
-                deferred.complete(computed)
-                computed
-            } catch (cancelled: CancellationException) {
-                deferred.cancel(cancelled)
-                throw cancelled
-            } catch (t: Throwable) {
-                deferred.completeExceptionally(t)
-                throw t
-            } finally {
-                if (activeConnectReportDeferred === deferred) {
-                    activeConnectReportDeferred = null
-                }
-            }
+        if (!UserApiKeyAuthManager.isAuthorized()) return@withContext ConnectStatsParser.buildSessionBaselineReport(0, 0)
+        val key = ConnectRequest(UserApiKeyAuthManager.sessionGeneration, UserApiKeyAuthManager.currentUser?.username, allowInteractiveEscalation)
+        val result = kotlinx.coroutines.CompletableDeferred<ConnectTrustLevelReport>()
+        connectRequests.putIfAbsent(key, result)?.let { return@withContext it.await() }
+        try {
+            val report = fetchConnectTrustLevelReportInternal(key)
+            if (UserApiKeyAuthManager.sessionGeneration != key.generation) throw CancellationException("Connect account changed")
+            result.complete(report)
+            report
+        } catch (error: Throwable) {
+            result.completeExceptionally(error)
+            throw error
+        } finally {
+            connectRequests.remove(key, result)
         }
     }
 
-    private suspend fun fetchConnectTrustLevelReportInternal(
-        allowInteractiveEscalation: Boolean
-    ): ConnectTrustLevelReport {
-        val startGen = UserApiKeyAuthManager.sessionGeneration
-        val initialUsername = UserApiKeyAuthManager.currentUser?.username?.trim().orEmpty()
-        var loadedProfile: UserFullProfileSummary? = null
-        var profileFetched = false
-
-        suspend fun resolveProfileOnce(): UserFullProfileSummary? {
-            if (!profileFetched) {
-                profileFetched = true
-                loadedProfile = try {
-                    fetchCurrentUserProfile() ?: UserApiKeyAuthManager.fullProfileCache
-                } catch (_: Throwable) {
-                    UserApiKeyAuthManager.fullProfileCache
-                }
-            }
-            return loadedProfile
-        }
+    private suspend fun fetchConnectTrustLevelReportInternal(request: ConnectRequest): ConnectTrustLevelReport {
+        val initialUsername = request.username?.trim().orEmpty()
 
         suspend fun parseAndCacheLiveHtml(html: String): ConnectTrustLevelReport? {
             if (html.isBlank() || looksLikeCloudflareChallenge(html)) return null
-            val baseline = if (html.contains("empty-state")) {
-                resolveProfileOnce()?.let { p ->
-                    do_.linux.lindo.core.connect.ConnectProfileBaselineSummary(
-                        trustLevel = p.trustLevel,
-                        daysVisited = p.daysVisited,
-                        topicsEntered = p.topicsEntered,
-                        postsReadCount = p.postsReadCount,
-                        postCount = p.postCount,
-                        likesGiven = p.likesGiven,
-                        likesReceived = p.likesReceived,
-                        timeReadSeconds = p.timeReadSeconds
-                    )
-                }
-            } else null
-            val parsed = ConnectStatsParser.parseConnectHtml(html, baseline) ?: return null
-            if (UserApiKeyAuthManager.sessionGeneration == startGen) {
-                val cacheUser = initialUsername.ifBlank {
-                    UserApiKeyAuthManager.currentUser?.username?.trim()
-                        ?: loadedProfile?.username?.trim()
-                }
-                do_.linux.lindo.core.connect.ConnectReportCache.put(cacheUser, parsed)
+            val parsed = ConnectStatsParser.parseConnectHtml(html) ?: run {
+                val level = ConnectStatsParser.promotionLevel(html) ?: return null
+                if (initialUsername.isBlank()) return null
+                val url = "https://linux.do/u/${encodeUrlSegment(initialUsername)}/summary.json"
+                val summary = readApiObject(executeHttp(url, preserveFailure = true))["user_summary"] as? JsonObject ?: return null
+                fun count(field: String) = (summary[field] as? JsonPrimitive)?.intOrNull?.takeIf { it >= 0 }
+                val baseline = do_.linux.lindo.core.connect.ConnectProfileBaselineSummary(
+                    trustLevel = level,
+                    daysVisited = count("days_visited") ?: return null,
+                    topicsEntered = count("topics_entered") ?: return null,
+                    postsReadCount = count("posts_read_count") ?: return null,
+                    postCount = count("post_count") ?: return null,
+                    likesGiven = count("likes_given") ?: return null,
+                    likesReceived = count("likes_received") ?: return null,
+                    timeReadSeconds = count("time_read") ?: return null
+                )
+                ConnectStatsParser.parseConnectHtml(html, baseline) ?: return null
+            }
+            if (UserApiKeyAuthManager.sessionGeneration == request.generation) {
+                do_.linux.lindo.core.connect.ConnectReportCache.put(initialUsername, parsed)
             }
             return parsed
         }
@@ -8361,7 +8331,7 @@ object LinuxDoRepository {
         val browserExec = UserApiKeyAuthManager.webViewHttpExecutor
         if (topLevelConnectFetcher != null) {
             try {
-                val html = topLevelConnectFetcher(allowInteractiveEscalation)
+                val html = topLevelConnectFetcher(request.interactive)
                 if (!html.isNullOrBlank()) {
                     parseAndCacheLiveHtml(html)?.let { return it }
                 }
@@ -8459,7 +8429,17 @@ object LinuxDoRepository {
             }
         }
 
-        val realProfile = resolveProfileOnce()
+        // The Connect document was unavailable or the user left the consent page.
+        // Community lifetime totals are a separate dataset from the Connect report.
+        if (topLevelConnectFetcher != null) return ConnectStatsParser.buildSessionBaselineReport(0, 0)
+
+        val realProfile = try {
+            fetchCurrentUserProfile() ?: UserApiKeyAuthManager.fullProfileCache
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            UserApiKeyAuthManager.fullProfileCache
+        }
         val effectiveUsername = knownUsername.ifBlank {
             realProfile?.username?.trim().orEmpty()
         }
@@ -9672,17 +9652,15 @@ object LinuxDoRepository {
             url = "https://linux.do/posts/$postId/replies.json",
             method = "GET",
             preserveFailure = true
-        ) ?: return@withContext emptyList()
-        if (res.first !in 200..299 || looksLikeCloudflareChallenge(res.second)) return@withContext emptyList()
-        runCatching {
-            val arr = json.parseToJsonElement(res.second.removePrefix(CF_MITIGATED_CHALLENGE_PREFIX)) as? JsonArray
-                ?: return@runCatching emptyList()
-            arr.mapIndexedNotNull { idx, elem ->
-                val obj = elem as? JsonObject ?: return@mapIndexedNotNull null
-                val resolvedTopicId = obj["topic_id"]?.jsonPrimitive?.intOrNull ?: topicId
-                parseSinglePostObject(obj, fallbackIdx = idx, topicId = resolvedTopicId)
-            }
-        }.getOrDefault(emptyList())
+        )
+        val body = checkedApiBody(res)
+        val arr = runCatching { json.parseToJsonElement(body) as? JsonArray }.getOrNull()
+            ?: throw ApiReadException(ApiFailureKind.InvalidPayload)
+        arr.mapIndexedNotNull { idx, elem ->
+            val obj = elem as? JsonObject ?: return@mapIndexedNotNull null
+            val resolvedTopicId = obj["topic_id"]?.jsonPrimitive?.intOrNull ?: topicId
+            parseSinglePostObject(obj, fallbackIdx = idx, topicId = resolvedTopicId)
+        }
     }
 
     /**
@@ -9880,6 +9858,11 @@ object LinuxDoRepository {
             preserveFailure = true
         )
         checkBooleanMutationResponse(res)
+    }
+
+    internal fun completeQrLogin(otp: String) {
+        val key = QrLoginManager.takeRevokeKey(otp) ?: return
+        launchDetachedDraftOp { revokeUserApiKeySilently(key) }
     }
 
     /**

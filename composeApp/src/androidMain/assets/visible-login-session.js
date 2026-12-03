@@ -1,12 +1,4 @@
-package do_.linux.lindo.core.network
-
-import kotlinx.serialization.json.JsonPrimitive
-
-/** Synchronous WebView result polling; asynchronous fetch results are kept in the page.
- * Never runs on login/challenge pages. At most two requests per document/session.
- */
-internal fun webLoginSessionProbeScript(sessionOwner: String): String = """
-(function() {
+(function(owner) {
     if (location.origin !== 'https://linux.do') return JSON.stringify({state:'idle'});
     var path = location.pathname || '';
     if (/^\/(login|user-api-key|session\/otp|session\/sso|auth)(\/|$)/.test(path))
@@ -17,7 +9,6 @@ internal fun webLoginSessionProbeScript(sessionOwner: String): String = """
         document.querySelector('#challenge-running, #challenge-stage, #challenge-form'))
         return JSON.stringify({state:'challenge'});
     if (document.readyState === 'loading') return JSON.stringify({state:'idle'});
-    var owner = ${JsonPrimitive(sessionOwner)};
     var csrfMeta = document.querySelector('meta[name="csrf-token"]');
     var csrf = csrfMeta ? csrfMeta.content : '';
     function valid(u) { return u && Number(u.id) > 0 && typeof u.username === 'string' && u.username.trim() && u.username !== 'linuxdo_user'; }
@@ -36,7 +27,8 @@ internal fun webLoginSessionProbeScript(sessionOwner: String): String = """
         var user = container && container.lookup('service:current-user');
         if (!user && window.Discourse && window.Discourse.User) user = window.Discourse.User.current();
         if (valid(user)) return ready({id:user.id, username:user.username, name:user.name,
-            avatar_template:user.avatar_template, animated_avatar:user.animated_avatar, title:user.title, trust_level:user.trust_level});
+            avatar_template:user.avatar_template, animated_avatar:user.animated_avatar, title:user.title, trust_level:user.trust_level,
+            can_use_templates:user.can_use_templates, admin:user.admin, moderator:user.moderator});
     } catch (_) {}
     var probe = window.__lindoLoginSessionProbe;
     if (!probe || probe.owner !== owner) {
@@ -44,8 +36,11 @@ internal fun webLoginSessionProbeScript(sessionOwner: String): String = """
         window.__lindoLoginSessionProbe = probe;
     }
     if (valid(probe.user)) return ready(probe.user);
-    if (probe.state === 'guest' || probe.state === 'challenge' || probe.state === 'error') return JSON.stringify(probe);
-    if (!csrf) return JSON.stringify({state:'idle'});
+    if (probe.state === 'denied' || probe.state === 'guest' || probe.state === 'challenge' || probe.state === 'error') return JSON.stringify(probe);
+    // A signed-in forum can bootstrap from JSON without a CSRF meta tag. This lookup is a GET.
+    if (document.querySelector('.page-not-found, .page-error') ||
+        (!csrf && !document.querySelector('#data-preloaded, [data-discourse-setup]')))
+        return JSON.stringify({state:'idle'});
     if (!probe.inFlight && Date.now() >= probe.nextAt && probe.attempts < 2) {
         probe.inFlight = true;
         probe.state = 'waiting';
@@ -56,6 +51,7 @@ internal fun webLoginSessionProbeScript(sessionOwner: String): String = """
             headers:{'Accept':'application/json','X-Requested-With':'XMLHttpRequest'}})
         .then(async function(response) {
             if (response.headers.get('cf-mitigated') === 'challenge') { probe.state='challenge'; return; }
+            if (response.status === 403) { probe.state='denied'; return; }
             if (response.status === 429) {
                 var retry = response.headers.get('Retry-After') || '';
                 var wait = retry.trim() && isFinite(Number(retry)) ? Number(retry)*1000 : Date.parse(retry)-Date.now();
@@ -76,5 +72,4 @@ internal fun webLoginSessionProbeScript(sessionOwner: String): String = """
         }).finally(function() { clearTimeout(timeout); probe.inFlight=false; });
     }
     return JSON.stringify(probe);
-})();
-""".trimIndent()
+})

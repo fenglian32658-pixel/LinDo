@@ -289,10 +289,16 @@ class Wave1ParityRegressionTest {
         """.trimIndent()
         kotlin.test.assertNull(ConnectStatsParser.parseConnectHtml(unauthedLoginHtml))
 
-        val probeJs = ConnectDomProbeContract.buildConnectProbeScript(allowClickLogin = true, allowClickApprove = true)
-        assertTrue(probeJs.contains(".card.empty-state"))
-        assertTrue(probeJs.contains("!loginEl && !loginForm"))
-        assertTrue(probeJs.contains("/oauth2/approve/"))
+        assertTrue(ConnectDomProbeContract.REPORT_SCRIPT.contains("location.origin"))
+        kotlin.test.assertNull(ConnectStatsParser.parseConnectHtml("""<div class="tl3-ring"><div class="tl3-ring-circle"></div><span class="tl3-ring-label">访问天数</span></div>"""))
+
+        val partiallyLoaded = """
+            <div class="tl3-bar-item"><span class="tl3-bar-label">点赞</span><span class="tl3-bar-nums">0 / 30</span></div>
+            <div class="tl3-bar-item"><span class="tl3-bar-label">获赞</span><span class="tl3-bar-nums">— / 20</span></div>
+        """.trimIndent()
+        val available = assertNotNull(ConnectStatsParser.parseConnectHtml(partiallyLoaded)).metrics.single()
+        assertEquals("点赞", available.label)
+        assertEquals(0, available.currentValue)
 
         // 2. `.tl3-veto-item` front/back flip-card compliance parsing
         val vetoHtml = """
@@ -327,6 +333,8 @@ class Wave1ParityRegressionTest {
               </div>
             </div>
         """.trimIndent()
+        kotlin.test.assertNull(ConnectStatsParser.parseConnectHtml(emptyStateHtml))
+        assertEquals(1, ConnectStatsParser.promotionLevel(emptyStateHtml))
         val lv1Summary = ConnectProfileBaselineSummary(
             trustLevel = 1,
             daysVisited = 16,

@@ -214,8 +214,8 @@ class Wave1ParityUiRegressionTest {
                 onNodeWithText("活跃程度").assertIsDisplayed()
                 onNodeWithText("互动参与").assertIsDisplayed()
                 onNodeWithText("合规记录").assertIsDisplayed()
-                onNodeWithTag("connect_compliance_card_被禁言").assertIsDisplayed()
-                onNodeWithTag("connect_compliance_card_被封禁").assertIsDisplayed()
+                onNodeWithTag("connect_compliance_card_被禁言").assertDoesNotExist()
+                onNodeWithTag("connect_compliance_card_被封禁").assertDoesNotExist()
                 onNodeWithTag("connect_open_web_btn").assertIsDisplayed().performClick()
             }
             assertTrue(webEscapeOpened, "Clicking 网页版 Connect must trigger Web escape hatch")

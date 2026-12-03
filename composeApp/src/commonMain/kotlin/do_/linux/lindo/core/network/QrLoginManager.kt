@@ -41,8 +41,8 @@ object QrLoginManager {
     const val CURRENT_VERSION: Int = 2
     const val QR_APPLICATION_NAME: String = "Lindo QR Login"
 
-    @Volatile
-    private var pendingRevokeApiKey: String? = null
+    private var lastCompletedOtp: String? = null
+    private var pendingGrant: QrLoginPayload? = null
     private val revokeLock = Any()
 
     fun encodePayload(
@@ -124,7 +124,10 @@ object QrLoginManager {
             is QrParseResult.Invalid -> Result.failure(IllegalArgumentException(parsed.message))
             is QrParseResult.Valid -> {
                 synchronized(revokeLock) {
-                    pendingRevokeApiKey = parsed.payload.apiKey
+                    if (pendingGrant?.otp == parsed.payload.otp || lastCompletedOtp == parsed.payload.otp) {
+                        return Result.success(parsed.payload)
+                    }
+                    pendingGrant = parsed.payload
                 }
                 LinDoDiagnosticLogger.info(
                     DiagnosticCategory.AUTH,
@@ -137,15 +140,21 @@ object QrLoginManager {
         }
     }
 
-    fun consumePendingRevokeApiKey(): String? = synchronized(revokeLock) {
-        val key = pendingRevokeApiKey?.takeIf { it.isNotBlank() }
-        pendingRevokeApiKey = null
-        key
+    internal fun takeRevokeKey(otp: String): String? = synchronized(revokeLock) {
+        val grant = pendingGrant?.takeIf { it.otp == otp } ?: return@synchronized null
+        pendingGrant = null
+        lastCompletedOtp = grant.otp
+        grant.apiKey
+    }
+
+    internal fun dismiss(otp: String?) = synchronized(revokeLock) {
+        if (pendingGrant?.otp == otp) pendingGrant = null
     }
 
     internal fun resetForTest() {
         synchronized(revokeLock) {
-            pendingRevokeApiKey = null
+            lastCompletedOtp = null
+            pendingGrant = null
         }
     }
 

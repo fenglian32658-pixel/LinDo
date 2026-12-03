@@ -190,6 +190,7 @@ class TurnstileAndQrLoginTest {
 
         val acceptedPayload = QrLoginManager.acceptScannedQrPayload(qrUri).getOrThrow()
         assertEquals(issuedOtp, acceptedPayload.otp)
+        assertNull(QrLoginManager.takeRevokeKey("another-window"))
         assertTrue(LinuxDoRepository.redeemOtpSilently(acceptedPayload.otp))
 
         val revokeHeaders = withTimeout(5_000L) {
@@ -197,7 +198,7 @@ class TurnstileAndQrLoginTest {
         }
         assertEquals(tempApiKey, revokeHeaders["User-Api-Key"])
         assertEquals("true", revokeHeaders["Discourse-Background"])
-        assertNull(QrLoginManager.consumePendingRevokeApiKey())
+        assertNull(QrLoginManager.takeRevokeKey(issuedOtp))
     }
 
     @Test

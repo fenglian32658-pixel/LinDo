@@ -204,20 +204,88 @@ const BOOST_QUICK_PHRASES = [
   "🫡 瑞思拜",
 ];
 
-/**
- * Computes unloaded post stream IDs strictly between two consecutive rendered posts (`P1-11`),
- * enabling non-contiguous floor preservation and inline gap expansion.
- */
-export function computeMiddlePostGapIds(
-  streamIds: number[],
-  prevPostId: number,
-  nextPostId: number
-): number[] {
-  if (!streamIds || streamIds.length === 0) return [];
-  const prevIdx = streamIds.indexOf(prevPostId);
-  const nextIdx = streamIds.indexOf(nextPostId);
-  if (prevIdx < 0 || nextIdx <= prevIdx + 1) return [];
-  return streamIds.slice(prevIdx + 1, nextIdx);
+/** Missing IDs between loaded floors. Leading and trailing pages have their own loaders. */
+export function middleGapsByNextPost(stream: number[], posts: PostItemModel[], omitted: Set<number>) {
+  const positions = new Map(stream.map((id, index) => [id, index]));
+  const gaps = new Map<number, number[]>();
+  for (let i = 1; i < posts.length; i++) {
+    const before = positions.get(posts[i - 1].id);
+    const after = positions.get(posts[i].id);
+    if (before === undefined || after === undefined || after <= before + 1) continue;
+    const ids = stream.slice(before + 1, after).filter(id => !omitted.has(id));
+    if (ids.length) gaps.set(posts[i].id, ids);
+  }
+  return gaps;
+}
+
+function mergeInlineReplies(local: PostItemModel[], fetched?: PostItemModel[]): PostItemModel[] {
+  if (!fetched?.length) return local;
+  const byId = new Map(local.map(reply => [reply.id, reply]));
+  for (const reply of fetched) byId.set(reply.id, reply);
+  return [...byId.values()].sort((a, b) => a.postNumber - b.postNumber);
+}
+
+/** Load when this part of the reader reaches the viewport. A failed read waits for a user retry. */
+function LazyReaderLoad({ label, load }: {
+  label: string;
+  load: (element: HTMLElement, isCurrent: () => boolean) => Promise<void>;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  const latestLoad = useRef(load);
+  latestLoad.current = load;
+  const [state, setState] = useState<"waiting" | "loading" | "done" | "failed">("waiting");
+  const [error, setError] = useState("");
+  const [attempt, setAttempt] = useState(0);
+  useLayoutEffect(() => {
+    const element = ref.current;
+    if (!element) return;
+    const root = element.closest<HTMLElement>(".lindo-reader-scroll");
+    let current = true;
+    let started = false;
+    const start = () => {
+      if (!current || started) return;
+      started = true;
+      setState("loading");
+      void latestLoad.current(element, () => current).then(
+        () => { if (current) setState("done"); },
+        reason => {
+          if (!current) return;
+          setError(reason instanceof Error && reason.message ? reason.message : label + "加载失败");
+          setState("failed");
+        }
+      );
+    };
+    if (typeof IntersectionObserver !== "undefined") {
+      const observer = new IntersectionObserver(entries => {
+        if (entries.some(entry => entry.isIntersecting)) {
+          observer.disconnect();
+          start();
+        }
+      }, { root, rootMargin: "160px 0px" });
+      observer.observe(element);
+      return () => { current = false; observer.disconnect(); };
+    }
+    const check = () => {
+      if (!root || !root.clientHeight) return;
+      const bounds = root.getBoundingClientRect();
+      const row = element.getBoundingClientRect();
+      if (row.top < bounds.bottom + 160 && row.bottom > bounds.top - 160) start();
+    };
+    check();
+    root?.addEventListener("scroll", check, { passive: true });
+    window.addEventListener("resize", check);
+    return () => {
+      current = false;
+      root?.removeEventListener("scroll", check);
+      window.removeEventListener("resize", check);
+    };
+  }, [attempt, label]);
+  return (
+    <div ref={ref} className="min-h-px text-center text-[12px]" style={{ color: "var(--ink-secondary)" }}>
+      {state === "loading" && <span role="status">{label}加载中…</span>}
+      {state === "failed" && <button type="button" onClick={() => { setState("waiting"); setAttempt(n => n + 1); }}>{error} · 点击重试</button>}
+    </div>
+  );
 }
 
 function resolveReactionFallbackImg(
@@ -443,7 +511,20 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
   const [tailFeedback, setTailFeedback] = useState<string | null>(null);
   const tailFeedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [loadingEarlier, setLoadingEarlier] = useState(false);
-  const [loadingGapKey, setLoadingGapKey] = useState<string | null>(null);
+  const [unavailableGapPosts, setUnavailableGapPosts] = useState<Set<number>>(() => new Set());
+  const middleGaps = useMemo(() =>
+    detail && !onlyOpFilter && !summaryFilter && !isFilterSwitching
+      ? middleGapsByNextPost(detail.streamIds, detail.posts, unavailableGapPosts) : new Map<number, number[]>(),
+    [detail?.posts, detail?.streamIds, onlyOpFilter, summaryFilter, isFilterSwitching, unavailableGapPosts]);
+  const gapAnchor = useRef<{ topic: number; floor: number; top: number } | null>(null);
+  useLayoutEffect(() => {
+    const anchor = gapAnchor.current;
+    gapAnchor.current = null;
+    const root = scrollContainerRef.current;
+    if (!root || !anchor || detail?.id !== anchor.topic || onlyOpFilter || summaryFilter) return;
+    const row = root.querySelector<HTMLElement>(`[data-floor="${anchor.floor}"]`);
+    if (row) root.scrollTop += row.getBoundingClientRect().top - anchor.top;
+  }, [detail?.id, detail?.posts, onlyOpFilter, summaryFilter]);
   const [activeReactionPickerPostId, setActiveReactionPickerPostId] = useState<number | null>(null);
   const [reactionEmojiSearch, setReactionEmojiSearch] = useState("");
   const [activeFloorMorePostId, setActiveFloorMorePostId] = useState<number | null>(null);
@@ -486,7 +567,8 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
   const [pendingExternalLink, setPendingExternalLink] =
     useState<ExternalUrlAssessment | null>(null);
   const [expandedRepliesMap, setExpandedRepliesMap] = useState<Record<number, PostItemModel[]>>({});
-  const [loadingRepliesPostId, setLoadingRepliesPostId] = useState<number | null>(null);
+  const [replyExpansion, setReplyExpansion] = useState<Record<number, boolean>>({});
+  const [fetchedReplyCounts, setFetchedReplyCounts] = useState<Record<number, number>>({});
   const [resolvedParentMap, setResolvedParentMap] = useState<Record<number, PostItemModel>>({});
   const [loadingParentFloors, setLoadingParentFloors] = useState<Set<number>>(() => new Set());
   const [returnFloor, setReturnFloor] = useState<number | null>(null);
@@ -1113,6 +1195,9 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
     setActiveReactionPickerPostId(null);
     setActiveFloorMorePostId(null);
     setExpandedRepliesMap({});
+    setFetchedReplyCounts({});
+    setReplyExpansion({});
+    setUnavailableGapPosts(new Set());
     setExpandedLinkPostIds(new Set());
     setResolvedParentMap({});
     setLoadingParentFloors(new Set());
@@ -1644,64 +1729,6 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
       }
     } finally {
       setLoadingEarlier(false);
-    }
-  };
-
-  const handleLoadMiddleGap = async (gapKey: string, gapIds: number[]) => {
-    if (!detail || gapIds.length === 0 || loadingGapKey) return;
-    setLoadingGapKey(gapKey);
-    try {
-      const effLastRead = Math.max(detail.lastReadPostNumber ?? 0, confirmedReadFloor);
-      const loaded = await fetchPostsByIds(
-        detail.id,
-        gapIds.slice(0, 20),
-        knownAuthorBadges,
-        effLastRead > 0 ? effLastRead : detail.lastReadPostNumber
-      );
-      if (loaded.length > 0) {
-        onAppendPosts(loaded, "after");
-      }
-    } catch (e: any) {
-      setToastMsg(e?.message || "展开中间楼层失败，请重试");
-    } finally {
-      setLoadingGapKey(null);
-    }
-  };
-
-  const handleToggleInlineReplies = async (post: PostItemModel) => {
-    if (!summary) return;
-    if (expandedRepliesMap[post.id]) {
-      setExpandedRepliesMap((prev) => {
-        const next = { ...prev };
-        delete next[post.id];
-        return next;
-      });
-      return;
-    }
-    const localDirect = directChildRepliesByFloor.get(post.postNumber) ?? [];
-    if (localDirect.length > 0 && localDirect.length >= post.replyCount) {
-      setExpandedRepliesMap((prev) => ({ ...prev, [post.id]: localDirect }));
-      return;
-    }
-    if (localDirect.length > 0) {
-      setExpandedRepliesMap((prev) => ({ ...prev, [post.id]: localDirect }));
-    }
-    setLoadingRepliesPostId(post.id);
-    try {
-      const replies = await fetchPostReplies(post.id, summary.id);
-      const mergedMap = new Map<number, PostItemModel>();
-      for (const r of localDirect) mergedMap.set(r.id, r);
-      for (const r of replies) mergedMap.set(r.id, r);
-      const merged = Array.from(mergedMap.values()).sort(
-        (a, b) => a.postNumber - b.postNumber
-      );
-      setExpandedRepliesMap((prev) => ({ ...prev, [post.id]: merged }));
-    } catch (err: any) {
-      if (localDirect.length === 0) {
-        setToastMsg(err?.message || "加载回复列表失败");
-      }
-    } finally {
-      setLoadingRepliesPostId(null);
     }
   };
 
@@ -2482,37 +2509,29 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
             )}
 
             {detail?.posts.map((post, postIdx) => {
-              const prevPost = postIdx > 0 ? detail.posts[postIdx - 1] : null;
-              const middleGapIds =
-                prevPost && !onlyOpFilter && !summaryFilter
-                  ? computeMiddlePostGapIds(detail.streamIds, prevPost.id, post.id)
-                  : [];
-              const middleGapKey = prevPost ? `${prevPost.id}_${post.id}` : "";
+              const middleGapIds = middleGaps.get(post.id) ?? [];
+              const middleGapKey = `${detail.id}_${middleGapIds[0]}_${middleGapIds[middleGapIds.length - 1]}`;
               const middleGapBanner =
                 middleGapIds.length > 0 ? (
-                  <div
-                    key={`gap_${middleGapKey}`}
-                    className="py-2.5"
-                    style={{ borderBottom: "0.5px solid var(--hairline-soft)" }}
-                  >
-                    <button
-                      type="button"
-                      disabled={loadingGapKey === middleGapKey}
-                      onClick={() => void handleLoadMiddleGap(middleGapKey, middleGapIds)}
-                      className="lindo-interactive flex w-full items-center justify-center gap-1.5 rounded-lg py-1.5 text-[12.5px] font-medium disabled:opacity-55"
-                      style={{
-                        backgroundColor: "var(--subtle-surface)",
-                        color: "var(--active-chip-text)",
-                      }}
-                    >
-                      <LinDoIcons.ChevronDown size={13} />
-                      <span>
-                        {loadingGapKey === middleGapKey
-                          ? "正在展开中间楼层..."
-                          : `展开中间 ${middleGapIds.length} 条楼层`}
-                      </span>
-                    </button>
-                  </div>
+                  <LazyReaderLoad key={middleGapKey} label="中间楼层" load={async (marker, isCurrent) => {
+                    const rootTop = scrollContainerRef.current?.getBoundingClientRect().top ?? 0;
+                    const readingFromBelow = marker.getBoundingClientRect().top <= rootTop + 24;
+                    const batch = readingFromBelow ? middleGapIds.slice(-20) : middleGapIds.slice(0, 20);
+                    const loaded = await fetchPostsByIds(detail.id, batch, knownAuthorBadges,
+                      Math.max(detail.lastReadPostNumber ?? 0, confirmedReadFloor) || null);
+                    if (!isCurrent()) return;
+                    const returned = new Set(loaded.map(p => p.id));
+                    const omitted = batch.filter(id => !returned.has(id));
+                    if (omitted.length) setUnavailableGapPosts(prev => new Set([...prev, ...omitted]));
+                    if (loaded.length) {
+                      const root = scrollContainerRef.current;
+                      const lower = root?.querySelector<HTMLElement>(`[data-floor="${post.postNumber}"]`);
+                      if (lower && root && marker.getBoundingClientRect().top <= root.getBoundingClientRect().top + 24) {
+                        gapAnchor.current = { topic: detail.id, floor: post.postNumber, top: lower.getBoundingClientRect().top };
+                      }
+                      onAppendPosts(loaded, "after");
+                    }
+                  }} />
                 ) : null;
 
               if (post.isDeletedTombstone) {
@@ -2626,9 +2645,12 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                       post.username.toLowerCase() === currentUser.username.toLowerCase() &&
                       post.canDelete
                   ));
-              const inlineReplies = expandedRepliesMap[post.id];
               const localChildReplies = directChildRepliesByFloor.get(post.postNumber) ?? [];
-              const effectiveReplyCount = Math.max(post.replyCount, localChildReplies.length);
+              const includeRemoteReplies = !onlyOpFilter && !summaryFilter;
+              const effectiveReplyCount = includeRemoteReplies ? Math.max(post.replyCount, localChildReplies.length) : localChildReplies.length;
+              const repliesOpen = replyExpansion[post.id] ?? true;
+              const remoteReplies = includeRemoteReplies ? expandedRepliesMap[post.id] : undefined;
+              const inlineReplies = repliesOpen ? mergeInlineReplies(localChildReplies, remoteReplies) : [];
               const targetReplyFloor =
                 post.replyToPostNumber && post.replyToPostNumber > 0 ? post.replyToPostNumber : null;
               const repliedPost = targetReplyFloor ? postsByFloor.get(targetReplyFloor) : undefined;
@@ -3518,18 +3540,17 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                       {effectiveReplyCount > 0 && (
                         <button
                           type="button"
-                          onClick={() => handleToggleInlineReplies(post)}
+                          aria-expanded={repliesOpen}
+                          onClick={() => setReplyExpansion(prev => ({ ...prev, [post.id]: !repliesOpen }))}
                           className="lindo-interactive inline-flex h-[24px] items-center gap-1 rounded-md px-1.5 text-[11.8px] font-medium leading-none"
                           style={{
-                            color: inlineReplies ? "var(--brand-gold)" : "var(--ink-secondary)",
+                            color: repliesOpen ? "var(--brand-gold)" : "var(--ink-secondary)",
                           }}
                         >
                           <span className="tabular-nums">
-                            {loadingRepliesPostId === post.id && !inlineReplies
-                              ? "加载中..."
-                              : `${effectiveReplyCount} 条回复`}
+                            {effectiveReplyCount} 条回复
                           </span>
-                          {inlineReplies ? (
+                          {repliesOpen ? (
                             <LinDoIcons.ChevronUp size={12} />
                           ) : (
                             <LinDoIcons.ChevronDown size={12} />
@@ -4156,7 +4177,20 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                   </div>
 
                   {/* 内联展开的本楼下属回复线程（左侧竖向导引线 + AvatarWithFlair + 紧凑间距） */}
-                  {inlineReplies && inlineReplies.length > 0 && (
+                  {repliesOpen && includeRemoteReplies && !isFilterSwitching && localChildReplies.length < post.replyCount &&
+                    fetchedReplyCounts[post.id] !== post.replyCount && (
+                      <LazyReaderLoad key={`replies_${post.id}_${post.replyCount}`} label="回复" load={async (_, isCurrent) => {
+                        const replies = await fetchPostReplies(post.id, detail.id);
+                        if (!isCurrent()) return;
+                        setExpandedRepliesMap(prev => ({ ...prev, [post.id]: replies }));
+                        setFetchedReplyCounts(prev => ({ ...prev, [post.id]: post.replyCount }));
+                      }} />
+                    )}
+                  {repliesOpen && includeRemoteReplies && effectiveReplyCount > 0 && !inlineReplies.length &&
+                    fetchedReplyCounts[post.id] === post.replyCount && (
+                      <div className="py-1 text-[12px]" style={{ color: "var(--ink-secondary)" }}>暂无可见回复</div>
+                    )}
+                  {inlineReplies.length > 0 && (
                     <div
                       className="mt-2.5 ml-2 border-l-[1.5px] pl-3.5 space-y-2.5"
                       style={{
@@ -4252,7 +4286,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                                       const delta = nextLiked ? 1 : -1;
                                       setExpandedRepliesMap((prev) => ({
                                         ...prev,
-                                        [post.id]: (prev[post.id] ?? []).map((item) =>
+                                        [post.id]: mergeInlineReplies(localChildReplies, prev[post.id]).map((item) =>
                                           item.id === rep.id
                                             ? {
                                                 ...item,
@@ -4268,7 +4302,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                                           onAppendPosts([updated], "after");
                                           setExpandedRepliesMap((prev) => ({
                                             ...prev,
-                                            [post.id]: (prev[post.id] ?? []).map((item) =>
+                                            [post.id]: mergeInlineReplies(localChildReplies, prev[post.id]).map((item) =>
                                               item.id === rep.id ? updated : item
                                             ),
                                           }));
@@ -4276,7 +4310,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                                       } catch (err) {
                                         setExpandedRepliesMap((prev) => ({
                                           ...prev,
-                                          [post.id]: (prev[post.id] ?? []).map((item) =>
+                                          [post.id]: mergeInlineReplies(localChildReplies, prev[post.id]).map((item) =>
                                             item.id === rep.id
                                               ? {
                                                   ...item,

@@ -375,7 +375,7 @@ class ComposerAndSafetyTest {
     @Test fun authorizationRejectsWrongNonceAndConsumesAValidCallback() {
         val oldKey = UserApiKeyAuthManager.getApiKey()
         try {
-            val (url, nonce) = UserApiKeyAuthManager.generateAuthorizationUrl()
+            val (url, nonce) = UserApiKeyAuthManager.generateAuthorizationUrl(scopes = "read")
             val params = url.substringAfter('?').split('&').associate { it.substringBefore('=') to URLDecoder.decode(it.substringAfter('='), "UTF-8") }
             val publicDer = params.getValue("public_key").lineSequence().filterNot { it.startsWith("-----") }.joinToString("")
             val publicKey = KeyFactory.getInstance("RSA").generatePublic(X509EncodedKeySpec(Base64.getDecoder().decode(publicDer)))

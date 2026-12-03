@@ -880,73 +880,40 @@ object ConnectReportCache {
     }
 }
 
-/**
- * 顶层浏览器导航探测 `connect.linux.do` 页面状态的统一脚本契约：
- * - 严禁把未登录引导页的 `.card-title` 误判为已就绪数据（必须命中 `.tl3-ring` / `.tl3-bar-item` / `.tl3-quota-card` / `.tl3-veto-item` / `.card.empty-state` / `table` 且不存在未登录跳转入口）；
- * - 分别支持自动点击一次 `connect.linux.do` 登录入口与一次 `/oauth2/approve/` 授权确认链接，配合主站 `/session/sso_provider` 无感完成跨子域会话建立。
- */
+/** Snapshot a rendered Connect report. Login, consent and verification remain user actions. */
 object ConnectDomProbeContract {
-    fun buildConnectProbeScript(
-        allowClickLogin: Boolean,
-        allowClickApprove: Boolean
-    ): String {
-        val clickLoginLit = if (allowClickLogin) "true" else "false"
-        val clickApproveLit = if (allowClickApprove) "true" else "false"
-        return """
-            (() => {
-              const h = (location && location.hostname) || '';
-              const path = (location && location.pathname) || '';
-              const isChallenge = Boolean(document.querySelector('#challenge-running, #challenge-stage, #challenge-form, .cf-turnstile, #turnstile-wrapper, iframe[src*="challenges.cloudflare.com"]'))
-                || /^(Just a moment|请稍候|Attention Required|Security Check)/i.test(document.title || '');
-              const ready = document.readyState === 'complete';
-              const loginEl = h === 'connect.linux.do'
-                ? document.querySelector('a[href*="/login"], a[href*="/oauth"], a[href*="/auth"], a[href*="/oidc"]')
-                : null;
-              const loginForm = h === 'connect.linux.do'
-                ? document.querySelector('form[action*="/login"], form[action*="/oauth"], form[action*="/oidc"]')
-                : null;
-              const approveEl = (h === 'connect.linux.do' || h === 'linux.do' || h === 'www.linux.do')
-                ? document.querySelector('a[href*="/oauth2/approve/"]')
-                : null;
-              const hasDataNodes = h === 'connect.linux.do' && Boolean(
-                document.querySelector('.tl3-ring, .tl3-bar-item, .tl3-quota-card, .tl3-veto-item, .card.empty-state, table')
-              );
-              const hasMarkers = h === 'connect.linux.do' && !isChallenge && ready && hasDataNodes && !loginEl && !loginForm;
-              let autoClickedLogin = false;
-              let autoClickedApprove = false;
-              if ($clickApproveLit && !isChallenge && ready && approveEl) {
-                approveEl.click();
-                autoClickedApprove = true;
-              } else if ($clickLoginLit && h === 'connect.linux.do' && !isChallenge && !hasMarkers && ready) {
-                if (loginEl) {
-                  loginEl.click();
-                  autoClickedLogin = true;
-                } else if (loginForm && typeof loginForm.submit === 'function') {
-                  loginForm.submit();
-                  autoClickedLogin = true;
-                }
-              }
-              const stuckForumLogin = (h === 'linux.do' || h === 'www.linux.do') && !isChallenge && ready && path.indexOf('/login') === 0;
-              return JSON.stringify({
-                host: h,
-                path: path,
-                ready: ready,
-                isChallenge: isChallenge,
-                hasMarkers: hasMarkers,
-                autoClickedLogin: autoClickedLogin,
-                autoClickedApprove: autoClickedApprove,
-                stuckForumLogin: stuckForumLogin,
-                html: hasMarkers && document.documentElement ? document.documentElement.outerHTML : ''
-              });
-            })()
-        """.trimIndent()
-    }
+    const val REPORT_SCRIPT = """
+        (() => {
+          if (location.origin !== 'https://connect.linux.do' || !document.body) return '';
+          const cards = document.querySelector('.tl3-ring, .tl3-bar-item, .tl3-quota-card, .tl3-veto-item');
+          const empty = document.querySelector('.card.empty-state');
+          const table = Array.from(document.querySelectorAll('table'))
+            .some(el => /访问天数|浏览话题|已读帖子|浏览帖子|days visited|topics entered|posts read/i.test(el.textContent));
+          if (!cards && !empty && !table) return '';
+          const body = document.body.cloneNode(true);
+          body.querySelectorAll('script,style,form,input,textarea,iframe').forEach(el => el.remove());
+          return body.innerHTML;
+        })()
+    """
 }
 
 /**
  * `connect.linux.do` 当前环形、条形、举报配额、合规记录、低等级空状态晋升卡及经典表格布局解析器。
  */
 object ConnectStatsParser {
+
+    private val reportedLevel = Regex("""(?:当前\s*(\d+)\s*级|当前信任(?:等级|级别)[:：]?\s*(\d+)|(\d+)\s*级用户)""")
+
+    fun promotionLevel(html: String): Int? {
+        if (!html.contains("empty-state")) return null
+        val card = org.jsoup.Jsoup.parse(html).selectFirst(".card.empty-state") ?: return null
+        return promotionLevel(card)
+    }
+
+    private fun promotionLevel(card: org.jsoup.nodes.Element): Int? {
+        val match = reportedLevel.find(card.text()) ?: return null
+        return match.groupValues.drop(1).firstNotNullOfOrNull { it.toIntOrNull() }?.takeIf { it in 0..1 }
+    }
 
     fun parseConnectHtml(
         htmlContent: String,
@@ -955,6 +922,8 @@ object ConnectStatsParser {
         if (
             !htmlContent.contains("tl3-ring") &&
             !htmlContent.contains("tl3-bar-item") &&
+            !htmlContent.contains("tl3-quota-card") &&
+            !htmlContent.contains("tl3-veto-item") &&
             !htmlContent.contains("empty-state") &&
             !htmlContent.contains("card-title") &&
             !htmlContent.contains("<table", ignoreCase = true)
@@ -989,62 +958,26 @@ object ConnectStatsParser {
 
         val metrics = mutableListOf<ConnectMetricItem>()
 
-        // 1. 解析环形指标 (.tl3-ring)
-        val ringRegex = Regex(
-            """<div[^>]*class=["'][^"']*tl3-ring(?![-a-zA-Z0-9_])[^"']*["'][^>]*>(.*?)(?=<div[^>]*class=["'][^"']*tl3-ring(?![-a-zA-Z0-9_])|<div[^>]*class=["'][^"']*tl3-bar|$)""",
-            RegexOption.DOT_MATCHES_ALL
-        )
-        for (match in ringRegex.findAll(htmlContent)) {
-            val block = match.value
-            val label = Regex("""class=["'][^"']*tl3-ring-label[^"']*["'][^>]*>(.*?)<""", RegexOption.DOT_MATCHES_ALL)
-                .find(block)?.groupValues?.getOrNull(1)?.let { cleanText(it) }.orEmpty()
-            val circleTag = Regex("""<[^>]*class=["'][^"']*tl3-ring-circle[^"']*["'][^>]*>""")
-                .find(block)?.value.orEmpty()
-            val isMet = Regex("""class=["']([^"']*)["']""").find(circleTag)?.groupValues?.get(1)?.split(' ', '\t', '\n')?.contains("met") == true
-            val cur = parseCssVar(circleTag, "--val")
-            val max = parseCssVar(circleTag, "--max").coerceAtLeast(1)
-            if (label.isNotEmpty()) {
-                metrics += ConnectMetricItem(
-                    label = label,
-                    currentValue = cur,
-                    targetValue = max,
-                    displayCurrent = cur.toString(),
-                    displayTarget = max.toString(),
-                    isMet = isMet || cur >= max,
-                    kind = ConnectMetricKind.RING
-                )
-            }
+        val doc = org.jsoup.Jsoup.parse(htmlContent)
+        fun number(value: String?): Int? = value?.replace(",", "")?.replace("，", "")
+            ?.let { Regex("""\d+""").find(it)?.value?.toIntOrNull() }
+        for (ring in doc.select(".tl3-ring")) {
+            val label = ring.selectFirst(".tl3-ring-label")?.text()?.takeIf { it.isNotBlank() } ?: continue
+            val circle = ring.selectFirst(".tl3-ring-circle") ?: continue
+            val current = number(ring.selectFirst(".tl3-ring-current")?.text()) ?: parseCssVar(circle.attr("style"), "--val") ?: continue
+            val target = number(ring.selectFirst(".tl3-ring-target")?.text()) ?: parseCssVar(circle.attr("style"), "--max") ?: continue
+            if (target > 0) metrics += ConnectMetricItem(label, current, target, current.toString(), target.toString(),
+                circle.hasClass("met") || current >= target, ConnectMetricKind.RING)
         }
-
-        // 2. 解析条形指标 (.tl3-bar-item)
-        val barRegex = Regex(
-            """<div[^>]*class=["'][^"']*tl3-bar-item(?![-a-zA-Z0-9_])[^"']*["'][^>]*>(.*?)(?=<div[^>]*class=["'][^"']*tl3-bar-item(?![-a-zA-Z0-9_])|</div>\s*</div>\s*<div|$)""",
-            RegexOption.DOT_MATCHES_ALL
-        )
-        for (match in barRegex.findAll(htmlContent)) {
-            val block = match.value
-            val label = Regex("""class=["'][^"']*tl3-bar-label[^"']*["'][^>]*>(.*?)<""", RegexOption.DOT_MATCHES_ALL)
-                .find(block)?.groupValues?.getOrNull(1)?.let { cleanText(it) }.orEmpty()
-            val numsText = Regex("""class=["'][^"']*tl3-bar-nums[^"']*["'][^>]*>(.*?)<""", RegexOption.DOT_MATCHES_ALL)
-                .find(block)?.groupValues?.getOrNull(1)?.let { cleanText(it) }.orEmpty()
-            val fillTag = Regex("""<[^>]*class=["'][^"']*tl3-bar-fill[^"']*["'][^>]*>""")
-                .find(block)?.value.orEmpty()
-            val isMet = Regex("""class=["']([^"']*)["']""").find(fillTag)?.groupValues?.get(1)?.split(' ', '\t', '\n')?.contains("met") == true
-            val cssVal = parseCssVar(fillTag, "--val")
-            val cssMax = parseCssVar(fillTag, "--max").coerceAtLeast(1)
-            val parsedNum = parseFirstInt(numsText)
-            val cur = if (parsedNum > 0) parsedNum else cssVal
-            if (label.isNotEmpty()) {
-                metrics += ConnectMetricItem(
-                    label = label,
-                    currentValue = cur,
-                    targetValue = cssMax,
-                    displayCurrent = cur.toString(),
-                    displayTarget = cssMax.toString(),
-                    isMet = isMet || cur >= cssMax,
-                    kind = ConnectMetricKind.BAR
-                )
-            }
+        for (bar in doc.select(".tl3-bar-item")) {
+            val label = bar.selectFirst(".tl3-bar-label")?.text()?.takeIf { it.isNotBlank() } ?: continue
+            val nums = bar.selectFirst(".tl3-bar-nums")?.text().orEmpty().split('/', limit = 2)
+            val fill = bar.selectFirst(".tl3-bar-fill")
+            val style = fill?.attr("style").orEmpty()
+            val current = number(nums.first()) ?: parseCssVar(style, "--val") ?: continue
+            val target = number(nums.getOrNull(1)) ?: parseCssVar(style, "--max") ?: continue
+            if (target > 0) metrics += ConnectMetricItem(label, current, target, current.toString(), target.toString(),
+                fill?.hasClass("met") == true || current >= target, ConnectMetricKind.BAR)
         }
 
         // 3. 解析举报配额卡片 (.tl3-quota-card) — 上限类指标，超限为不达标
@@ -1059,8 +992,8 @@ object ConnectStatsParser {
             val numbers = Regex("""class=["'][^"']*tl3-quota-nums[^"']*["'][^>]*>(.*?)<""", RegexOption.DOT_MATCHES_ALL)
                 .find(block)?.groupValues?.get(1)?.let(::cleanText).orEmpty()
             val values = Regex("""(\d+)\s*/\s*(\d+)""").find(numbers) ?: continue
-            val current = values.groupValues[1].toInt()
-            val limit = values.groupValues[2].toInt()
+            val current = values.groupValues[1].toIntOrNull() ?: continue
+            val limit = values.groupValues[2].toIntOrNull() ?: continue
             if (label.isNotBlank()) {
                 metrics += ConnectMetricItem(
                     label = label,
@@ -1075,40 +1008,37 @@ object ConnectStatsParser {
         }
 
         // 4. 解析现代布局中的 6 个月合规状态卡（优先 `.tl3-veto-item` 正反面卡片，兜底 `.tl3-status-card`）
-        val parsedDoc = runCatching { org.jsoup.Jsoup.parse(htmlContent) }.getOrNull()
-        if (parsedDoc != null) {
-            for (vetoEl in parsedDoc.select(".tl3-veto-item")) {
-                val isMet = !vetoEl.hasClass("unmet")
-                val face = (if (isMet) vetoEl.selectFirst(".tl3-veto-front") else vetoEl.selectFirst(".tl3-veto-back"))
-                    ?: vetoEl.selectFirst(".tl3-veto-front")
-                    ?: vetoEl
-                val rawLabel = face.selectFirst(".tl3-veto-label")?.text()?.trim().orEmpty()
-                val normalizedLabel = when {
-                    rawLabel.contains("禁言") -> "被禁言"
-                    rawLabel.contains("封禁") -> "被封禁"
-                    else -> rawLabel
-                }
-                if (normalizedLabel.isBlank() || metrics.any { it.label == normalizedLabel }) continue
-                val sub = face.selectFirst(".tl3-veto-desc")?.text()?.trim()?.ifBlank { null } ?: "过去 6 个月"
-                val valText = face.selectFirst(".tl3-veto-value")?.text()?.trim().orEmpty()
-                val count = parseFirstInt(valText)
-                metrics += ConnectMetricItem(
-                    label = normalizedLabel,
-                    currentValue = count,
-                    targetValue = 0,
-                    displayCurrent = valText.ifBlank { count.toString() },
-                    displayTarget = "0",
-                    isMet = isMet && count == 0,
-                    kind = ConnectMetricKind.STATUS,
-                    sublabel = sub
-                )
+        for (vetoEl in doc.select(".tl3-veto-item")) {
+            val isMet = !vetoEl.hasClass("unmet")
+            val face = (if (isMet) vetoEl.selectFirst(".tl3-veto-front") else vetoEl.selectFirst(".tl3-veto-back"))
+                ?: vetoEl.selectFirst(".tl3-veto-front")
+                ?: vetoEl
+            val rawLabel = face.selectFirst(".tl3-veto-label")?.text()?.trim().orEmpty()
+            val normalizedLabel = when {
+                rawLabel.contains("禁言") -> "被禁言"
+                rawLabel.contains("封禁") -> "被封禁"
+                else -> rawLabel
             }
+            if (normalizedLabel.isBlank() || metrics.any { it.label == normalizedLabel }) continue
+            val sub = face.selectFirst(".tl3-veto-desc")?.text()?.trim()?.ifBlank { null } ?: "过去 6 个月"
+            val valText = face.selectFirst(".tl3-veto-value")?.text()?.trim().orEmpty()
+            val count = number(valText) ?: continue
+            metrics += ConnectMetricItem(
+                label = normalizedLabel,
+                currentValue = count,
+                targetValue = 0,
+                displayCurrent = valText.ifBlank { count.toString() },
+                displayTarget = "0",
+                isMet = isMet && count == 0,
+                kind = ConnectMetricKind.STATUS,
+                sublabel = sub
+            )
         }
-        if (metrics.isNotEmpty() && parsedDoc != null) {
+        if (metrics.isNotEmpty()) {
             for (statusLabel in listOf("被禁言", "被封禁")) {
                 if (!htmlContent.contains(statusLabel) || metrics.any { it.label == statusLabel }) continue
                 val otherLabel = if (statusLabel == "被禁言") "被封禁" else "被禁言"
-                val candidates = parsedDoc.allElements.filter { el ->
+                val candidates = doc.allElements.filter { el ->
                     val tag = el.tagName().lowercase()
                     if (tag == "html" || tag == "body" || tag == "head" || tag == "script" || tag == "style") {
                         false
@@ -1131,7 +1061,7 @@ object ConnectStatsParser {
                     val cardText = bestCard.text().trim()
                     val sublabel = Regex("""过去\s*\d+\s*(?:个月|月|天)""").find(cardText)?.value ?: "过去 6 个月"
                     val withoutWindow = cardText.replace(Regex("""过去\s*\d+\s*(?:个月|月|天)"""), " ")
-                    val count = Regex("""(\d+)""").find(withoutWindow)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+                    val count = Regex("""(\d+)""").find(withoutWindow)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: continue
                     val cls = bestCard.className().lowercase()
                     val isUnmet = count > 0 || cls.contains("unmet") || cls.contains("fail") || cls.contains("danger") || cls.contains("red")
                     metrics += ConnectMetricItem(
@@ -1159,8 +1089,8 @@ object ConnectStatsParser {
                     val rawLabel = cleanText(tds[0])
                     val rawCurrent = cleanText(tds[1])
                     val rawTarget = cleanText(tds[2])
-                    val curVal = parseFirstInt(rawCurrent)
-                    val targetVal = parseFirstInt(rawTarget)
+                    val curVal = number(rawCurrent) ?: continue
+                    val targetVal = number(rawTarget) ?: continue
                     if (rawLabel.isBlank() || rawLabel.contains("项目")) continue
                     val isComplianceRow = rawLabel.contains("禁言") || rawLabel.contains("封禁")
                     val isQuotaRow = rawLabel.contains("举报")
@@ -1205,9 +1135,9 @@ object ConnectStatsParser {
         }
 
         // 6. 解析已登录低等级用户的 `div.card.empty-state`（如 Lv.0 / Lv.1 尚未开启 TL3 100 天表），结合个人统计生成真实晋升门槛进度条
-        if (metrics.isEmpty() && parsedDoc != null) {
-            val emptyCard = parsedDoc.selectFirst("div.card.empty-state, .empty-state")
-            val hasLoginTrigger = parsedDoc.selectFirst(
+        if (metrics.isEmpty()) {
+            val emptyCard = doc.selectFirst("div.card.empty-state, .empty-state")
+            val hasLoginTrigger = emptyCard?.selectFirst(
                 """a[href*="/login"], a[href*="/oauth"], a[href*="/auth"], a[href*="/oidc"], form[action*="/login"]"""
             ) != null
             if (emptyCard != null && !hasLoginTrigger) {
@@ -1217,7 +1147,7 @@ object ConnectStatsParser {
 
         if (metrics.isEmpty()) return null
 
-        val plainPageText = parsedDoc?.text()?.trim() ?: cleanText(htmlContent)
+        val plainPageText = doc.text().trim()
         val footerSummary = Regex("""(?:您已|您尚未|恭喜[^。!\n]{0,30}|已|未)?(?:符合|不符合|达到|未达到)\s*信任级?别?\s*\d+[^。!\n]{0,60}[。!]?""")
             .find(plainPageText)?.value?.trim()?.takeIf { it.length >= 6 }
 
@@ -1313,19 +1243,9 @@ object ConnectStatsParser {
         val cardTitle = emptyCard.selectFirst("h2.card-title, .card-title")?.text()?.trim()?.ifBlank { null }
             ?: fallbackTitle
         val paragraphs = emptyCard.select("p").map { it.text().trim() }.filter { it.isNotEmpty() }
-        val combined = buildList {
-            add(cardTitle)
-            addAll(paragraphs)
-        }.joinToString(" ")
-        val parsedLevel = listOf(
-            Regex("""当前\s*(\d+)\s*级"""),
-            Regex("""当前信任(?:等级|级别)[:：]?\s*(\d+)"""),
-            Regex("""(\d+)\s*级用户""")
-        ).firstNotNullOfOrNull { rx ->
-            rx.find(combined)?.groupValues?.getOrNull(1)?.toIntOrNull()
-        } ?: summary?.trustLevel ?: return null
-
-        val readMinutes = (summary?.timeReadSeconds ?: 0) / 60
+        if (summary == null) return null
+        val parsedLevel = promotionLevel(emptyCard) ?: return null
+        val readMinutes = summary.timeReadSeconds / 60
         fun reqBar(label: String, cur: Int, target: Int, suffix: String = ""): ConnectMetricItem =
             ConnectMetricItem(
                 label = label,
@@ -1339,22 +1259,22 @@ object ConnectStatsParser {
 
         val reqMetrics = when (parsedLevel) {
             0 -> listOf(
-                reqBar("浏览话题", summary?.topicsEntered ?: 0, 5),
-                reqBar("已读帖子", summary?.postsReadCount ?: 0, 30),
+                reqBar("浏览话题", summary.topicsEntered, 5),
+                reqBar("已读帖子", summary.postsReadCount, 30),
                 reqBar("阅读时间", readMinutes, 10, " 分钟")
             )
             1 -> listOf(
-                reqBar("访问天数", summary?.daysVisited ?: 0, 15, " 天"),
-                reqBar("送出赞", summary?.likesGiven ?: 0, 1),
-                reqBar("获赞", summary?.likesReceived ?: 0, 1),
-                reqBar("发表回复", summary?.postCount ?: 0, 3),
-                reqBar("浏览话题", summary?.topicsEntered ?: 0, 20),
-                reqBar("已读帖子", summary?.postsReadCount ?: 0, 100),
+                reqBar("访问天数", summary.daysVisited, 15, " 天"),
+                reqBar("送出赞", summary.likesGiven, 1),
+                reqBar("获赞", summary.likesReceived, 1),
+                reqBar("发表回复", summary.postCount, 3),
+                reqBar("浏览话题", summary.topicsEntered, 20),
+                reqBar("已读帖子", summary.postsReadCount, 100),
                 reqBar("阅读时间", readMinutes, 60, " 分钟")
             )
             else -> return null
         }
-        val allMet = summary != null && reqMetrics.all { it.isMet }
+        val allMet = reqMetrics.all { it.isMet }
         val sub = paragraphs.firstOrNull() ?: "当前 $parsedLevel 级，达到 2 级后解锁 100 天保级详情面板"
         val footer = paragraphs.drop(1).joinToString(" ").ifBlank { null }
         return ConnectTrustLevelReport(
@@ -1363,12 +1283,12 @@ object ConnectStatsParser {
             statusBadgeText = "Lv.$parsedLevel → Lv.${parsedLevel + 1} 晋升进度",
             isQualified = allMet,
             timePeriodDays = 100,
-            daysVisited = summary?.daysVisited ?: 0,
-            topicsEntered = summary?.topicsEntered ?: 0,
-            postsRead = summary?.postsReadCount ?: 0,
-            topicsRepliedTo = summary?.postCount ?: 0,
-            likesGiven = summary?.likesGiven ?: 0,
-            likesReceived = summary?.likesReceived ?: 0,
+            daysVisited = summary.daysVisited,
+            topicsEntered = summary.topicsEntered,
+            postsRead = summary.postsReadCount,
+            topicsRepliedTo = summary.postCount,
+            likesGiven = summary.likesGiven,
+            likesReceived = summary.likesReceived,
             likesReceivedDays = 0,
             likesReceivedUsers = 0,
             metrics = reqMetrics,
@@ -1377,15 +1297,9 @@ object ConnectStatsParser {
         )
     }
 
-    internal fun parseCssVar(text: String, varName: String): Int {
-        val match = Regex("""$varName\s*:\s*([0-9.]+)""").find(text) ?: return 0
-        return match.groupValues.getOrNull(1)?.toDoubleOrNull()?.roundToInt() ?: 0
-    }
-
-    private fun parseFirstInt(text: String): Int {
-        val cleaned = text.replace(",", "").replace("，", "").trim()
-        val match = Regex("""-?\d+""").find(cleaned) ?: return 0
-        return match.value.toIntOrNull() ?: 0
+    private fun parseCssVar(text: String, varName: String): Int? {
+        val match = Regex("""$varName\s*:\s*([0-9.]+)""").find(text) ?: return null
+        return match.groupValues.getOrNull(1)?.toDoubleOrNull()?.roundToInt()
     }
 
     private fun cleanText(raw: String): String {

@@ -556,10 +556,11 @@ extern "C" fn on_native_bridge_reply(request: i64, raw: *const c_char) {
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
         {
+            let left_site_window = parsed["value"]["leftSiteWindow"] == true;
             if let Some(app) = GLOBAL_APP_HANDLE.get().cloned() {
                 tauri::async_runtime::spawn(async move {
                     if let Some(engine) = app.try_state::<Arc<BridgeEngine>>() {
-                        let _ = engine.handle_auth_redirect(&app, &redirect).await;
+                        let _ = engine.handle_window_redirect(&app, &redirect, left_site_window).await;
                     }
                 });
             }
@@ -572,22 +573,25 @@ extern "C" fn on_native_bridge_reply(request: i64, raw: *const c_char) {
             if let Some(app) = GLOBAL_APP_HANDLE.get().cloned() {
                 tauri::async_runtime::spawn(async move {
                     if let Some(engine) = app.try_state::<Arc<BridgeEngine>>() {
-                        if let Ok(url) = engine.start_browser_one_click_auth().await {
-                            use tauri_plugin_opener::OpenerExt;
-                            let _ = app.opener().open_url(&url, None::<&str>);
-                            let _ = app.emit(
-                                "lindo://auth-notice",
-                                "已在默认浏览器打开授权页，点击「授权」并在浏览器弹窗确认「打开 Lindo」即可完成登录",
-                            );
-                            let _ = app.emit(
-                                "lindo://diag-event",
-                                json!({
-                                    "level": "INFO",
-                                    "category": "AUTH",
-                                    "tag": "AuthPending",
-                                    "summary": "已切换至默认浏览器授权页，等待点击「授权」返回"
-                                }),
-                            );
+                        // The panel closed itself before notifying us. Let its account rollback finish first.
+                        drop(engine.verify_lock.lock().await);
+                        match engine.start_browser_one_click_auth(&app) {
+                            Err(error) => { let _ = app.emit("lindo://auth-notice", error); }
+                            Ok(_) => {
+                                let _ = app.emit(
+                                    "lindo://auth-notice",
+                                    "已在默认浏览器打开授权页，点击「授权」并在浏览器弹窗确认「打开 Lindo」即可完成登录",
+                                );
+                                let _ = app.emit(
+                                    "lindo://diag-event",
+                                    json!({
+                                        "level": "INFO",
+                                        "category": "AUTH",
+                                        "tag": "AuthPending",
+                                        "summary": "已切换至默认浏览器授权页，等待点击「授权」返回"
+                                    }),
+                                );
+                            }
                         }
                     }
                 });
@@ -802,6 +806,14 @@ struct PendingRsaGrant {
     created_at_ms: u64,
 }
 
+#[derive(Clone, Copy)]
+enum SiteWindow<'a> {
+    Verification,
+    Login,
+    Otp(&'a str),
+    ImportedAccount(&'a str),
+}
+
 pub struct BridgeEngine {
     pub state: StdMutex<PersistedState>,
     bootstrap_lock: Mutex<()>,
@@ -845,10 +857,11 @@ impl Drop for FgRequestGuard<'_> {
 
 struct VerifyingFlagGuard<'a>(&'a StdMutex<BridgeRuntime>);
 impl<'a> VerifyingFlagGuard<'a> {
-    fn enter(inner: &'a StdMutex<BridgeRuntime>) -> Self {
+    fn enter(inner: &'a StdMutex<BridgeRuntime>, login: bool) -> Self {
         {
             let mut rt = inner.lock().unwrap();
             rt.verifying = true;
+            rt.login_window_open = login;
             rt.origin_ready = false;
             rt.bootstrap_challenged = false;
             rt.fg_challenge_until = None;
@@ -861,6 +874,7 @@ impl Drop for VerifyingFlagGuard<'_> {
     fn drop(&mut self) {
         if let Ok(mut rt) = self.0.lock() {
             rt.verifying = false;
+            rt.login_window_open = false;
         }
     }
 }
@@ -1105,6 +1119,7 @@ struct BridgeRuntime {
     challenge_429_streak: u32,
     cf_attention_notified: bool,
     verifying: bool,
+    login_window_open: bool,
     has_browser_rt_cookie: bool,
     pending_verified_csrf: Option<(String, String)>,
     pending_rsa: Option<PendingRsaGrant>,
@@ -1188,6 +1203,7 @@ impl BridgeEngine {
                 challenge_429_streak: 0,
                 cf_attention_notified: false,
                 verifying: false,
+                login_window_open: false,
                 has_browser_rt_cookie: false,
                 pending_verified_csrf: None,
                 pending_rsa: None,
@@ -2061,6 +2077,13 @@ impl BridgeEngine {
 
     async fn seed_session_verified(&self, verify_browser_store: bool) -> Result<(), String> {
         let _cookie_guard = self.cookie_lock.lock().await;
+        let interrupted = {
+            let st = self.state.lock().unwrap();
+            st.account_change_pending.then(|| st.current_user.as_ref().map(|_| st.raw_cookies.clone()).unwrap_or_default())
+        };
+        if let Some(previous) = interrupted {
+            self.restore_login_account(&previous).await?;
+        }
         let (saved_raw, fallback_acct_cookies, has_current_user) = {
             let st = self.state.lock().unwrap();
             let fb = st.current_user.as_ref().and_then(|u| {
@@ -2249,6 +2272,7 @@ impl BridgeEngine {
         verified: bool,
     ) -> Result<bool, String> {
         let _cookie_guard = self.cookie_lock.lock().await;
+        if self.state.lock().unwrap().account_change_pending { return Ok(false); }
         self.sync_cookies_from_webkit_inner(expect_auth, verified)
             .await
     }
@@ -2555,6 +2579,7 @@ impl BridgeEngine {
         {
             let rt = self.inner.lock().unwrap();
             if !in_verification {
+                if rt.login_window_open { return Err("正在确认登录账号，请稍后再试".into()); }
                 if rt.verifying {
                     if is_background || is_timings_req {
                         return Ok(SiteHttpResponse {
@@ -2672,6 +2697,9 @@ impl BridgeEngine {
             };
 
             if !in_verification {
+                if self.inner.lock().unwrap().login_window_open {
+                    return Err("正在确认登录账号，请稍后再试".into());
+                }
                 let now_pace = Instant::now();
                 let min_floor = if is_background || is_timings_req { 1.6 } else { 0.0 };
                 let window_wait = self.sliding_pacer.lock().unwrap().reserve(now_pace);
@@ -2705,6 +2733,7 @@ impl BridgeEngine {
                 self.ensure_ready(false).await?;
                 let (verifying_now, boot_challenged) = {
                     let rt = self.inner.lock().unwrap();
+                    if rt.login_window_open { return Err("正在确认登录账号，请稍后再试".into()); }
                     (rt.verifying, rt.bootstrap_challenged)
                 };
                 if verifying_now || boot_challenged {
@@ -3948,7 +3977,8 @@ impl BridgeEngine {
         force_refresh: bool,
     ) -> Result<bool, String> {
         let _ = (manual, force_refresh);
-        self.verify_internal(app, login, is_dark, None).await
+        let window = if login { SiteWindow::Login } else { SiteWindow::Verification };
+        self.verify_internal(app, window, is_dark).await
     }
 
     pub async fn verify_with_otp(
@@ -3957,41 +3987,51 @@ impl BridgeEngine {
         otp_token: &str,
         is_dark: bool,
     ) -> Result<bool, String> {
-        self.verify_internal(app, false, is_dark, Some(otp_token.to_string()))
+        self.verify_internal(app, SiteWindow::Otp(otp_token), is_dark)
             .await
     }
 
     async fn verify_internal(
         &self,
         app: &AppHandle,
-        login: bool,
+        window: SiteWindow<'_>,
         is_dark: bool,
-        otp_token: Option<String>,
+    ) -> Result<bool, String> {
+        let result = self.complete_site_window(app, window, is_dark).await;
+        if !matches!(window, SiteWindow::Verification) && matches!(result, Ok(true)) {
+            // The home screen can issue requests as soon as it receives this event.
+            let _ = app.emit("lindo://state-updated", ());
+        }
+        result
+    }
+
+    async fn complete_site_window(
+        &self,
+        app: &AppHandle,
+        window: SiteWindow<'_>,
+        is_dark: bool,
     ) -> Result<bool, String> {
         let Ok(_guard) = self.verify_lock.try_lock() else {
             return Ok(false);
         };
-        {
-            let mut rt = self.inner.lock().unwrap();
-            rt.verifying = true;
-            rt.origin_ready = false;
-            rt.bootstrap_challenged = false;
-            rt.fg_challenge_until = None;
-            rt.bg_challenge_until = None;
-        }
-
-        let result = self
-            .run_verify_loop(app, login, is_dark, otp_token.as_deref())
-            .await;
-
-        let _ = native_call("hide", json!({}), 5).await;
+        let changes_account = !matches!(window, SiteWindow::Verification);
+        let _flag = VerifyingFlagGuard::enter(&self.inner, changes_account);
+        let _account = if changes_account { Some(self.account_lock.write().await) } else { None };
+        let _navigation = self.nav_lock.write().await;
+        // A pending background sync must see either the old account or the committed new identity.
+        let _cookies = if changes_account { Some(self.cookie_lock.lock().await) } else { None };
+        let previous = changes_account.then(|| self.begin_account_change());
+        let mut result = self.run_verify_loop(app, window, is_dark).await;
         if !matches!(result, Ok(true)) {
-            let _nav = self.nav_lock.write().await;
-            self.restore_about_origin_context().await;
-        }
-        {
-            let mut rt = self.inner.lock().unwrap();
-            rt.verifying = false;
+            let _ = native_call("hide", json!({}), 5).await;
+            if let Some(cookies) = previous {
+                if let Err(error) = self.restore_login_account(&cookies).await {
+                    emit_diag(app, "ERROR", "AUTH", "AccountRestore", "原账号会话恢复失败", None);
+                    result = Err(format!("无法恢复原账号会话，请重新选择账号。{error}"));
+                }
+            } else {
+                self.restore_about_origin_context().await;
+            }
         }
         result
     }
@@ -4027,32 +4067,47 @@ impl BridgeEngine {
     async fn run_verify_loop(
         &self,
         app: &AppHandle,
-        login: bool,
+        window: SiteWindow<'_>,
         is_dark: bool,
-        otp_token: Option<&str>,
     ) -> Result<bool, String> {
-        let _navigation = self.nav_lock.write().await;
         native_call("init", json!({}), 10).await?;
         self.inner.lock().unwrap().initialized = true;
-        if login || otp_token.is_some() {
-            self.sweep_auth_cookies(true, None).await;
-        }
-        let target = match otp_token {
-            Some(token) => {
-                let mut url = url::Url::parse("https://linux.do/session/otp/").unwrap();
-                url.path_segments_mut().unwrap().pop_if_empty().push(token);
-                url.to_string()
+        let needs_user = !matches!(window, SiteWindow::Verification);
+        let target = match window {
+            SiteWindow::Login | SiteWindow::Otp(_) => {
+                native_call("sweepAuthCookies", json!({"mode":"clear"}), 8).await?;
+                if let SiteWindow::Otp(token) = window {
+                    let mut url = url::Url::parse("https://linux.do/session/otp/").unwrap();
+                    url.path_segments_mut().unwrap().pop_if_empty().push(token);
+                    url.to_string()
+                } else {
+                    "https://linux.do/login".to_string()
+                }
             }
-            None if login => "https://linux.do/login".to_string(),
-            None => Self::verification_page(self.inner.lock().unwrap().last_challenge_url.as_deref()),
+            SiteWindow::ImportedAccount(cookies) => {
+                self.replace_account_cookies_locked(cookies).await?;
+                let me = self.request_unlocked(app, "https://linux.do/session/current.json", "GET", None, None, true).await?;
+                if !me.is_challenge {
+                    let profile = Self::extract_current_user(&me.body)
+                        .ok_or("凭证校验未通过，请重新登录")?;
+                    return self.commit_browser_login(app, profile).await;
+                }
+                "https://linux.do/".to_string()
+            }
+            SiteWindow::Verification => Self::verification_page(self.inner.lock().unwrap().last_challenge_url.as_deref()),
         };
-        let needs_user = login || otp_token.is_some();
         let leaving = self.next_nav_nonce();
         self.stamp_leaving_nonce(&leaving).await;
         native_call("navigate", json!({ "url": target }), 10).await?;
         native_call("show", json!({ "dark": is_dark, "login": needs_user, "forumConnection": !needs_user }), 8).await?;
         let forum_page = include_str!("../../../composeApp/src/androidMain/assets/visible-forum-page.js");
-        let check = format!("window.__lindoLeavingNonce === {} ? null : ({})", json!(leaving), forum_page.trim());
+        let probe = if needs_user {
+            let login_probe = include_str!("../../../composeApp/src/androidMain/assets/visible-login-session.js");
+            format!("JSON.parse(({})({}))", login_probe.trim(), json!(leaving))
+        } else {
+            forum_page.trim().to_string()
+        };
+        let check = format!("window.__lindoLeavingNonce === {} ? null : ({probe})", json!(leaving));
         let mut saw_challenge = false;
         let mut forum_ready = false;
         emit_diag(app, "INFO", "AUTH", "SiteWindow", "已打开站点页面，等待用户完成操作", None);
@@ -4062,16 +4117,32 @@ impl BridgeEngine {
             let status = native_call("status", json!({}), 5).await?;
             let closed = status["cancelled"] == true;
             if closed && (needs_user || !forum_ready) { return Ok(false); }
-            if status["loading"] == true { continue; }
-            let page = native_call("evaluate", json!({ "isolated": true, "script": check }), 5).await?;
-            if page["challenge"] == true { saw_challenge = true; }
-            forum_ready = page["forum"] == true;
-            if !forum_ready || (!needs_user && !saw_challenge && !closed) { continue; }
-            let user = Self::extract_current_user(&page.to_string());
-            if needs_user && user.is_none() { continue; }
-            if !self.sync_cookies_from_webkit(false).await? && needs_user { continue; }
-            if let Some(profile) = user.filter(|_| needs_user) {
-                self.commit_authenticated_user(app, profile);
+            if needs_user && status["loading"] != true &&
+                status["error"].as_str().is_some_and(|error| !error.is_empty()) {
+                return Err("登录页面未能加载，请检查连接后重试".into());
+            }
+            if !needs_user && status["loading"] == true { continue; }
+            let page = match native_call("evaluate", json!({ "isolated": true, "script": check }), 5).await {
+                Ok(page) => page,
+                Err(_) if needs_user && status["loading"] == true => continue,
+                Err(error) => return Err(error),
+            };
+            if needs_user {
+                match page["state"].as_str() {
+                    Some("ready") => {
+                        let Some(profile) = Self::user_from_json(&page["user"]) else { continue; };
+                        if !self.commit_browser_login(app, profile).await? { continue; }
+                    }
+                    Some("error") if page.get("rateLimitAttempt").is_some() =>
+                        return Err("站点暂时限制了登录状态查询，请稍后重试".into()),
+                    Some("error" | "denied") => return Err("站点未能确认当前登录账号，请稍后重试".into()),
+                    _ => continue,
+                }
+            } else {
+                if page["challenge"] == true { saw_challenge = true; }
+                forum_ready = page["forum"] == true;
+                if !forum_ready || (!saw_challenge && !closed) { continue; }
+                self.sync_cookies_from_webkit(false).await?;
             }
             {
                 let mut rt = self.inner.lock().unwrap();
@@ -4081,6 +4152,7 @@ impl BridgeEngine {
                 rt.fg_challenge_until = None;
                 rt.bg_challenge_until = None;
             }
+            let _ = native_call("hide", json!({}), 5).await;
             let window = uuid::Uuid::new_v4().to_string();
             let remember_tab = format!("(() => {{ try {{ sessionStorage.setItem('__lindoUserWindow', {}); return true; }} catch (_) {{ return false; }} }})()", json!(window));
             let _ = native_call("evaluate", json!({"isolated":true, "script":remember_tab}), 4).await;
@@ -4097,7 +4169,10 @@ impl BridgeEngine {
 
     fn extract_current_user(body: &str) -> Option<UserProfile> {
         let root: Value = serde_json::from_str(body).ok()?;
-        let u = root.get("current_user")?;
+        Self::user_from_json(root.get("current_user")?)
+    }
+
+    fn user_from_json(u: &Value) -> Option<UserProfile> {
         let username = u.get("username")?.as_str()?.trim().to_string();
         if username.is_empty() {
             return None;
@@ -4133,12 +4208,33 @@ impl BridgeEngine {
         })
     }
 
-    fn commit_authenticated_user(&self, app: &AppHandle, profile: UserProfile) {
+    fn forum_account_cookies(store: &Value) -> Option<String> {
+        let cookies = store.get("cookies")?.as_array()?;
+        let find = |name: &str| cookies.iter().filter(|c| {
+            c["name"] == name && c["path"] == "/" &&
+                c["domain"].as_str().is_some_and(|d| d.trim_start_matches('.').eq_ignore_ascii_case("linux.do")) &&
+                c["value"].as_str().is_some_and(|v| !v.is_empty())
+        }).max_by_key(|c| c["hostOnly"].as_bool().unwrap_or(false))
+            .and_then(|c| c["value"].as_str());
+        let mut raw = format!("_t={}", find("_t")?);
+        if let Some(session) = find("_forum_session") { raw.push_str(&format!("; _forum_session={session}")); }
+        Some(raw)
+    }
+
+    async fn commit_browser_login(&self, app: &AppHandle, profile: UserProfile) -> Result<bool, String> {
+        let store = native_call("cookies", json!({}), 5).await?;
+        let Some(cookies) = Self::forum_account_cookies(&store) else { return Ok(false); };
+        self.commit_authenticated_user(app, profile, cookies);
+        Ok(true)
+    }
+
+    fn commit_authenticated_user(&self, app: &AppHandle, profile: UserProfile, cookies: String) {
         let logged_username = profile.username.clone();
         self.session_generation.fetch_add(1, Ordering::SeqCst);
         self.verify_coord.lock().unwrap().reset_on_session_change();
         {
             let mut rt = self.inner.lock().unwrap();
+            rt.last_seeded_token = Self::parse_cookie_map(&cookies).remove("_t").unwrap_or_default();
             rt.last_login_at = Some(Instant::now());
             rt.fg_challenge_until = None;
             rt.bg_challenge_until = None;
@@ -4147,36 +4243,7 @@ impl BridgeEngine {
         }
         {
             let mut st = self.state.lock().unwrap();
-            let switched_account = st
-                .current_user
-                .as_ref()
-                .map(|prev| !prev.username.eq_ignore_ascii_case(&profile.username))
-                .unwrap_or(true);
-            if switched_account {
-                snapshot_active_account_state(&mut st);
-                if let Some(saved) = st
-                    .saved_accounts
-                    .iter()
-                    .find(|a| a.profile.username.eq_ignore_ascii_case(&profile.username))
-                    .cloned()
-                {
-                    st.read_floors = saved.read_floors;
-                    st.drafts = saved.drafts;
-                } else {
-                    st.read_floors.clear();
-                    st.drafts.clear();
-                }
-            }
-            let auth_cookies: String = st
-                .raw_cookies
-                .split(';')
-                .map(|s| s.trim())
-                .filter(|s| s.starts_with("_t=") || s.starts_with("_forum_session="))
-                .collect::<Vec<_>>()
-                .join("; ");
-            st.current_user = Some(profile.clone());
-            st.expired_username = None;
-            Self::upsert_saved_account(&mut st, profile, auth_cookies, false);
+            Self::apply_authenticated_session(&mut st, profile, cookies);
             save_state(&st);
         }
         emit_diag(
@@ -4187,11 +4254,56 @@ impl BridgeEngine {
             &format!("登录会话已就绪 · @{}", logged_username),
             None,
         );
-        let _ = app.emit("lindo://auth-completing", false);
-        let _ = app.emit("lindo://state-updated", ());
     }
 
-    pub async fn start_browser_one_click_auth(&self) -> Result<String, String> {
+    pub async fn refresh_active_profile(&self, profile: UserProfile) -> Result<(), String> {
+        let _account = self.account_lock.read().await;
+        {
+            let mut st = self.state.lock().unwrap();
+            let same_user = match st.current_user.as_ref() {
+                Some(active) if active.user_id > 0 && profile.user_id > 0 => active.user_id == profile.user_id,
+                Some(active) => active.username.eq_ignore_ascii_case(&profile.username),
+                None => Self::parse_cookie_map(&st.raw_cookies).get("_t").is_some_and(|t| !t.is_empty()),
+            };
+            if !same_user { return Err("账号会话已切换，资料更新已取消".into()); }
+            st.current_user = Some(profile);
+            st.expired_username = None;
+            save_state(&st);
+        }
+        let _ = self.sync_cookies_from_webkit(false).await;
+        Ok(())
+    }
+
+    fn apply_authenticated_session(st: &mut PersistedState, profile: UserProfile, cookies: String) {
+        let switched_account = st
+            .current_user
+            .as_ref()
+            .map(|prev| !prev.username.eq_ignore_ascii_case(&profile.username))
+            .unwrap_or(true);
+        if switched_account {
+            snapshot_active_account_state(st);
+            if let Some(saved) = st
+                .saved_accounts
+                .iter()
+                .find(|a| a.profile.username.eq_ignore_ascii_case(&profile.username))
+                .cloned()
+            {
+                st.read_floors = saved.read_floors;
+                st.drafts = saved.drafts;
+            } else {
+                st.read_floors.clear();
+                st.drafts.clear();
+            }
+        }
+        st.account_change_pending = false;
+        st.raw_cookies = cookies.clone();
+        st.current_user = Some(profile.clone());
+        st.expired_username = None;
+        Self::upsert_saved_account(st, profile, cookies, false);
+    }
+
+    pub fn start_browser_one_click_auth(&self, app: &AppHandle) -> Result<String, String> {
+        use tauri_plugin_opener::OpenerExt;
         let (public_pem, private_b64) = crate::crypto_rsa::generate_rsa_keypair()?;
 
         let nonce = uuid::Uuid::new_v4().simple().to_string();
@@ -4200,17 +4312,6 @@ impl BridgeEngine {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
-
-        save_pending_rsa(&PendingRsaDiskRecord {
-            private_base64: private_b64.clone(),
-            nonce: nonce.clone(),
-            created_at_ms: now_ms,
-        });
-        self.inner.lock().unwrap().pending_rsa = Some(PendingRsaGrant {
-            private_base64: private_b64,
-            nonce: nonce.clone(),
-            created_at_ms: now_ms,
-        });
 
         let encode = |s: &str| -> String {
             let mut out = String::new();
@@ -4234,6 +4335,27 @@ impl BridgeEngine {
             encode(&nonce),
             encode("discourse://auth_redirect")
         );
+        {
+            let mut rt = self.inner.lock().unwrap();
+            save_pending_rsa(&PendingRsaDiskRecord {
+                private_base64: private_b64.clone(),
+                nonce: nonce.clone(),
+                created_at_ms: now_ms,
+            });
+            rt.pending_rsa = Some(PendingRsaGrant {
+                private_base64: private_b64,
+                nonce: nonce.clone(),
+                created_at_ms: now_ms,
+            });
+        }
+        if app.opener().open_url(&url, None::<&str>).is_err() {
+            let mut rt = self.inner.lock().unwrap();
+            if rt.pending_rsa.as_ref().is_some_and(|grant| grant.nonce == nonce) {
+                rt.pending_rsa = None;
+                clear_pending_rsa();
+            }
+            return Err("无法打开系统浏览器，请检查默认浏览器设置或使用站内登录".into());
+        }
         Ok(url)
     }
 
@@ -4481,33 +4603,16 @@ impl BridgeEngine {
         source_tag: &str,
         emit_ui_notice: bool,
     ) -> Result<bool, String> {
-        let had_active_account = { self.state.lock().unwrap().current_user.is_some() };
-        if had_active_account {
-            let _ = self.sync_cookies_from_webkit_verified(false, true).await;
-        }
-        let backup = {
-            let st = self.state.lock().unwrap();
-            (st.current_user.clone(), st.raw_cookies.clone())
-        };
-
         let _ = app.emit("lindo://auth-completing", true);
-        let _ = (source_tag, emit_ui_notice);
         let result = self.verify_with_otp(app, otp_token, self.current_is_dark()).await;
         let _ = app.emit("lindo://auth-completing", false);
-        if matches!(result, Ok(true)) {
-            Self::spawn_ephemeral_api_key_revoke(app, revoke_api_key);
-        }
-
-        let succeeded = matches!(result, Ok(true));
-        if !succeeded {
-            if let (Some(prev_user), prev_cookies) = backup {
-                let _ = self.replace_account_cookies(&prev_cookies).await;
-                let mut st = self.state.lock().unwrap();
-                st.current_user = Some(prev_user);
-                st.raw_cookies = prev_cookies;
-                save_state(&st);
-                let _ = app.emit("lindo://state-updated", ());
+        match &result {
+            Ok(true) => Self::spawn_ephemeral_api_key_revoke(app, revoke_api_key),
+            Err(error) => {
+                emit_diag(app, "WARN", "AUTH", source_tag, "站点登录确认未完成", None);
+                if emit_ui_notice { let _ = app.emit("lindo://auth-notice", error); }
             }
+            Ok(false) => {}
         }
         result
     }
@@ -4578,9 +4683,15 @@ impl BridgeEngine {
         }
 
         if !emit_ui_notice {
-            return Err("一次性登录码已失效或已被使用，请在已登录设备重新生成".to_string());
+            return Err("本次登录确认未完成".to_string());
         }
         Ok(false)
+    }
+
+    pub async fn handle_window_redirect(&self, app: &AppHandle, uri: &str, left_site_window: bool) -> Result<bool, String> {
+        // The native host has dismissed this panel. Finish its rollback before consuming the callback.
+        if left_site_window { drop(self.verify_lock.lock().await); }
+        self.handle_auth_redirect(app, uri).await
     }
 
     pub async fn handle_auth_redirect(&self, app: &AppHandle, uri_str: &str) -> Result<bool, String> {
@@ -4635,10 +4746,6 @@ impl BridgeEngine {
                 "未找到待确认的浏览器授权会话（可能已完成或已重置）",
                 None,
             );
-            let _ = app.emit(
-                "lindo://auth-notice",
-                "未找到待确认的授权请求，请重新点击「使用默认浏览器一键授权」",
-            );
             return Ok(false);
         };
 
@@ -4647,7 +4754,14 @@ impl BridgeEngine {
             .unwrap_or_default()
             .as_millis() as u64;
         if now_ms.saturating_sub(grant.created_at_ms) > 900_000 {
-            clear_pending_rsa();
+            {
+                let mut rt = self.inner.lock().unwrap();
+                if rt.pending_rsa.as_ref().is_some_and(|pending| pending.nonce != grant.nonce) {
+                    return Ok(false);
+                }
+                rt.pending_rsa = None;
+                clear_pending_rsa();
+            }
             emit_diag(
                 app,
                 "WARN",
@@ -4770,26 +4884,54 @@ impl BridgeEngine {
             return Ok(false);
         };
 
-        // Guard against duplicate delivery of the exact same callback URI
+        // Only the validated grant can consume this slot. A newer browser attempt may already own it.
         {
             let mut rt = self.inner.lock().unwrap();
             if rt.consumed_nonces.contains(&grant.nonce) {
                 return Ok(true);
+            }
+            if rt.pending_rsa.as_ref().is_some_and(|pending| pending.nonce != grant.nonce) {
+                return Ok(false);
             }
             rt.consumed_nonces.push(grant.nonce.clone());
             if rt.consumed_nonces.len() > 16 {
                 rt.consumed_nonces.remove(0);
             }
             rt.pending_rsa = None;
+            clear_pending_rsa();
         }
-        clear_pending_rsa();
 
         self.redeem_otp_session(app, &otp_token, None, "BrowserAuth", true)
             .await
     }
 
-    pub async fn replace_account_cookies(&self, raw_cookies: &str) -> Result<(), String> {
-        let _acct = self.account_lock.write().await;
+    fn begin_account_change(&self) -> String {
+        let mut st = self.state.lock().unwrap();
+        st.account_change_pending = true;
+        save_state(&st);
+        st.current_user.as_ref().map(|_| st.raw_cookies.clone()).unwrap_or_default()
+    }
+
+    // Rollback leaves the next ordinary request to load its forum document.
+    async fn restore_login_account(&self, raw: &str) -> Result<(), String> {
+        {
+            let mut rt = self.inner.lock().unwrap();
+            rt.origin_ready = false;
+            rt.last_seeded_token = "__unseeded__".into();
+            rt.pending_verified_csrf = None;
+        }
+        native_call("navigate", json!({"url":"about:blank"}), 10).await?;
+        native_call("sweepAuthCookies", json!({"mode":"clear"}), 8).await?;
+        let map = Self::parse_cookie_map(raw);
+        let cookies = Self::account_cookies_to_restore(&map, false);
+        if !cookies.is_empty() { native_call("setCookies", json!({"cookies":cookies}), 10).await?; }
+        let mut st = self.state.lock().unwrap();
+        st.account_change_pending = false;
+        save_state(&st);
+        Ok(())
+    }
+
+    async fn replace_account_cookies_locked(&self, raw_cookies: &str) -> Result<(), String> {
         self.session_generation.fetch_add(1, Ordering::SeqCst);
         self.verify_coord.lock().unwrap().reset_on_session_change();
         native_call("init", json!({}), 10).await?;
@@ -4832,7 +4974,10 @@ impl BridgeEngine {
         if !to_set.is_empty() {
             native_call("setCookies", json!({ "cookies": to_set }), 10).await?;
         }
-        self.inner.lock().unwrap().last_seeded_token = installed_t;
+        {
+            let mut rt = self.inner.lock().unwrap();
+            rt.last_seeded_token = installed_t;
+        }
         let nav_nonce = self.next_nav_nonce();
         self.stamp_leaving_nonce(&nav_nonce).await;
         native_call("navigate", json!({ "url": "https://linux.do/about" }), 10).await?;
@@ -4914,6 +5059,9 @@ impl BridgeEngine {
     }
 
     pub async fn switch_saved_account(&self, app: &AppHandle, username: &str) -> Result<bool, String> {
+        let _account = self.account_lock.write().await;
+        let _navigation = self.nav_lock.write().await;
+        let _cookies = self.cookie_lock.lock().await;
         let target = {
             let st = self.state.lock().unwrap();
             st.saved_accounts
@@ -4927,7 +5075,11 @@ impl BridgeEngine {
         if entry.needs_login || entry.cookies.is_empty() {
             return Ok(false);
         }
-        self.replace_account_cookies(&entry.cookies).await?;
+        let previous = self.begin_account_change();
+        if let Err(error) = self.replace_account_cookies_locked(&entry.cookies).await {
+            self.restore_login_account(&previous).await?;
+            return Err(error);
+        }
         {
             let mut rt = self.inner.lock().unwrap();
             rt.last_login_at = Some(Instant::now());
@@ -4938,26 +5090,35 @@ impl BridgeEngine {
         {
             let mut st = self.state.lock().unwrap();
             apply_switch_saved_account_state(&mut st, username);
+            st.account_change_pending = false;
             save_state(&st);
         }
-        let _ = self.sync_cookies_from_webkit(false).await;
         let _ = app.emit("lindo://state-updated", ());
         Ok(true)
     }
 
     pub async fn logout(&self, app: &AppHandle, remove_saved: bool) -> Result<(), String> {
+        let _account = self.account_lock.write().await;
+        let _navigation = self.nav_lock.write().await;
+        let _cookies = self.cookie_lock.lock().await;
+        let previous = self.begin_account_change();
+        if let Err(error) = self.replace_account_cookies_locked("").await {
+            self.restore_login_account(&previous).await?;
+            return Err(error);
+        }
         {
             let mut st = self.state.lock().unwrap();
             apply_logout_state(&mut st, remove_saved);
+            st.account_change_pending = false;
             save_state(&st);
         }
         self.set_dock_badge(0).await;
-        let _ = self.replace_account_cookies("").await;
         let _ = app.emit("lindo://state-updated", ());
         Ok(())
     }
 
     pub async fn remove_saved_account(&self, app: &AppHandle, username: &str) -> Result<(), String> {
+        let _account = self.account_lock.write().await;
         {
             let mut st = self.state.lock().unwrap();
             st.saved_accounts
@@ -4969,38 +5130,7 @@ impl BridgeEngine {
     }
 
     pub async fn add_account_via_web(&self, app: &AppHandle, is_dark: bool) -> Result<bool, String> {
-        // Snapshot current account (cookies + read_floors + drafts) before clearing auth cookies for new login
-        let _ = self.sync_cookies_from_webkit(false).await;
-        let backup = {
-            let mut st = self.state.lock().unwrap();
-            snapshot_active_account_state(&mut st);
-            let snap = (
-                st.current_user.clone(),
-                st.raw_cookies.clone(),
-                st.read_floors.clone(),
-                st.drafts.clone(),
-            );
-            st.read_floors.clear();
-            st.drafts.clear();
-            save_state(&st);
-            snap
-        };
-        let _ = self.replace_account_cookies("").await;
-        let ok = self.verify_or_login(app, true, is_dark, true).await?;
-        if !ok {
-            let (prev_user, prev_cookies, prev_floors, prev_drafts) = backup;
-            if let Some(prev_user) = prev_user {
-                let _ = self.replace_account_cookies(&prev_cookies).await;
-                let mut st = self.state.lock().unwrap();
-                st.current_user = Some(prev_user);
-                st.raw_cookies = prev_cookies;
-                st.read_floors = prev_floors;
-                st.drafts = prev_drafts;
-                save_state(&st);
-                let _ = app.emit("lindo://state-updated", ());
-            }
-        }
-        Ok(ok)
+        self.verify_or_login(app, true, is_dark, true).await
     }
 
     pub async fn import_manual_credential(
@@ -5066,27 +5196,7 @@ impl BridgeEngine {
             cookie_str.push_str(&format!("; _forum_session={extracted_fs}"));
         }
 
-        self.replace_account_cookies(&cookie_str).await?;
-        let mut me = self
-            .request(app, "https://linux.do/session/current.json", "GET", None, None)
-            .await?;
-        if me.is_challenge {
-            if self.verify_or_login(app, false, is_dark, true).await.unwrap_or(false) {
-                me = self
-                    .request(app, "https://linux.do/session/current.json", "GET", None, None)
-                    .await?;
-            }
-        }
-        if let Some(profile) = Self::extract_current_user(&me.body) {
-            {
-                let mut st = self.state.lock().unwrap();
-                st.raw_cookies = cookie_str;
-            }
-            let _ = self.sync_cookies_from_webkit(true).await;
-            self.commit_authenticated_user(app, profile);
-            return Ok(true);
-        }
-        Err("凭证校验未通过，请确认复制了最新的 _t Cookie 或回调链接".to_string())
+        self.verify_internal(app, SiteWindow::ImportedAccount(&cookie_str), is_dark).await
     }
 
     pub async fn open_forum_web_panel(&self, url: &str, is_dark: bool) -> Result<(), String> {
@@ -5102,7 +5212,7 @@ impl BridgeEngine {
 
     pub async fn fetch_connect_html(&self, app: &AppHandle, is_dark: bool) -> Result<String, String> {
         let _verify_guard = self.verify_lock.lock().await;
-        let _flag = VerifyingFlagGuard::enter(&self.inner);
+        let _flag = VerifyingFlagGuard::enter(&self.inner, false);
         native_call("init", json!({}), 10).await?;
         let _nav = self.nav_lock.write().await;
         let result = async {
@@ -5281,7 +5391,7 @@ mod tests {
         let t = Instant::now();
         eng.inner.lock().unwrap().extend_rate_limit(t, Duration::from_secs(75));
         {
-            let _guard = VerifyingFlagGuard::enter(&eng.inner);
+            let _guard = VerifyingFlagGuard::enter(&eng.inner, false);
             eng.inner.lock().unwrap().extend_rate_limit(t + Duration::from_secs(1), Duration::from_secs(3));
         }
         let rt = eng.inner.lock().unwrap();
@@ -5297,7 +5407,7 @@ mod tests {
         let eng = BridgeEngine::new(PersistedState::default());
         assert!(!eng.inner.lock().unwrap().verifying);
         {
-            let _g = VerifyingFlagGuard::enter(&eng.inner);
+            let _g = VerifyingFlagGuard::enter(&eng.inner, false);
             assert!(eng.inner.lock().unwrap().verifying);
         }
         assert!(!eng.inner.lock().unwrap().verifying);
@@ -5523,6 +5633,53 @@ mod tests {
             resolve_proactive_cf_presentation("route_changed", false, true, false),
             VerifyPresentation::Proactive
         );
+    }
+
+    #[test]
+    fn committing_a_login_keeps_cookies_progress_and_drafts_with_their_owner() {
+        let profile = |name: &str| BridgeEngine::user_from_json(&json!({"username":name,"id":7})).unwrap();
+        let mut state = PersistedState::default();
+        BridgeEngine::apply_authenticated_session(&mut state, profile("alice"), "_t=first".into());
+        state.read_floors.insert("10".into(), 6);
+        state.drafts.insert("reply".into(), serde_json::from_value(json!({
+            "key":"reply", "action":"REPLY", "raw":"alice's draft"
+        })).unwrap());
+
+        state.account_change_pending = true;
+        let interrupted: PersistedState = serde_json::from_value(serde_json::to_value(&state).unwrap()).unwrap();
+        assert!(interrupted.account_change_pending);
+        assert_eq!(interrupted.raw_cookies, "_t=first");
+        BridgeEngine::apply_authenticated_session(&mut state, profile("bob"), "_t=second".into());
+        assert!(!state.account_change_pending);
+        assert_eq!(state.raw_cookies, "_t=second");
+        assert!(state.drafts.is_empty() && state.read_floors.is_empty());
+        state.read_floors.insert("20".into(), 9);
+        BridgeEngine::apply_authenticated_session(&mut state, profile("BOB"), "_t=rotated".into());
+        assert_eq!(state.read_floors["20"], 9);
+        apply_switch_saved_account_state(&mut state, "alice").unwrap();
+        assert_eq!(state.raw_cookies, "_t=first");
+        assert_eq!(state.drafts["reply"].raw, "alice's draft");
+        assert_eq!(state.read_floors["10"], 6);
+        apply_switch_saved_account_state(&mut state, "bob").unwrap();
+        assert_eq!(state.raw_cookies, "_t=rotated");
+        assert_eq!(state.read_floors["20"], 9);
+    }
+
+    #[test]
+    fn login_requires_a_root_forum_session_cookie() {
+        let cookie = |domain, path, name, value, host| json!({
+            "domain":domain, "path":path, "name":name, "value":value, "hostOnly":host
+        });
+        let mut cookies = vec![
+            cookie("connect.linux.do", "/", "_t", "other", true),
+            cookie("linux.do", "/path", "_t", "scoped", true),
+            cookie("linux.do", "/", "_forum_session", "forum", true),
+        ];
+        assert_eq!(BridgeEngine::forum_account_cookies(&json!({"cookies":cookies})), None);
+        cookies.push(cookie("linux.do", "/", "_t", "active", true));
+        cookies.push(cookie(".linux.do", "/", "_t", "domain", false));
+        assert_eq!(BridgeEngine::forum_account_cookies(&json!({"cookies":cookies})).as_deref(),
+            Some("_t=active; _forum_session=forum"));
     }
 
     #[test]

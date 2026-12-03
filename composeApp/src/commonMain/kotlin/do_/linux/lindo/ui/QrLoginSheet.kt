@@ -103,7 +103,6 @@ internal fun QrLoginSheet(
     avatarTemplate: String? = null,
     animatedAvatar: String? = null,
     initialMode: QrLoginMode? = null,
-    onBeforeRedeem: (suspend () -> Unit)? = null,
     onDismiss: () -> Unit,
     onAccepted: () -> Unit
 ) {
@@ -189,7 +188,6 @@ internal fun QrLoginSheet(
         redeemError = null
         scope.launch {
             try {
-                onBeforeRedeem?.invoke()
                 val res = QrLoginManager.acceptScannedQrPayload(trimmed)
                 if (res.isSuccess) {
                     handled = true

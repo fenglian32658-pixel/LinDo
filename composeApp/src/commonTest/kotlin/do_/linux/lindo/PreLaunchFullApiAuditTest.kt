@@ -219,6 +219,13 @@ class PreLaunchFullApiAuditTest {
             "?payload=${URLEncoder.encode(encryptRsaBase64(payloadJson), "UTF-8")}" +
             "&oneTimePassword=${URLEncoder.encode(encryptRsaBase64(expectedOtp), "UTF-8")}"
 
+        val incomplete = redirectUri.substringBefore("&oneTimePassword")
+        var invalidOtpNotices = 0
+        assertFalse(UserApiKeyAuthManager.handleAuthRedirectUri(incomplete) { invalidOtpNotices++ })
+        assertFalse(UserApiKeyAuthManager.handleAuthRedirectUri("$incomplete&oneTimePassword=invalid") { invalidOtpNotices++ })
+        assertEquals(2, invalidOtpNotices)
+        assertNull(UserApiKeyAuthManager.getApiKey())
+        assertNull(UserApiKeyAuthManager.consumePendingOtpToken())
         assertTrue(UserApiKeyAuthManager.handleAuthRedirectUri(redirectUri))
         // one_time_password 授权回跳严禁把无 API 路由权限的 key 写入 activeUserApiKey 污染后续请求头
         assertNull(UserApiKeyAuthManager.getApiKey())
