@@ -610,6 +610,7 @@ export interface ComposerLaunchRequest {
   initialCategoryId?: number;
   initialTitle?: string;
   initialRaw?: string;
+  replyQuote?: string;
   initialTags?: string[];
   draftKeyOverride?: string;
 }

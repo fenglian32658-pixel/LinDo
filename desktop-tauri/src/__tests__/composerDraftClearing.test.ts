@@ -44,9 +44,9 @@ afterEach(async () => {
   host.remove();
   vi.useRealTimers();
 });
-async function open(request: ComposerLaunchRequest = reply, categories: CategoryMeta[] = []) {
+async function open(request: ComposerLaunchRequest = reply, categories: CategoryMeta[] = [], appendQuote?: { text: string; nonce: number }) {
   await act(async () => root.render(React.createElement(ComposerModal, {
-    request, savedDraft: local, categories, exitGuardRef: exitGuard,
+    request, savedDraft: local, categories, appendQuote, exitGuardRef: exitGuard,
     onClose, onPublished: vi.fn(), onTopicEdited: vi.fn(), onTriggerVerify: vi.fn(),
   })));
 }
@@ -59,6 +59,34 @@ async function typeField(field: HTMLInputElement | HTMLTextAreaElement, value: s
 const body = () => host.querySelector("textarea")!;
 const close = () => act(async () => host.querySelector<HTMLButtonElement>('button[title="关闭"]')!.click());
 const tick = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+
+it("focuses the line after each new quote and leaves subsequent caret moves alone", async () => {
+  const quote = { text: '[quote="exlo, post:2, topic:42"]\n选中的段落\n[/quote]\n', nonce: 1 };
+  await open(reply, [], quote);
+  expect(body().value).toBe(quote.text);
+  expect(document.activeElement).toBe(body());
+  expect([body().selectionStart, body().selectionEnd]).toEqual([quote.text.length, quote.text.length]);
+  body().setSelectionRange(2, 2);
+  await open(reply, [], quote);
+  expect(body().selectionStart).toBe(2);
+  await typeField(body(), quote.text + "已有正文");
+  await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="预览"]')!.click());
+  await open(reply, [], { ...quote, nonce: 2 });
+  expect(body().value).toBe(quote.text + "已有正文\n\n" + quote.text);
+  expect(document.activeElement).toBe(body());
+  expect([body().selectionStart, body().selectionEnd]).toEqual([body().value.length, body().value.length]);
+});
+
+it("keeps an existing reply draft when opening from a selected quote", async () => {
+  const draft = "保留这段草稿  ";
+  local = { key: "reply_42", action: "REPLY", raw: draft, title: "", tags: [], sequence, updatedAt: 5, replyToPostNumber: 2 };
+  remote = serverReply(draft);
+  const quote = { text: '[quote="exlo, post:2, topic:42"]\n选中文字\n[/quote]\n', nonce: 1 };
+  await open(reply, [], quote);
+  expect(body().value).toBe(draft + "\n\n" + quote.text);
+  expect(body().selectionStart).toBe(body().value.length);
+  expect(document.activeElement).toBe(body());
+});
 
 it.each([100, 500, 3000])("clears a reply after %i ms without asking to save it, including on reopen", async elapsed => {
   await open();

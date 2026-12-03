@@ -443,6 +443,53 @@ function isDirectImageAssetHref(href: string): boolean {
   );
 }
 
+/** Discourse provides either width or density descriptors within a srcset. Their order is not significant. */
+function largestSrcsetUrl(srcset: string): string {
+  let bestUrl = "";
+  let bestSize = 0;
+  // The URL itself may contain commas (for example a CDN resize query).
+  for (const [, url, descriptor] of srcset.trim().matchAll(/(?:^|,\s*)(\S+?)(?:\s+(\d*\.?\d+)[wx]\s*(?=,|$)|(?=,\s|$))/g)) {
+    const size = Number(descriptor ?? 1);
+    if (size > bestSize) {
+      bestSize = size;
+      bestUrl = url;
+    }
+  }
+  return bestUrl;
+}
+
+function httpImageLink(raw: string | null | undefined): string {
+  const href = raw?.trim();
+  if (!href || href.startsWith("#")) return "";
+  try {
+    const url = new URL(href, "https://linux.do/");
+    return url.protocol === "https:" || url.protocol === "http:" ? url.href : "";
+  } catch {
+    return "";
+  }
+}
+
+function postImageSources(img: HTMLImageElement): { preview: string; full: string } {
+  const anchor = img.closest("a");
+  const href = httpImageLink(anchor?.getAttribute("href"));
+  const isLightbox = anchor?.matches("a.lightbox, .lightbox-wrapper > a");
+  const linked = isLightbox || isDirectImageAssetHref(href) ? href : "";
+  const src = img.getAttribute("src") || img.getAttribute("data-src") || "";
+  const originalSrc = /\/original\//i.test(src.split(/[?#]/, 1)[0]) ? src : "";
+  // A lightbox can link to a resized image and expose the original separately for download.
+  const full = (!/\/optimized\//i.test(linked.split(/[?#]/, 1)[0]) && linked) ||
+    (isLightbox && httpImageLink(anchor?.getAttribute("data-download-href"))) ||
+    img.getAttribute("data-orig-src") ||
+    img.getAttribute("data-full-src") ||
+    originalSrc ||
+    linked ||
+    img.getAttribute("data-large-src") ||
+    largestSrcsetUrl(img.getAttribute("srcset") || "") ||
+    src;
+  const preview = src || img.getAttribute("data-small-upload") || full;
+  return { preview: resolveForumAssetUrl(preview), full: resolveForumAssetUrl(full || preview) };
+}
+
 function hasVisibleAnchorText(anchor: HTMLAnchorElement): boolean {
   if (!anchor.querySelector(".meta")) {
     return Boolean((anchor.textContent || "").trim());
@@ -462,10 +509,6 @@ function normalizeImageAnchors(doc: Document): void {
       anchor.querySelector<HTMLImageElement>("img:not(.emoji):not(.avatar):not(.site-icon)") ||
       anchor.querySelector<HTMLImageElement>("img");
     if (img) {
-      const fullHref = anchor.getAttribute("href");
-      if (fullHref && !img.getAttribute("data-full-src")) {
-        img.setAttribute("data-full-src", resolveForumAssetUrl(fullHref));
-      }
       anchor.querySelectorAll(".meta").forEach((m) => m.remove());
       anchor.replaceWith(img);
     } else if (!hasVisibleAnchorText(anchor)) {
@@ -484,9 +527,6 @@ function normalizeImageAnchors(doc: Document): void {
     const href = (anchor.getAttribute("href") || "").trim();
     const imgCanonical = img.getAttribute("data-canonical-src") || img.getAttribute("src") || "";
     if (isDirectImageAssetHref(href) || (href && resolveForumAssetUrl(href) === imgCanonical)) {
-      if (href && !img.getAttribute("data-full-src")) {
-        img.setAttribute("data-full-src", resolveForumAssetUrl(href));
-      }
       anchor.querySelectorAll(".meta").forEach((m) => m.remove());
       anchor.replaceWith(img);
     } else {
@@ -693,53 +733,31 @@ export function prepareCookedHtml(
 
     if (el instanceof HTMLImageElement) {
       const rawSrcset = (el.getAttribute("srcset") || "").trim();
-      const bestSrcsetCandidate = rawSrcset
-        ? rawSrcset
-            .split(",")
-            .map((part) => part.trim().split(/\s+/)[0] || "")
-            .filter(Boolean)
-            .pop() || ""
-        : "";
-      const rawFullCandidate =
-        el.getAttribute("data-full-src") ||
-        el.getAttribute("data-orig-src") ||
-        el.getAttribute("data-large-src") ||
-        bestSrcsetCandidate ||
-        "";
-      if (rawFullCandidate && !el.getAttribute("data-full-src")) {
-        el.setAttribute("data-full-src", resolveForumAssetUrl(rawFullCandidate));
-      }
-      const rawSrc =
-        el.getAttribute("src") ||
-        el.getAttribute("data-orig-src") ||
-        el.getAttribute("data-small-upload") ||
-        "";
+      const { preview, full } = postImageSources(el);
+      if (full) el.setAttribute("data-full-src", full);
       let resolvedImmediateCache = false;
-      let resolvedUrl = "";
       let stripCrossOriginSrcset = false;
-      if (rawSrc) {
-        const resolved = resolveForumAssetUrl(rawSrc);
-        resolvedUrl = resolved;
-        el.setAttribute("data-canonical-src", resolved);
-        if (needsSameOriginMediaBridge(resolved)) {
+      if (preview) {
+        el.setAttribute("data-canonical-src", preview);
+        if (needsSameOriginMediaBridge(preview)) {
           stripCrossOriginSrcset = true;
-          const cachedBlob = getCachedForumMediaBlobUrl(resolved);
+          const cachedBlob = getCachedForumMediaBlobUrl(preview);
           if (cachedBlob) {
             el.setAttribute("src", cachedBlob);
             resolvedImmediateCache = true;
           } else {
             el.setAttribute("src", TRANSPARENT_1PX_GIF);
-            el.setAttribute("data-lindo-src", resolved);
+            el.setAttribute("data-lindo-src", preview);
           }
         } else {
-          el.setAttribute("src", resolved);
+          el.setAttribute("src", preview);
         }
       }
       el.setAttribute("loading", "lazy");
       el.setAttribute("decoding", "async");
 
-      if (isContentImageForSkeleton(el, resolvedUrl)) {
-        const dims = extractImageDimensions(el, resolvedUrl);
+      if (isContentImageForSkeleton(el, preview)) {
+        const dims = extractImageDimensions(el, preview);
         const rawWidthAttr = (el.getAttribute("width") || "").trim();
         const curStyle = el.getAttribute("style") || "";
         const hasPercentageWidth =
@@ -1016,6 +1034,7 @@ export interface PostReplyPreviewMeta {
   hasTable: boolean;
   imageCount: number;
   firstImageUrl: string | null;
+  firstImageFullUrl: string | null;
   isLongOrRich: boolean;
   leadingQuotedFloor: number | null;
   leadingQuotedTopicId: number | null;
@@ -1026,7 +1045,7 @@ const replyPreviewCache = new Map<string, PostReplyPreviewMeta>();
 /**
  * Extracts a clean, human-readable core content preview from a Discourse `cooked` HTML post
  * (aligned with Mobile `CommunityPostContent` + enriched for Desktop wide-screen reading).
- * Cached in-memory by `postId + html.length` for O(1) zero-reflow 144Hz scrolling!
+ * Cached in-memory by post ID and HTML for O(1) zero-reflow 144Hz scrolling!
  */
 export function extractPostReplyPreview(postId: number, rawHtml: string): PostReplyPreviewMeta {
   if (!rawHtml) {
@@ -1037,12 +1056,13 @@ export function extractPostReplyPreview(postId: number, rawHtml: string): PostRe
       hasTable: false,
       imageCount: 0,
       firstImageUrl: null,
+      firstImageFullUrl: null,
       isLongOrRich: false,
       leadingQuotedFloor: null,
       leadingQuotedTopicId: null,
     };
   }
-  const cacheKey = `${postId}:${rawHtml.length}`;
+  const cacheKey = `${postId}:${rawHtml}`;
   const hit = replyPreviewCache.get(cacheKey);
   if (hit) return hit;
 
@@ -1088,6 +1108,7 @@ export function extractPostReplyPreview(postId: number, rawHtml: string): PostRe
 
   let imageCount = 0;
   let firstImageUrl: string | null = null;
+  let firstImageFullUrl: string | null = null;
   targetRoot.querySelectorAll("img").forEach((img) => {
     if (img.classList.contains("avatar")) {
       img.remove();
@@ -1098,15 +1119,12 @@ export function extractPostReplyPreview(postId: number, rawHtml: string): PostRe
       img.replaceWith(doc.createTextNode(alt));
       return;
     }
-    const rawSrc =
-      img.getAttribute("src") ||
-      img.getAttribute("data-orig-src") ||
-      img.getAttribute("data-small-upload") ||
-      "";
-    if (rawSrc) {
+    const { preview, full } = postImageSources(img);
+    if (preview) {
       imageCount += 1;
       if (!firstImageUrl) {
-        firstImageUrl = resolveForumAssetUrl(rawSrc);
+        firstImageUrl = preview;
+        firstImageFullUrl = full;
       }
     }
     img.remove();
@@ -1152,6 +1170,7 @@ export function extractPostReplyPreview(postId: number, rawHtml: string): PostRe
     hasTable,
     imageCount,
     firstImageUrl,
+    firstImageFullUrl,
     isLongOrRich,
     leadingQuotedFloor,
     leadingQuotedTopicId,

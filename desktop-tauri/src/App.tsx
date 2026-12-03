@@ -456,6 +456,8 @@ export const App: React.FC = () => {
   );
 
   const launchOrAppendComposer = useCallback((req: ComposerLaunchRequest) => {
+    const text = req.replyQuote || req.initialRaw;
+    const insertion = text ? { text, nonce: Date.now() + Math.random() } : null;
     setComposerReq((prev) => {
       let enriched = req;
       if ((req.action === "REPLY" || req.action === "EDIT") && req.topicId) {
@@ -496,12 +498,7 @@ export const App: React.FC = () => {
         prev.topicId &&
         prev.topicId === enriched.topicId
       ) {
-        if (enriched.initialRaw) {
-          setComposerAppendQuote({
-            text: enriched.initialRaw,
-            nonce: Date.now() + Math.random(),
-          });
-        }
+        if (insertion) setComposerAppendQuote(insertion);
         return {
           ...prev,
           topicTitle: enriched.topicTitle ?? prev.topicTitle,
@@ -513,7 +510,7 @@ export const App: React.FC = () => {
           replyToSnippet: enriched.replyToSnippet,
         };
       }
-      setComposerAppendQuote(null);
+      setComposerAppendQuote(req.replyQuote ? insertion : null);
       return enriched;
     });
   }, []);

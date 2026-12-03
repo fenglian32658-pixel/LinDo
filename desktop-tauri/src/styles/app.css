@@ -530,6 +530,18 @@ html.lindo-scrolling .lindo-feed-card[data-selected="false"]:hover:not(:active) 
   animation: lindo-concentric-spin 0.72s linear infinite;
 }
 
+@keyframes lindo-refresh-sway {
+  from { transform: translateX(-3px) rotate(-11deg); }
+  to { transform: translateX(3px) rotate(11deg); }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  html:not(.lindo-reduce-motion) .lindo-refresh-mascot {
+    transform-origin: center 80%;
+    animation: lindo-refresh-sway 480ms cubic-bezier(0.4, 0, 0.2, 1) infinite alternate;
+  }
+}
+
 /* Titlebar drag marker — handled surgically in JS only on narrow header strips after >=4px pointer movement; NEVER use -webkit-app-region: drag so screenshot overlays & mouse drags are never interrupted */
 .lindo-drag-region {
   cursor: default;

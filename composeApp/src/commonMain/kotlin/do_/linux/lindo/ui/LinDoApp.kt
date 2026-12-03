@@ -240,6 +240,8 @@ import do_.linux.lindo.core.network.UploadedMediaResult
 import do_.linux.lindo.core.network.UserAccountPreferencesSnapshot
 import do_.linux.lindo.core.network.SavedAccounts
 import do_.linux.lindo.core.network.UserApiKeyAuthManager
+import do_.linux.lindo.core.network.WebPagePurpose
+import do_.linux.lindo.core.network.webPagePurpose
 import do_.linux.lindo.core.compose.*
 import do_.linux.lindo.core.diagnostics.DiagnosticCategory
 import do_.linux.lindo.core.diagnostics.LinDoDiagnosticLogger
@@ -1991,7 +1993,7 @@ internal fun LinDoApp(
     var showAuthSheet by remember { mutableStateOf(false) }
     var qrLoginSheetMode by remember { mutableStateOf<QrLoginMode?>(null) }
     var authStatusHint by remember { mutableStateOf<String?>(null) }
-    var authCompleting by remember { mutableStateOf(UserApiKeyAuthManager.pendingOtpToken != null) }
+    var otpExchangeInProgress by remember { mutableStateOf(UserApiKeyAuthManager.pendingOtpToken != null) }
     var showSiteVerifySheet by remember { mutableStateOf(false) }
     var lastSiteVerifiedAtMs by remember { mutableStateOf<Long?>(null) }
     var verificationFeedbackNotice by remember { mutableStateOf<String?>(null) }
@@ -2036,6 +2038,8 @@ internal fun LinDoApp(
     var sessionExpiredBannerUser by remember { mutableStateOf<String?>(UserApiKeyAuthManager.expiredSessionUsername) }
     var guestLoginPrompt by remember { mutableStateOf<GuestLoginPrompt?>(null) }
     var activeWebLoginUrl by remember { mutableStateOf<String?>(null) }
+    val loginPageOpen = remember(activeWebLoginUrl) { activeWebLoginUrl?.let(::webPagePurpose) == WebPagePurpose.LOGIN }
+    val authCompleting = otpExchangeInProgress || loginPageOpen
     var fullUserProfile by remember { mutableStateOf<UserFullProfileSummary?>(UserApiKeyAuthManager.fullProfileCache) }
     var liveUnreadNotificationCount by remember {
         mutableIntStateOf(
@@ -2794,7 +2798,7 @@ internal fun LinDoApp(
     DisposableEffect(Unit) {
         val prevCallback = UserApiKeyAuthManager.onAuthStateChanged
         UserApiKeyAuthManager.onAuthStateChanged = {
-            if (UserApiKeyAuthManager.pendingOtpToken != null) authCompleting = true
+            if (UserApiKeyAuthManager.pendingOtpToken != null) otpExchangeInProgress = true
             prevCallback?.invoke()
             authVersion++
         }
@@ -3075,21 +3079,21 @@ internal fun LinDoApp(
     LaunchedEffect(Unit) {
         androidx.compose.runtime.snapshotFlow { authVersion to UserApiKeyAuthManager.authStateTick.value }.collect {
             val otp = UserApiKeyAuthManager.consumePendingOtpToken() ?: return@collect
-            if (otp.isNotBlank() && hasEmbeddedWebLogin && UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit) {
-                UserApiKeyAuthManager.onPrepareFreshAuthExchange?.invoke()
-                showAuthSheet = false
-                authStatusHint = null
-                val segment = java.net.URLEncoder.encode(otp, "UTF-8").replace("+", "%20")
-                LinDoDiagnosticLogger.info(DiagnosticCategory.AUTH, "BrowserAuth", "已打开站点的一次性授权确认页")
-                openWebPage("https://linux.do/session/otp/$segment")
-                return@collect
-            }
-            authCompleting = true
+            otpExchangeInProgress = true
             try {
+                val platformOwnsVerification = UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit
+                if (otp.isNotBlank() && hasEmbeddedWebLogin && platformOwnsVerification) {
+                    UserApiKeyAuthManager.onPrepareFreshAuthExchange?.invoke()
+                    showAuthSheet = false
+                    authStatusHint = null
+                    val segment = java.net.URLEncoder.encode(otp, "UTF-8").replace("+", "%20")
+                    openWebPage("https://linux.do/session/otp/$segment")
+                    LinDoDiagnosticLogger.info(DiagnosticCategory.AUTH, "BrowserAuth", "已打开站点的一次性授权确认页")
+                    return@collect
+                }
                 var sessionAccepted = false
                 var otpRejected = false
                 var challenged = false
-                val platformOwnsVerification = UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit
                 var redeemed = LinuxDoRepository.redeemOtpSilently(
                     otp = otp,
                     onSessionAccepted = { sessionAccepted = true },
@@ -3159,7 +3163,7 @@ internal fun LinDoApp(
                     showAuthSheet = true
                 }
             } finally {
-                authCompleting = false
+                otpExchangeInProgress = false
             }
         }
     }
@@ -3389,6 +3393,9 @@ internal fun LinDoApp(
         )
         activeWebLoginUrl = null
         PlatformWebLoginHost.armOneShotForceRefresh(false)
+        if (closedUrl?.let(::webPagePurpose) == WebPagePurpose.LOGIN) {
+            LinDoDiagnosticLogger.info(DiagnosticCategory.AUTH, "WebLogin", "用户关闭了登录页")
+        }
         if (closedUrl == "https://connect.linux.do/#lindo-connect-verify") {
             finishConnectModalWaiters(null)
             return
@@ -5652,6 +5659,7 @@ internal fun LinDoApp(
                                     finishVerifyWaiters(VerificationDialogResult.Passed)
                                     if (completingLogin && UserApiKeyAuthManager.isAuthorized()) {
                                         currentTab = MainTab.HOME
+                                        LinDoDiagnosticLogger.info(DiagnosticCategory.AUTH, "WebLogin", "已关闭登录页并返回首页")
                                         mobileShowingDetail = false
                                         activeTopicSummary = null
                                         activeTopicDetail = null

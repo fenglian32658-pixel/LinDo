@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   classifyExternalUrl,
+  extractPostReplyPreview,
   parseInternalForumLink,
   parseInternalTopicLink,
   prepareCookedHtml,
@@ -227,6 +228,28 @@ describe("prepareCookedHtml — Discourse rich content & regressions", () => {
     );
     expect(textImageLink?.textContent?.trim()).toBe("查看原图");
     expect(textImageLink?.hasAttribute("data-image-link")).toBe(false);
+  });
+
+  it.each(['class="lightbox"', ""])("keeps the original link ahead of responsive thumbnails (%s)", (attrs) => {
+    const thumb = "https://cdn3.ldstatic.com/optimized/small.jpg";
+    const original = "https://linux.do/uploads/short-url/large.jpg?download=1";
+    const html = `<a ${attrs} href="/uploads/short-url/large.jpg?download=1"><img src="${thumb}" srcset="${thumb} 1x, /medium.jpg 2x" width="180" height="320"></a>`;
+    const doc = new DOMParser().parseFromString(prepareCookedHtml(html), "text/html");
+    expect(doc.querySelector("img")?.dataset.canonicalSrc).toBe(thumb);
+    expect(doc.querySelector("img")?.dataset.fullSrc).toBe(original);
+    expect(extractPostReplyPreview(81, html)).toMatchObject({ firstImageUrl: thumb, firstImageFullUrl: original });
+  });
+
+  it("opens the supplied download original when the lightbox itself links to a resized image", () => {
+    const html = `<a class="lightbox" href="/uploads/default/optimized/fit.jpg" data-download-href="/uploads/short-url/original.jpg"><img src="/thumb.jpg"></a>`;
+    const doc = new DOMParser().parseFromString(prepareCookedHtml(html), "text/html");
+    expect(doc.querySelector("img")?.dataset.fullSrc).toBe("https://linux.do/uploads/short-url/original.jpg");
+  });
+
+  it.each(["1600w, /small.jpg 400w", "2x, /small.jpg 1x"])("chooses the largest unlinked candidate for %s", (descriptors) => {
+    const html = `<img src="/thumb.jpg" srcset="/large.jpg ${descriptors}">`;
+    const doc = new DOMParser().parseFromString(prepareCookedHtml(html), "text/html");
+    expect(doc.querySelector("img")?.dataset.fullSrc).toBe("https://linux.do/large.jpg");
   });
 });
 

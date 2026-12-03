@@ -892,6 +892,14 @@ export const HomeFeedPane: React.FC<HomeFeedPaneProps> = ({
 
       {/* 5. 主话题滚动容器（原生 120Hz/144Hz WebKit 合成器滚动 + 0.5px 内缩细分隔线） */}
       <div className="relative flex-1 min-h-0">
+        {isLoading && topics.length > 0 && (
+          <div className="pointer-events-none absolute inset-0 z-10 grid place-items-center">
+            <div role="status" className="flex items-center gap-2 rounded-full border border-[var(--hairline)] bg-[var(--card-surface)] px-3.5 py-1.5 text-xs font-medium text-[var(--ink-primary)] shadow-md">
+              <MascotExpression expression="wink" sizePx={26} className="lindo-refresh-mascot" />
+              正在刷新
+            </div>
+          </div>
+        )}
         <div ref={scrollRef} className="lindo-scroll h-full w-full">
           {isLoading && topics.length === 0 ? (
             /* 无缝 GPU 流光骨架屏（适配宽松双行 / 紧凑单行双模式，循环首尾 100% 无跳帧） */

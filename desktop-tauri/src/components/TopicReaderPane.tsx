@@ -245,8 +245,9 @@ const NOTIFICATION_LEVELS: Array<{ level: number; label: string; desc: string }>
 
 const ReplyThumbPreview = React.memo<{
   url: string;
+  fullUrl: string;
   onOpenLightbox: (src: string) => void;
-}>(({ url, onOpenLightbox }) => {
+}>(({ url, fullUrl, onOpenLightbox }) => {
   const src = useForumImageSrc(url);
   if (!src) return null;
   return (
@@ -256,13 +257,13 @@ const ReplyThumbPreview = React.memo<{
       title="点击预览原楼配图"
       onClick={(e) => {
         e.stopPropagation();
-        onOpenLightbox(url);
+        onOpenLightbox(fullUrl);
       }}
       onKeyDown={(e) => {
         if (e.key === "Enter" || e.key === " ") {
           e.preventDefault();
           e.stopPropagation();
-          onOpenLightbox(url);
+          onOpenLightbox(fullUrl);
         }
       }}
       className="ml-2 h-9 w-9 shrink-0 overflow-hidden rounded-lg transition-opacity hover:opacity-85 cursor-pointer"
@@ -3070,6 +3071,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                           {parentPreviewMeta?.firstImageUrl && (
                             <ReplyThumbPreview
                               url={parentPreviewMeta.firstImageUrl}
+                              fullUrl={parentPreviewMeta.firstImageFullUrl || parentPreviewMeta.firstImageUrl}
                               onOpenLightbox={onOpenImageLightbox}
                             />
                           )}
@@ -3577,7 +3579,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                           replyToAvatarTemplate: post.avatarTemplate,
                           replyToAnimatedAvatar: post.animatedAvatar,
                           replyToSnippet: plain,
-                          initialRaw: `[quote="${post.username}, post:${post.postNumber}, topic:${summary.id}"]\n${plain}\n[/quote]\n\n`,
+                          replyQuote: `[quote="${post.username}, post:${post.postNumber}, topic:${summary.id}"]\n${plain}\n[/quote]\n`,
                         });
                       };
 
@@ -4858,7 +4860,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                 replyToAvatarTemplate: captured.post.avatarTemplate,
                 replyToAnimatedAvatar: captured.post.animatedAvatar,
                 replyToSnippet: captured.text.slice(0, 180),
-                initialRaw: `[quote="${captured.post.username}, post:${captured.post.postNumber}, topic:${summary.id}"]\n${captured.text}\n[/quote]\n\n`,
+                replyQuote: `[quote="${captured.post.username}, post:${captured.post.postNumber}, topic:${summary.id}"]\n${captured.text}\n[/quote]\n`,
               });
             }}
             className="flex items-center gap-1.5 text-[12px] font-medium text-white cursor-pointer"

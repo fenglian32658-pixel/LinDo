@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ForumComposerTools } from "./ForumComposerTools";
 import { expandForumTemplate } from "../lib/composerTemplates";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -401,7 +401,8 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
   liveMeta.current = { title, categoryId, tags };
   const uploadSeqRef = useRef<number>(0);
   const createdBlobUrlsRef = useRef<string[]>([]);
-  const lastAppendedNonceRef = useRef<number>(0);
+  const lastAppendedNonceRef = useRef<number | null>(null);
+  const pendingQuoteBody = useRef<string | null>(null);
   const composerOpenedAtRef = useRef<number>(Date.now());
   const firstTypedAtRef = useRef<number | null>(null);
   const openingDraft = useRef({ raw, title, categoryId, tags, floor: request.replyToPostNumber });
@@ -446,28 +447,26 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
     };
   }, []);
 
-  // Append newly selected reader quote directly into the active composer without resetting draft!
-  useEffect(() => {
-    if (!appendQuote || !appendQuote.text || appendQuote.nonce === lastAppendedNonceRef.current) {
-      return;
-    }
+  useLayoutEffect(() => {
+    if (!appendQuote?.text || appendQuote.nonce === lastAppendedNonceRef.current) return;
     lastAppendedNonceRef.current = appendQuote.nonce;
-    setRaw((prev) => {
-      const prefix = prev.trim().length > 0 ? `${prev.replace(/\s+$/, "")}\n\n` : "";
-      return `${prefix}${appendQuote.text}`;
-    });
-    if (viewMode === "PREVIEW") {
-      setViewMode("SOURCE");
-    }
-    requestAnimationFrame(() => {
-      const el = bodyTextareaRef.current;
-      if (el) {
-        el.focus();
-        el.setSelectionRange(el.value.length, el.value.length);
-        el.scrollTop = el.scrollHeight;
-      }
-    });
+    const draft = rawRef.current;
+    const separator = !draft || draft.endsWith("\n\n") ? "" : draft.endsWith("\n") ? "\n" : "\n\n";
+    const next = draft + separator + appendQuote.text;
+    pendingQuoteBody.current = next;
+    rawRef.current = next;
+    setRaw(next);
+    if (viewMode === "PREVIEW") setViewMode("SOURCE");
   }, [appendQuote, viewMode]);
+
+  useLayoutEffect(() => {
+    const el = bodyTextareaRef.current;
+    if (!el || raw !== pendingQuoteBody.current) return;
+    pendingQuoteBody.current = null;
+    el.focus();
+    el.setSelectionRange(el.value.length, el.value.length);
+    el.scrollTop = el.scrollHeight;
+  }, [raw, viewMode]);
 
   // 120fps DOM-direct vertical resize handle for bottom half-screen reply drawer
   const startDrawerResize = (e: React.MouseEvent) => {

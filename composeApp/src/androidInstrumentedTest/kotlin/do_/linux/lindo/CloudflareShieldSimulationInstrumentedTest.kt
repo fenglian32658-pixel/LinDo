@@ -7,6 +7,7 @@ import android.webkit.CookieManager
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
@@ -18,6 +19,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performTouchInput
 import androidx.core.view.descendants
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -415,7 +417,8 @@ class CloudflareShieldSimulationInstrumentedTest {
             }
         }
         launchAndWaitReady()
-        mainHandler.post { UserApiKeyAuthManager.acceptExternalOtpLogin("fixture") }
+        scenario!!.onActivity { UserApiKeyAuthManager.logout() }
+        scenario!!.onActivity { UserApiKeyAuthManager.acceptExternalOtpLogin("fixture") }
         composeRule.waitUntil(15_000) { documentLoads.get() == 1 }
         composeRule.waitUntil(15_000) {
             var found = false
@@ -430,8 +433,43 @@ class CloudflareShieldSimulationInstrumentedTest {
             found
         }
         composeRule.waitUntil(15_000) { UserApiKeyAuthManager.currentUser?.username == "window_user" }
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodesWithTag("auth_completion_loading").fetchSemanticsNodes().isEmpty() &&
+                composeRule.onAllNodesWithTag("home_top_glass_bar").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithText("发现").performTouchInput { click() }
+        composeRule.onNodeWithTag("discover_hot_topics_section").assertExists()
         assertEquals(1, documentLoads.get())
         assertEquals(0, backgroundOtp.get())
+    }
+
+    @Test
+    fun cancellingBrowserConfirmationLeavesLoginUsableInTheForeground() {
+        val confirmationLoaded = AtomicBoolean()
+        val loginLoaded = AtomicBoolean()
+        MainActivity.webViewTestInterceptor = MainActivity.WebViewTestInterceptor { role, req ->
+            if (req.url.host == "linux.do" && req.isForMainFrame) {
+                if (role == MainActivity.WebViewHostRole.INTERACTIVE_MODAL) {
+                    when (req.url.path) {
+                        "/session/otp/cancel-fixture" -> confirmationLoaded.set(true)
+                        "/login" -> loginLoaded.set(true)
+                    }
+                }
+                htmlResp(200, "OK", "<p>等待用户登录</p>")
+            } else empty204()
+        }
+        launchAndWaitReady()
+        scenario!!.onActivity { UserApiKeyAuthManager.logout() }
+        scenario!!.onActivity { UserApiKeyAuthManager.acceptExternalOtpLogin("cancel-fixture") }
+        composeRule.waitUntil(15_000) { confirmationLoaded.get() }
+        composeRule.onNodeWithText("关闭").performTouchInput { click() }
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodesWithText("关闭").fetchSemanticsNodes().isEmpty() &&
+                composeRule.onAllNodesWithTag("auth_completion_loading").fetchSemanticsNodes().isEmpty()
+        }
+        assertFalse(UserApiKeyAuthManager.isAuthorized())
+        composeRule.onNodeWithText("使用 Linuxdo 登录").performTouchInput { click() }
+        composeRule.waitUntil(5_000) { loginLoaded.get() }
     }
 
     @Test
