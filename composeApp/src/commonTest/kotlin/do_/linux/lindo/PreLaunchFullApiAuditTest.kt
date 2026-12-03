@@ -10,6 +10,9 @@ import do_.linux.lindo.core.connect.UserPresenceService
 import do_.linux.lindo.core.model.PostItemModel
 import do_.linux.lindo.core.model.PrivateMessageSendOutcome
 import do_.linux.lindo.core.model.UserFullProfileSummary
+import do_.linux.lindo.core.network.ApiFailureKind
+import do_.linux.lindo.core.network.ApiReadException
+import do_.linux.lindo.core.network.checkedApiBody
 import do_.linux.lindo.core.network.CookieSentinel
 import do_.linux.lindo.core.network.LinuxDoRepository
 import do_.linux.lindo.core.network.PlatformMediaPicker
@@ -41,6 +44,7 @@ import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
@@ -48,6 +52,16 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class PreLaunchFullApiAuditTest {
+    @Test
+    fun localDnsFailureAndSiteGatewayErrorsHaveDifferentRetryMessages() {
+        fun failure(status: Int, body: String) = assertFailsWith<ApiReadException> {
+            checkedApiBody(status to body)
+        }.kind
+        assertEquals(ApiFailureKind.Connection, failure(502, "DoH unavailable and OS DNS failed for linux.do: offline"))
+        assertEquals(ApiFailureKind.Server, failure(502, "Bad Gateway"))
+        assertEquals(ApiFailureKind.RateLimited, failure(429, ""))
+    }
+
 
     private var savedHttpExecutor = UserApiKeyAuthManager.webViewHttpExecutor
     private var savedUploadExecutor = PlatformMediaPicker.webViewUploadExecutor

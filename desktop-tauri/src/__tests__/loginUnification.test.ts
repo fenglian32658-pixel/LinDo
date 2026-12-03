@@ -376,12 +376,10 @@ describe("QrLoginModal & AuthModal parity and clean account management", () => {
 
   it("exposes 登录二维码 entry in logged-in AuthModal and routes guest add-account to GuestLoginGuideModal", () => {
     const saved: SavedAccountEntry[] = [
-      { profile: SAMPLE_USER, cookies: "_t=abc", needsLogin: false, readFloors: {} },
+      { profile: SAMPLE_USER, needsLogin: false },
       {
         profile: { ...SAMPLE_USER, userId: 102, username: "expired_u", displayName: "Expired" },
-        cookies: "",
         needsLogin: true,
-        readFloors: {},
       },
     ];
     const onOpenQrGenerate = vi.fn();

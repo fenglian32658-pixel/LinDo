@@ -4875,9 +4875,7 @@ export async function checkAppUpdateInRust(): Promise<DesktopUpdateInfo> {
 
 export async function downloadAndInstallUpdateInRust(info: DesktopUpdateInfo): Promise<string> {
   return invoke<string>("download_and_install_update", {
-    zipUrl: info.zipUrl,
-    dmgUrl: info.dmgUrl,
-    expectedSha256: info.sha256,
+    expectedVersion: info.latestVersion,
   });
 }
 

@@ -196,6 +196,7 @@ export const App: React.FC = () => {
   const [hasMoreTopics, setHasMoreTopics] = useState(true);
   const [feedLoading, setFeedLoading] = useState(false);
   const [loadingMoreTopics, setLoadingMoreTopics] = useState(false);
+  const manualVerifyInFlight = useRef(false);
   const verificationBlocked = useRef({ feed: false, more: false, reader: false, message: false });
   const [feedError, setFeedError] = useState<string | null>(null);
   const [feedRetryAt, setFeedRetryAt] = useState(0);
@@ -369,6 +370,7 @@ export const App: React.FC = () => {
     const boot = await bootstrapApp();
     const username = boot.state.currentUser?.username ?? null;
     if (accountOwner.current !== undefined && accountOwner.current !== username) {
+      verificationBlocked.current = { feed: false, more: false, reader: false, message: false };
       ++feedGenerationRef.current;
       ++topicReqSeqRef.current;
       ++msgReqSeqRef.current;
@@ -412,8 +414,11 @@ export const App: React.FC = () => {
       categoryId?: number | null;
       tag?: string | null;
       silent?: boolean;
+      reason?: "verification" | "manual";
     }) => {
       const reqGen = ++feedGenerationRef.current;
+      verificationBlocked.current.feed = false;
+      verificationBlocked.current.more = false;
       setLoadingMoreTopics(false);
       const sort = opts?.sort ?? currentSort;
       const period = opts?.period ?? topPeriod;
@@ -424,9 +429,12 @@ export const App: React.FC = () => {
         setFeedLoading(true);
       }
       setFeedError(null);
+      setFeedRetryAt(0);
       setLoadMoreError(null);
       setPendingFeed(createEmptyPendingFeedSnapshot());
 
+      const trace = `request=${reqGen} sort=${sort} source=${opts?.reason ?? "view"}`;
+      if (opts?.reason) diagLog("INFO", "NETWORK", "HomeFeed", "开始刷新话题列表", trace);
       try {
         const res = await fetchTopicFeed({
           sort,
@@ -437,6 +445,7 @@ export const App: React.FC = () => {
           username: currentUser?.username,
         });
         if (reqGen !== feedGenerationRef.current) return;
+        if (opts?.reason) diagLog("INFO", "NETWORK", "HomeFeed", "话题列表刷新成功", `${trace} topics=${res.topics.length}`);
         setTopics(res.topics);
         setFeedPage(0);
         setHasMoreTopics(res.hasMore);
@@ -444,6 +453,10 @@ export const App: React.FC = () => {
       } catch (err: any) {
         if (reqGen !== feedGenerationRef.current) return;
         verificationBlocked.current.feed = err instanceof SiteError && err.retryReadAfterVerification;
+        if (opts?.reason || verificationBlocked.current.feed) {
+          diagLog("WARN", "NETWORK", "HomeFeed", "话题列表加载未完成",
+            `${trace} status=${err instanceof SiteError ? err.status : "unknown"} waitingForVerification=${verificationBlocked.current.feed}`);
+        }
         setFeedRetryAt(serverRetryDeadline(err));
         setFeedError(err?.message || "加载动态失败，请重试");
       } finally {
@@ -581,6 +594,7 @@ export const App: React.FC = () => {
           ? null
           : prev
       );
+      verificationBlocked.current.reader = false;
       const seq = ++topicReqSeqRef.current;
       const nextOnlyOp = opts?.onlyOp ?? false;
       const nextSummary = !nextOnlyOp && Boolean(opts?.summary);
@@ -865,6 +879,7 @@ export const App: React.FC = () => {
           ? null
           : prev
       );
+      verificationBlocked.current.message = false;
       const seq = ++msgReqSeqRef.current;
       const nextOnlyOp = opts?.onlyOp ?? false;
       const nextSummary = !nextOnlyOp && Boolean(opts?.summary);
@@ -1244,13 +1259,21 @@ export const App: React.FC = () => {
     const blocked = verificationBlocked.current;
     if (isWideLayout && currentTab === "MESSAGES" && blocked.message && msgSummary && msgReaderError && !msgReaderLoading) {
       await openMessageTopic(msgSummary, { floor: msgTargetFloor, inPlace: true, onlyOp: msgOnlyOp, summary: msgSummaryFilter, forceRefresh: true });
-    } else if (currentTab === "HOME" && blocked.reader && activeSummary && readerError && !readerLoading && readerVisible) {
-      await openTopic(activeSummary, { floor: targetFloor, inPlace: true, onlyOp: onlyOpFilter, summary: summaryFilter, forceRefresh: true, trackVisit: false });
-    } else if (currentTab === "HOME" && blocked.feed && feedError && !feedLoading && (isWideLayout || !narrowShowingReader)) {
-      await loadFeed({ silent: true });
-    } else if (currentTab === "HOME" && blocked.more && loadMoreError && (isWideLayout || !narrowShowingReader)) {
-      await handleLoadMoreTopics();
+      return;
     }
+    if (currentTab !== "HOME") return;
+    const reads: Promise<unknown>[] = [];
+    if (readerVisible && blocked.reader && activeSummary && readerError && !readerLoading) {
+      reads.push(openTopic(activeSummary, { floor: targetFloor, inPlace: true, onlyOp: onlyOpFilter, summary: summaryFilter, forceRefresh: true, trackVisit: false }));
+    }
+    if (isWideLayout || !narrowShowingReader) {
+      if (blocked.feed && feedError && !feedLoading) {
+        reads.push(loadFeed({ silent: topics.length > 0, reason: "verification" }));
+      } else if (blocked.more && loadMoreError) {
+        reads.push(handleLoadMoreTopics());
+      }
+    }
+    await Promise.all(reads);
   };
   const bootRanRef = useRef(false);
 
@@ -1302,7 +1325,9 @@ export const App: React.FC = () => {
           setCfAttentionDismissed(false);
           setLastVerifiedAtMs(Date.now());
           resumeTimingsAfterVerify();
-          const refreshView = payload?.refreshBlocked === false ? Promise.resolve() : recoverVerifiedView.current();
+          // A user-opened window owns its refresh once its command has returned and cleared the feed cache.
+          const refreshView = manualVerifyInFlight.current || payload?.refreshBlocked === false
+            ? Promise.resolve() : recoverVerifiedView.current();
           void refreshView.then(async () => {
             await drainPendingMarkReads();
             await flushTopicTimingsNow();
@@ -1894,7 +1919,8 @@ export const App: React.FC = () => {
 
   const handleTriggerVerify = useCallback(
     async (opts?: InteractiveVerifyOptions) => {
-      if (connectionRecovering) return;
+      if (connectionRecovering || manualVerifyInFlight.current) return;
+      manualVerifyInFlight.current = true;
       const forceRefresh = Boolean(opts?.forceRefresh);
       dispatchVerification({ type: "manual", busy: true });
       try {
@@ -1903,15 +1929,17 @@ export const App: React.FC = () => {
           dispatchVerification({ type: "verified" });
           setCfAttentionDismissed(false);
           setLastVerifiedAtMs(Date.now());
-          setGlobalNotice(connectionPending ? "论坛连接已恢复" : forceRefresh ? "安全验证已刷新" : "连接验证正常");
+          setGlobalNotice("站点验证已完成");
+          await recoverVerifiedView.current();
         }
       } catch {
         setGlobalNotice("连接未完成，请重试");
       } finally {
+        manualVerifyInFlight.current = false;
         dispatchVerification({ type: "manual", busy: false });
       }
     },
-    [connectionRecovering, connectionPending]
+    [connectionRecovering]
   );
 
   // Entry A: Reactive verify (SideRail shield, banners, error cards) -> NEVER force-purges healthy ticket
@@ -1921,6 +1949,7 @@ export const App: React.FC = () => {
 
   const handleLoadMoreTopics = useCallback(async () => {
     if (loadingMoreTopics || !hasMoreTopics || feedLoading) return;
+    verificationBlocked.current.more = false;
     setLoadingMoreTopics(true);
     setLoadMoreError(null);
     const generation = feedGenerationRef.current;
@@ -2463,7 +2492,7 @@ export const App: React.FC = () => {
                       }}
                       onRefresh={() => {
                         markManualRetryIntent();
-                        loadFeed();
+                        loadFeed({ reason: "manual" });
                       }}
                       onApplyPendingNew={applyPendingNewTopicsNow}
                       onLoadMore={handleLoadMoreTopics}
@@ -2830,7 +2859,7 @@ export const App: React.FC = () => {
                 onSelectCategory={handleSelectHomeCategory}
                 onSelectTag={setSelectedTag}
                 onSelectTopic={(t, resumeFloor) => openTopic(t, { floor: resumeFloor ?? null })}
-                onRefresh={() => { markManualRetryIntent(); void loadFeed(); }}
+                onRefresh={() => { markManualRetryIntent(); void loadFeed({ reason: "manual" }); }}
                 onApplyPendingNew={applyPendingNewTopicsNow}
                 onLoadMore={handleLoadMoreTopics}
                 onToggleCompact={() =>

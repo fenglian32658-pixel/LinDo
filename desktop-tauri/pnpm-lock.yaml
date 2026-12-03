@@ -20,6 +20,9 @@ importers:
       clsx:
         specifier: ^2.1.1
         version: 2.1.1
+      dompurify:
+        specifier: 3.4.18
+        version: 3.4.18
       highlight.js:
         specifier: ^11.12.0
         version: 11.12.0

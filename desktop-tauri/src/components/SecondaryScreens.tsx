@@ -13,6 +13,7 @@ import {
   classifyExternalUrl,
   parseInternalForumLink,
   prepareCookedHtml,
+  sanitizeForumExcerpt,
   rememberTrustedExternalHost,
   type ExternalUrlAssessment,
 } from "../lib/cooked";
@@ -828,7 +829,7 @@ export const BadgeDetailModal: React.FC<{
                 openUrl(anchor.href);
               }
             }}
-            dangerouslySetInnerHTML={{ __html: descHtml }}
+            dangerouslySetInnerHTML={{ __html: sanitizeForumExcerpt(descHtml) }}
           />
 
           <div
@@ -5591,7 +5592,7 @@ export const ProfileSettingsView: React.FC<{
                             <span
                               className="mt-1 line-clamp-2 text-[12px]"
                               style={{ color: "var(--ink-secondary)" }}
-                              dangerouslySetInnerHTML={{ __html: act.excerpt }}
+                              dangerouslySetInnerHTML={{ __html: sanitizeForumExcerpt(act.excerpt) }}
                             />
                           )}
                         </button>
@@ -5855,7 +5856,7 @@ export const ProfileSettingsView: React.FC<{
                             <div
                               className="mt-1.5 line-clamp-2 min-h-[34px] text-[11.5px] leading-[1.45]"
                               style={{ color: "var(--ink-secondary)" }}
-                              dangerouslySetInnerHTML={{ __html: b.description || "社区荣誉徽章" }}
+                              dangerouslySetInnerHTML={{ __html: sanitizeForumExcerpt(b.description || "社区荣誉徽章") }}
                             />
                           </div>
                         );
@@ -7124,9 +7125,7 @@ export const AuthModal: React.FC<{
     ) {
       list.unshift({
         profile: currentUser,
-        cookies: "",
         needsLogin: false,
-        readFloors: {},
       });
     }
     return list;
@@ -9464,7 +9463,7 @@ export const PublicUserCardModal: React.FC<{
                       handleSmartUrlClick(anchor.getAttribute("href") || anchor.href, anchor);
                     }
                   }}
-                  dangerouslySetInnerHTML={{ __html: profile.bioExcerptHtml }}
+                  dangerouslySetInnerHTML={{ __html: sanitizeForumExcerpt(profile.bioExcerptHtml) }}
                 />
               )}
 

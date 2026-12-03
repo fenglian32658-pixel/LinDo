@@ -21843,7 +21843,7 @@ private fun UserBookmarksSheet(
                             onSelectBookmark(item.topicId, item.title, item.postNumber)
                         }
                     }
-                    item(key = "bookmarks_footer") {
+                    if (loadError == null) item(key = "bookmarks_footer") {
                         LinearPulseLoadingFooter(
                             isLoadingMore = isLoadingMore,
                             hasMore = hasMore,

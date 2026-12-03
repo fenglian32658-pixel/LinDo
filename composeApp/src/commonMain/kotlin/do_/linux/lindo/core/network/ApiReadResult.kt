@@ -143,6 +143,10 @@ private fun normalizeGuestAuthMessage(serverMsg: String?): String? {
 internal fun checkedApiBody(response: Pair<Int, String>?): String {
     if (response == null || response.first == 0) throw ApiReadException(ApiFailureKind.Connection)
     val (status, rawBody) = response
+    // The in-app gateway wraps a local DNS failure in HTTP 502 before it reaches the site.
+    if (status == 502 && rawBody.startsWith("DoH unavailable and OS DNS failed for ")) {
+        throw ApiReadException(ApiFailureKind.Connection)
+    }
     val body = rawBody.removePrefix(CF_MITIGATED_CHALLENGE_PREFIX)
     if (status !in 200..299) {
         val jsonErrRoot = body.trimStart().takeIf { it.startsWith("{") }

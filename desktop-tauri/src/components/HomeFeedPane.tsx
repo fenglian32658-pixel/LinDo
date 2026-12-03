@@ -5,6 +5,7 @@ import {
   markManualRetryIntent,
   useRateLimitAutoRecovery,
 } from "../lib/api";
+import { usePaneHeader } from "../lib/usePaneHeader";
 import { forumRecoveryAction } from "../lib/verificationStatus";
 import {
   formatCompactCount,
@@ -358,6 +359,7 @@ export const HomeFeedPane: React.FC<HomeFeedPaneProps> = ({
   const [locatedFlashId, setLocatedFlashId] = useState<number | null>(null);
   const locateFlashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const header = usePaneHeader();
   const sentinelRef = useRef<HTMLDivElement | null>(null);
 
   // Infinite scroll sentinel
@@ -453,11 +455,11 @@ export const HomeFeedPane: React.FC<HomeFeedPaneProps> = ({
           setSelectedOffscreenDir(entry.boundingClientRect.top < rootTop ? "above" : "below");
         }
       },
-      { root, threshold: 0.15 }
+      { root, rootMargin: `-${header.height}px 0px 0px`, threshold: 0.15 }
     );
     observer.observe(targetEl);
     return () => observer.disconnect();
-  }, [selectedTopicId, selectedInList, isLoading, isCompact, pinnedExpanded, pinnedTopics, regularTopics.length]);
+  }, [selectedTopicId, selectedInList, isLoading, isCompact, pinnedExpanded, pinnedTopics, regularTopics.length, header.height]);
 
   useEffect(() => {
     return () => {
@@ -509,13 +511,9 @@ export const HomeFeedPane: React.FC<HomeFeedPaneProps> = ({
     onRefresh
   );
 
-  return (
-    <section
-      className="lindo-hairline-r flex h-full w-full flex-col"
-      style={{ backgroundColor: "var(--feed-surface)" }}
-    >
-      {/* 1. 精简左栏顶部品牌栏（移除与侧栏重复的铃铛/头像，上移刷新与视图切换；释放下方排序标签栏全宽，仅顶行响应窗口拖拽） */}
-      <div className="lindo-hairline-b shrink-0 select-none px-4 pt-3 pb-2">
+  const topBar = (
+    <div ref={header.ref} className="pointer-events-none sticky top-0 z-20 flex shrink-0 flex-col">
+      <div className="lindo-feed-header lindo-hairline-b pointer-events-auto select-none px-4 pt-3 pb-2">
         <div
           onMouseDown={handleTitlebarMouseDown}
           className="flex items-center justify-between gap-2"
@@ -588,7 +586,7 @@ export const HomeFeedPane: React.FC<HomeFeedPaneProps> = ({
             onClick={onOpenSearch}
             className="flex h-[34px] w-full items-center justify-between rounded-[10px] px-3 text-left transition-colors cursor-pointer"
             style={{
-              backgroundColor: "var(--subtle-surface)",
+              backgroundColor: "color-mix(in srgb, var(--subtle-surface) 72%, transparent)",
               border: "0.5px solid var(--hairline)",
             }}
           >
@@ -864,7 +862,6 @@ export const HomeFeedPane: React.FC<HomeFeedPaneProps> = ({
         )}
       </div>
 
-      {/* 4. 克制平铺「N 条新动态」细条（不悬浮、不加阴影、不遮挡下方置顶条与首条话题） */}
       {pendingNewCount > 0 && !isLoading && (
         <button
           type="button"
@@ -872,35 +869,23 @@ export const HomeFeedPane: React.FC<HomeFeedPaneProps> = ({
             scrollRef.current?.scrollTo({ top: 0, behavior: "smooth" });
             onApplyPendingNew();
           }}
-          className="lindo-interactive flex h-[28px] w-full shrink-0 items-center justify-center gap-1.5 text-[11.5px] font-medium tabular-nums cursor-pointer"
-          style={{
-            backgroundColor: "color-mix(in srgb, var(--subtle-surface) 58%, var(--feed-surface))",
-            borderBottom: "0.5px solid var(--hairline-soft)",
-            color: "var(--ink-secondary)",
-          }}
+          className="lindo-glass-pill lindo-updates-pill pointer-events-auto mx-auto mt-1.5 mb-2 inline-flex h-[30px] items-center gap-1.5 px-3.5 text-xs font-medium tabular-nums"
         >
-          <span
-            className="h-[5px] w-[5px] shrink-0 rounded-full"
-            style={{
-              backgroundColor: "color-mix(in srgb, var(--brand-gold) 72%, var(--ink-secondary))",
-            }}
-          />
+          <SmoothRefreshIcon spinning={false} size={13} />
           <span>{formatPendingNewCount(pendingNewCount)} 条新动态</span>
-          <SmoothRefreshIcon spinning={false} size={11} className="opacity-65" />
         </button>
       )}
+    </div>
+  );
 
-      {/* 5. 主话题滚动容器（原生 120Hz/144Hz WebKit 合成器滚动 + 0.5px 内缩细分隔线） */}
-      <div className="relative flex-1 min-h-0">
-        {isLoading && topics.length > 0 && (
-          <div className="pointer-events-none absolute inset-0 z-10 grid place-items-center">
-            <div role="status" className="flex items-center gap-2 rounded-full border border-[var(--hairline)] bg-[var(--card-surface)] px-3.5 py-1.5 text-xs font-medium text-[var(--ink-primary)] shadow-md">
-              <MascotExpression expression="wink" sizePx={26} className="lindo-refresh-mascot" />
-              正在刷新
-            </div>
-          </div>
-        )}
-        <div ref={scrollRef} className="lindo-scroll h-full w-full">
+  return (
+    <section
+      className="lindo-hairline-r relative flex h-full w-full flex-col"
+      style={{ backgroundColor: "var(--feed-surface)" }}
+    >
+      <div ref={scrollRef} className="lindo-scroll flex min-h-0 flex-1 flex-col" style={{ scrollPaddingTop: header.height }}>
+        {topBar}
+        <div className="flex grow shrink-0 flex-col">
           {isLoading && topics.length === 0 ? (
             /* 无缝 GPU 流光骨架屏（适配宽松双行 / 紧凑单行双模式，循环首尾 100% 无跳帧） */
             <div>
@@ -934,7 +919,7 @@ export const HomeFeedPane: React.FC<HomeFeedPaneProps> = ({
               ))}
             </div>
           ) : errorMessage && topics.length === 0 ? (
-            <div className="flex h-full flex-col items-center justify-center px-6 text-center">
+            <div className="flex flex-1 flex-col items-center justify-center px-6 text-center">
               <MascotExpression expression="surprised" sizePx={58} className="mb-3 opacity-95" />
               <p className="text-[13.5px]" style={{ color: "var(--ink-secondary)" }}>
                 {feedRetrySecs > 0
@@ -963,7 +948,7 @@ export const HomeFeedPane: React.FC<HomeFeedPaneProps> = ({
               </button>
             </div>
           ) : (
-            <div className="py-1">
+            <div className="shrink-0 py-1">
               {/* 刷新失败但已有缓存帖子时：顶部展示非破坏性内联错误与重试条 (`P1-10`) */}
               {errorMessage && topics.length > 0 && (
                 <div
@@ -1223,43 +1208,51 @@ export const HomeFeedPane: React.FC<HomeFeedPaneProps> = ({
             </div>
           )}
         </div>
-
-        {/* 右下角极简方向箭头：回到正在阅读的话题（仅当已选帖子滑出视口时自动浮现） */}
-        {selectedInList && selectedOffscreenDir && (
-          <button
-            type="button"
-            onClick={handleLocateSelectedTopic}
-            title="回到正在阅读的话题"
-            aria-label="回到正在阅读的话题"
-            className="lindo-interactive absolute right-3.5 bottom-3.5 z-20 flex h-8 w-8 items-center justify-center rounded-full shadow-lg"
-            style={{
-              backgroundColor: "var(--subtle-surface)",
-              border: "0.5px solid var(--hairline)",
-              color: "var(--ink-secondary)",
-            }}
-          >
-            <svg width={15} height={15} viewBox="0 0 24 24" fill="none">
-              {selectedOffscreenDir === "above" ? (
-                <path
-                  d="M12 18.5V5.5M12 5.5L6.5 11M12 5.5L17.5 11"
-                  stroke="currentColor"
-                  strokeWidth="1.9"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                />
-              ) : (
-                <path
-                  d="M12 5.5V18.5M12 18.5L6.5 13M12 18.5L17.5 13"
-                  stroke="currentColor"
-                  strokeWidth="1.9"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                />
-              )}
-            </svg>
-          </button>
-        )}
       </div>
+
+      {isLoading && topics.length > 0 && (
+        <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 grid place-items-center" style={{ top: header.height }}>
+          <div role="status" className="flex items-center gap-2 rounded-full border border-[var(--hairline)] bg-[var(--card-surface)] px-3.5 py-1.5 text-xs font-medium text-[var(--ink-primary)] shadow-md">
+            <MascotExpression expression="wink" sizePx={26} className="lindo-refresh-mascot" />
+            正在刷新
+          </div>
+        </div>
+      )}
+      {/* 右下角极简方向箭头：回到正在阅读的话题（仅当已选帖子滑出视口时自动浮现） */}
+      {selectedInList && selectedOffscreenDir && (
+        <button
+          type="button"
+          onClick={handleLocateSelectedTopic}
+          title="回到正在阅读的话题"
+          aria-label="回到正在阅读的话题"
+          className="lindo-interactive absolute right-3.5 bottom-3.5 z-20 flex h-8 w-8 items-center justify-center rounded-full shadow-lg"
+          style={{
+            backgroundColor: "var(--subtle-surface)",
+            border: "0.5px solid var(--hairline)",
+            color: "var(--ink-secondary)",
+          }}
+        >
+          <svg width={15} height={15} viewBox="0 0 24 24" fill="none">
+            {selectedOffscreenDir === "above" ? (
+              <path
+                d="M12 18.5V5.5M12 5.5L6.5 11M12 5.5L17.5 11"
+                stroke="currentColor"
+                strokeWidth="1.9"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            ) : (
+              <path
+                d="M12 5.5V18.5M12 18.5L6.5 13M12 18.5L17.5 13"
+                stroke="currentColor"
+                strokeWidth="1.9"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            )}
+          </svg>
+        </button>
+      )}
     </section>
   );
 };

@@ -2,7 +2,7 @@ import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
 import { App } from "../App";
-import { publishReply, publishTopic, siteRequest } from "../lib/api";
+import { clearTopicDetailCache, publishReply, publishTopic, siteRequest } from "../lib/api";
 import { initialVerificationStatus, verificationStatus } from "../lib/verificationStatus";
 
 const { listeners, invoke } = vi.hoisted(() => ({
@@ -103,8 +103,7 @@ it.each(["sidebar", "corner-pill", "automatic", "reconnect-sidebar"])(
       expect(reconnect()).toBeNull();
       expect(button("站点安全验证")).toBeUndefined();
       if (entry !== "automatic") {
-        const notice = delayed ? "论坛连接已恢复" : "连接验证正常";
-        expect(node.textContent).toContain(notice);
+        expect(node.textContent).toContain("站点验证已完成");
       }
     } finally {
       Object.defineProperty(window, "innerWidth", { value: originalInnerWidth, configurable: true, writable: true });
@@ -114,6 +113,60 @@ it.each(["sidebar", "corner-pill", "automatic", "reconnect-sidebar"])(
     }
   },
 );
+
+it.each([
+  { outcome: "confirmed", closed: true, status: 200, expectReads: 2 },
+  { outcome: "cancelled", closed: false, status: 200, expectReads: 1 },
+  { outcome: "still challenged", closed: true, status: 403, expectReads: 2 },
+  { outcome: "server rate limit", closed: true, status: 429, expectReads: 2 },
+  { outcome: "also receives a native ready event", closed: true, status: 200, expectReads: 2 },
+])("restores the blocked Mac home feed after the site window is $outcome", async scenario => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("IntersectionObserver", class { observe() {} unobserve() {} disconnect() {} });
+  clearTopicDetailCache();
+  let reads = 0;
+  let finish!: (value: boolean) => void;
+  const confirmation = new Promise<boolean>(resolve => { finish = resolve; });
+  invoke.mockReset().mockImplementation(async (cmd: string, args) => {
+    if (cmd === "bootstrap_state") return { platform: "macos", isAuthorized: true, state: { currentUser: { id: 1, username: "reader" } } };
+    if (cmd === "site_verify") return confirmation;
+    if (cmd === "site_request" && new URL(args.url).pathname === "/latest.json") {
+      const status = ++reads === 1 ? 403 : scenario.status;
+      return { status, isChallenge: status === 403, body: status === 200
+        ? JSON.stringify({topic_list:{topics:[{id:77, title:"关窗后可读的话题", posts_count:1}]}})
+        : status === 429 ? '{"errors":["请稍后重试"]}' : "" };
+    }
+    if (cmd === "site_request") return { status: 200, body: "{}" };
+    return {};
+  });
+  const node = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(node);
+  try {
+    await act(async () => root.render(React.createElement(App)));
+    const verify = [...node.querySelectorAll("button")].find(el => el.textContent === "去验证");
+    expect(verify).toBeDefined();
+    await act(async () => verify!.click());
+    if (scenario.outcome.startsWith("also")) {
+      await act(async () => listeners.get("lindo://verified")!({payload:{refreshBlocked:true}}));
+    }
+    await act(async () => finish(scenario.closed));
+    expect(reads).toBe(scenario.expectReads);
+    expect(invoke.mock.calls.filter(([cmd]) => cmd === "site_verify")).toHaveLength(1);
+    if (scenario.closed && scenario.status === 200) {
+      expect(node.textContent).toContain("关窗后可读的话题");
+      expect(node.textContent).not.toContain("需要完成站点验证");
+    } else if (scenario.status === 429) {
+      expect(node.textContent).toContain("请稍后重试");
+    } else {
+      expect(node.textContent).toContain("需要完成站点验证");
+    }
+  } finally {
+    await act(async () => root.unmount());
+    node.remove();
+    clearTopicDetailCache();
+    vi.unstubAllGlobals();
+  }
+});
 
 it("ignores old attention while reconnecting and accepts a new verification round", () => {
   const recovering = verificationStatus(initialVerificationStatus, {

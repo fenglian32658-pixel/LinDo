@@ -3,6 +3,8 @@ pub(crate) mod forum_recovery;
 pub mod crypto_rsa;
 pub mod ech_desktop;
 pub mod legacy;
+#[cfg(target_os = "macos")]
+mod macos_update;
 #[cfg(target_os = "linux")]
 pub mod linux_webview_bridge;
 pub mod net_policy;
@@ -108,16 +110,65 @@ fn guess_mime_from_ext(ext: &str) -> &'static str {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct AccountSummary {
+    profile: UserProfile,
+    needs_login: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BootstrapState {
+    current_user: Option<UserProfile>,
+    expired_username: Option<String>,
+    unread_notifications: i32,
+    saved_accounts: Vec<AccountSummary>,
+    preferences: UserPreferences,
+    read_floors: HashMap<String, i32>,
+    drafts: HashMap<String, LocalDraftRecord>,
+}
+
+impl From<&PersistedState> for BootstrapState {
+    fn from(state: &PersistedState) -> Self {
+        Self {
+            current_user: state.current_user.clone(),
+            expired_username: state.expired_username.clone(),
+            unread_notifications: state.unread_notifications,
+            saved_accounts: state.saved_accounts.iter().map(|account| AccountSummary {
+                profile: account.profile.clone(),
+                needs_login: account.needs_login,
+            }).collect(),
+            preferences: state.preferences.clone(),
+            read_floors: state.read_floors.clone(),
+            drafts: state.drafts.clone(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BootstrapPayload {
     pub is_authorized: bool,
-    pub state: PersistedState,
+    state: BootstrapState,
     pub platform: String,
 }
 
 #[tauri::command]
 async fn bootstrap_state(engine: State<'_, Arc<BridgeEngine>>) -> Result<BootstrapPayload, String> {
+    #[cfg(target_os = "macos")]
+    {
+        static POST_UPDATE_CLEANUP: std::sync::Once = std::sync::Once::new();
+        POST_UPDATE_CLEANUP.call_once(|| {
+            if std::env::var_os(macos_update::BACKUP_ENV).is_some() {
+                tokio::task::spawn_blocking(|| {
+                    if let Some(target) = find_running_macos_app_bundle() {
+                        macos_update::cleanup_previous_bundle(&target);
+                    }
+                });
+            }
+        });
+    }
     engine.spawn_warmup();
-    let snapshot = { engine.state.lock().unwrap().clone() };
+    let snapshot = BootstrapState::from(&*engine.state.lock().unwrap());
     let is_authorized = snapshot.current_user.is_some();
     let platform = if cfg!(target_os = "macos") {
         "macos"
@@ -458,6 +509,8 @@ async fn set_unread_badge(
     Ok(())
 }
 
+static INSTALL_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 const GITHUB_LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/lucaslus/LinDo/releases/latest";
 const GITHUB_RELEASES_PAGE: &str = "https://github.com/lucaslus/LinDo/releases";
@@ -643,6 +696,13 @@ fn extract_sha256_from_sums(sums_raw: &str, asset_url_or_name: &str) -> Option<S
     None
 }
 
+fn official_asset_url(tag: &str, name: &str, url: &str) -> bool {
+    let safe_segment = |s: &str| !s.is_empty() && s != "." && s != ".." &&
+        s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+    safe_segment(tag) && safe_segment(name) &&
+        url == format!("{GITHUB_RELEASES_PAGE}/download/{tag}/{name}")
+}
+
 fn parse_github_release_for_desktop(
     release: &serde_json::Value,
     manifest_override: Option<&serde_json::Value>,
@@ -680,7 +740,7 @@ fn parse_github_release_for_desktop_with_sums(
     let default_date = published_at.get(0..10).unwrap_or(published_at).to_string();
     let body_md = release.get("body").and_then(|v| v.as_str()).unwrap_or("");
 
-    let mut latest_version = tag_name.trim_start_matches(['v', 'V']).to_string();
+    let latest_version = tag_name.trim_start_matches(['v', 'V']).to_string();
     let mut zip_url = String::new();
     let mut dmg_url = String::new();
     let mut sha256 = String::new();
@@ -702,7 +762,8 @@ fn parse_github_release_for_desktop_with_sums(
                 .get("browser_download_url")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            if dl_url.is_empty() {
+            let original_name = asset["name"].as_str().unwrap_or("");
+            if !official_asset_url(tag_name, original_name, dl_url) {
                 continue;
             }
             let digest = asset
@@ -811,42 +872,8 @@ fn parse_github_release_for_desktop_with_sums(
         sha256 = fallback_sha256;
     }
 
-    // Optional attached `latest.json` inside GitHub Release assets can refine desktop version, notes, or SHA-256
+    // The optional manifest supplies display metadata only. Install inputs come from release assets.
     if let Some(desk) = manifest_override.and_then(|m| m.get("desktop")) {
-        if let Some(v) = desk.get("version").and_then(|x| x.as_str()) {
-            let trimmed = v.trim().trim_start_matches(['v', 'V']);
-            if !trimmed.is_empty() {
-                latest_version = trimmed.to_string();
-            }
-        }
-        let (zip_key, dmg_key, sha_key) = if is_windows {
-            ("winSetupUrl", "winMsiUrl", "winSetupSha256")
-        } else if is_linux {
-            ("linuxPkgUrl", "linuxDebUrl", "linuxPkgSha256")
-        } else if arch == "x64" {
-            ("x64ZipUrl", "x64DmgUrl", "x64ZipSha256")
-        } else {
-            ("arm64ZipUrl", "arm64DmgUrl", "arm64ZipSha256")
-        };
-        if zip_url.is_empty() {
-            if let Some(u) = desk.get(zip_key).and_then(|x| x.as_str()) {
-                if u.starts_with("https://github.com/") {
-                    zip_url = u.to_string();
-                }
-            }
-        }
-        if dmg_url.is_empty() {
-            if let Some(u) = desk.get(dmg_key).and_then(|x| x.as_str()) {
-                if u.starts_with("https://github.com/") {
-                    dmg_url = u.to_string();
-                }
-            }
-        }
-        if let Some(s) = desk.get(sha_key).and_then(|x| x.as_str()) {
-            if valid_sha256(s.trim()) {
-                sha256 = s.trim().to_string();
-            }
-        }
         if let Some(arr) = desk.get("notes").and_then(|x| x.as_array()) {
             let parsed: Vec<String> = arr
                 .iter()
@@ -1066,6 +1093,7 @@ async fn check_app_update() -> Result<DesktopUpdateInfo, String> {
             if let Some(dl_url) = manifest_asset
                 .get("browser_download_url")
                 .and_then(|u| u.as_str())
+                .filter(|url| official_asset_url(release["tag_name"].as_str().unwrap_or(""), "latest.json", url))
             {
                 if let Ok(m_resp) = client
                     .get(dl_url)
@@ -1100,6 +1128,7 @@ async fn check_app_update() -> Result<DesktopUpdateInfo, String> {
                 if let Some(dl_url) = sums_asset
                     .get("browser_download_url")
                     .and_then(|u| u.as_str())
+                    .filter(|url| official_asset_url(release["tag_name"].as_str().unwrap_or(""), "SHA256SUMS.txt", url))
                 {
                     if let Ok(s_resp) = client
                         .get(dl_url)
@@ -1126,14 +1155,10 @@ async fn check_app_update() -> Result<DesktopUpdateInfo, String> {
     }
 
     if !parsed.has_update {
-        if let Some(base_dir) = dirs::home_dir()
-            .or_else(dirs::cache_dir)
-            .map(|d| d.join(".lindo").join("updates"))
-        {
-            let _ = std::fs::remove_dir_all(base_dir);
+        if let (Ok(_idle), Some(home)) = (INSTALL_LOCK.try_lock(), dirs::home_dir().or_else(dirs::cache_dir)) {
+            let _ = std::fs::remove_dir_all(home.join(".lindo").join("updates"));
         }
     }
-
     Ok(parsed)
 }
 
@@ -1210,26 +1235,27 @@ fn find_running_macos_app_bundle() -> Option<std::path::PathBuf> {
     None
 }
 
+fn install_asset<'a>(release: &'a DesktopUpdateInfo, expected_version: &str) -> Result<(&'a str, &'a str), String> {
+    if !release.has_update || release.latest_version != expected_version {
+        return Err("可用版本已变化，请重新检查更新".into());
+    }
+    let url = if release.zip_url.is_empty() { &release.dmg_url } else { &release.zip_url };
+    Ok((url, require_update_sha256(&release.sha256)?))
+}
+
 #[tauri::command]
 async fn download_and_install_update(
     app: AppHandle,
-    zip_url: String,
-    dmg_url: String,
-    expected_sha256: String,
+    expected_version: String,
 ) -> Result<String, String> {
-    require_update_sha256(&expected_sha256)?;
-    let target_url = if !zip_url.trim().is_empty() {
-        zip_url.trim().to_string()
-    } else if !dmg_url.trim().is_empty() {
-        dmg_url.trim().to_string()
-    } else {
-        return Err("缺少有效更新包下载地址".to_string());
-    };
+    let _install = INSTALL_LOCK.try_lock().map_err(|_| "更新正在进行中")?;
+    let release = check_app_update().await?;
+    let (target_url, expected_sha256) = install_asset(&release, &expected_version)?;
 
     let lower_url = target_url
         .split('?')
         .next()
-        .unwrap_or(&target_url)
+        .unwrap_or(target_url)
         .to_ascii_lowercase();
     let pkg_filename = if lower_url.ends_with(".exe") {
         "Lindo-update-setup.exe"
@@ -1256,7 +1282,11 @@ async fn download_and_install_update(
         .ok_or_else(|| "无法定位本地更新缓存目录".to_string())?
         .join(".lindo")
         .join("updates");
-    let _ = std::fs::remove_dir_all(&base_dir);
+    match std::fs::remove_dir_all(&base_dir) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound =>
+            return Err(format!("无法清理旧的更新缓存: {error}")),
+        _ => (),
+    }
     std::fs::create_dir_all(&base_dir).map_err(|e| format!("无法创建更新缓存目录: {e}"))?;
 
     let pkg_path = base_dir.join(pkg_filename);
@@ -1264,9 +1294,9 @@ async fn download_and_install_update(
     let app_progress = app.clone();
     #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
     let (downloaded_bytes, _) = stream_download_and_verify_sha256(
-        &target_url,
+        target_url,
         &pkg_path,
-        &expected_sha256,
+        expected_sha256,
         move |downloaded, total| {
             let pct = if total > 0 {
                 ((downloaded.saturating_mul(94)) / total).clamp(1, 94) as u8
@@ -1320,10 +1350,9 @@ async fn download_and_install_update(
     #[cfg(target_os = "macos")]
     {
         if !lower_url.ends_with(".zip") {
-            let _ = tokio::process::Command::new("/usr/bin/open")
-                .arg(&pkg_path)
-                .status()
-                .await;
+            let status = tokio::process::Command::new("/usr/bin/open").arg(&pkg_path)
+                .status().await.map_err(|e| format!("无法打开安装包: {e}"))?;
+            if !status.success() { return Err("无法打开安装包".into()); }
             return Ok("opened_dmg".to_string());
         }
 
@@ -1338,83 +1367,38 @@ async fn download_and_install_update(
             },
         );
 
-        let extract_dir = base_dir.join("extracted");
+        // On a disk image or a read-only installation, reveal the verified bundle for
+        // manual installation instead of modifying a separate copy in /Applications.
+        let target = find_running_macos_app_bundle().filter(|path| !path.starts_with("/Volumes"));
+        let stage = target.as_deref().and_then(Path::parent)
+            .and_then(|parent| macos_update::staging_dir(parent).ok());
+        let extract_dir = stage.as_ref().map(|dir| dir.path().to_owned())
+            .unwrap_or_else(|| base_dir.join("extracted"));
         std::fs::create_dir_all(&extract_dir).map_err(|e| format!("无法创建解压目录: {e}"))?;
-        let ditto_status = tokio::process::Command::new("/usr/bin/ditto")
-            .args([
-                "-x",
-                "-k",
-                pkg_path.to_str().unwrap_or(""),
-                extract_dir.to_str().unwrap_or(""),
-            ])
-            .status()
-            .await
+        let status = tokio::process::Command::new("/usr/bin/ditto")
+            .args(["-x", "-k"]).arg(&pkg_path).arg(&extract_dir).status().await
             .map_err(|e| format!("解压安装包失败: {e}"))?;
-        if !ditto_status.success() {
-            return Err("解压 Lindo.app 失败".to_string());
+        if !status.success() { return Err("解压 Lindo.app 失败".into()); }
+        let extracted = extract_dir.join("Lindo.app");
+        let signature = tokio::process::Command::new("/usr/bin/codesign")
+            .args(["--verify", "--deep", "--strict"]).arg(&extracted).status().await
+            .map_err(|e| format!("无法检查应用签名: {e}"))?;
+        if !signature.success() { return Err("更新包的应用签名无效".into()); }
+
+        if let (Some(stage), Some(target)) = (stage, target) {
+            use std::os::unix::process::CommandExt;
+            let executable = std::env::current_exe().map_err(|e| e.to_string())?;
+            let relative = executable.strip_prefix(&target).map_err(|e| e.to_string())?;
+            if !extracted.join(relative).is_file() { return Err("更新包缺少应用程序".into()); }
+            let mut restart = std::process::Command::new(&executable);
+            restart.env(macos_update::BACKUP_ENV, stage.path().file_name().unwrap());
+            // exec keeps the running process intact on failure. On success its old
+            // single-instance listener closes before the replacement initializes.
+            return Err(macos_update::replace_and_restart(stage, &target, || restart.exec()));
         }
 
-        let extracted_app = extract_dir.join("Lindo.app");
-        if !extracted_app.exists() {
-            return Err("更新包内未找到 Lindo.app".to_string());
-        }
-        let _ = tokio::process::Command::new("/usr/bin/xattr")
-            .args(["-cr", extracted_app.to_str().unwrap_or("")])
-            .status()
-            .await;
-
-        if let Some(target_app) = find_running_macos_app_bundle() {
-            let target_str = target_app.to_string_lossy().to_string();
-            let parent_writable = target_app
-                .parent()
-                .and_then(|p| std::fs::metadata(p).ok())
-                .map(|m| !m.permissions().readonly())
-                .unwrap_or(false);
-
-            if !target_str.starts_with("/Volumes/") && parent_writable {
-                let _ = app.emit(
-                    "lindo://update-progress",
-                    UpdateProgressEvent {
-                        stage: "restarting".to_string(),
-                        downloaded_bytes,
-                        total_bytes: downloaded_bytes,
-                        percent: 100,
-                        message: "更新完成，正在重启 Lindo...".to_string(),
-                    },
-                );
-                let script = r#"sleep 0.45; rm -rf "$1" && mv "$2" "$1" && /usr/bin/xattr -cr "$1" >/dev/null 2>&1 || true; /usr/bin/open -n "$1""#;
-                let _ = std::process::Command::new("/bin/sh")
-                    .args([
-                        "-c",
-                        script,
-                        "lindo-updater",
-                        &target_str,
-                        extracted_app.to_str().unwrap_or(""),
-                    ])
-                    .spawn();
-                tokio::time::sleep(std::time::Duration::from_millis(220)).await;
-                std::process::exit(0);
-            }
-        }
-
-        let apps_target = std::path::PathBuf::from("/Applications/Lindo.app");
-        let dest_app = if std::fs::metadata("/Applications")
-            .map(|m| !m.permissions().readonly())
-            .unwrap_or(false)
-        {
-            let _ = std::fs::remove_dir_all(&apps_target);
-            if std::fs::rename(&extracted_app, &apps_target).is_ok() {
-                apps_target
-            } else {
-                extracted_app
-            }
-        } else {
-            extracted_app
-        };
-        let _ = tokio::process::Command::new("/usr/bin/open")
-            .args(["-R", dest_app.to_str().unwrap_or("")])
-            .status()
-            .await;
+        app.opener().reveal_item_in_dir(&extracted)
+            .map_err(|e| format!("无法在访达中显示更新包: {e}"))?;
         let _ = app.emit(
             "lindo://update-progress",
             UpdateProgressEvent {
@@ -1437,7 +1421,7 @@ async fn download_and_install_update(
             let out_name = target_url
                 .split('?')
                 .next()
-                .unwrap_or(&target_url)
+                .unwrap_or(target_url)
                 .rsplit('/')
                 .next()
                 .filter(|s| !s.is_empty())
@@ -1765,6 +1749,41 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bootstrap_uses_display_fields_and_keeps_other_accounts_private() {
+        let profile = serde_json::json!({"userId":1,"username":"test","displayName":"Test","avatarTemplate":""});
+        let state: PersistedState = serde_json::from_value(serde_json::json!({
+            "currentUser": profile, "clientId":"private", "rawCookies":"private",
+            "readFloors":{"current":2}, "drafts":{},
+            "savedAccounts":[{"profile":profile,"cookies":"private","readFloors":{"other":4},"needsLogin":true}]
+        })).unwrap();
+        let ui = serde_json::to_value(BootstrapState::from(&state)).unwrap();
+        assert_eq!(ui["readFloors"]["current"], 2);
+        assert_eq!(ui["savedAccounts"][0], serde_json::json!({"profile":ui["currentUser"],"needsLogin":true}));
+        assert!(!ui.to_string().contains("private"));
+        assert!(ui.get("rawCookies").is_none());
+        assert!(ui.get("clientId").is_none());
+    }
+
+    #[test]
+    fn install_binds_version_platform_and_digest_to_the_same_release_asset() {
+        let name = "Lindo-2.0.0-macos-arm64.zip";
+        let url = format!("{GITHUB_RELEASES_PAGE}/download/v2.0.0/{name}");
+        let digest = "a".repeat(64);
+        let mut release = serde_json::json!({"tag_name":"v2.0.0","assets":[{
+            "name":name,"browser_download_url":url,"digest":format!("sha256:{digest}")
+        }]});
+        let manifest = serde_json::json!({"desktop":{"version":"2.0.1","arm64ZipSha256":"b".repeat(64),
+            "arm64ZipUrl":"https://example.test/package.zip"}});
+        let parse = |rel: &serde_json::Value, arch| parse_github_release_for_desktop(rel, Some(&manifest), "1.1.28", "macos", arch);
+        let info = parse(&release, "arm64");
+        assert_eq!(install_asset(&info, "2.0.0").unwrap(), (url.as_str(), digest.as_str()));
+        assert!(install_asset(&info, "2.0.1").is_err());
+        assert!(install_asset(&parse(&release, "x64"), "2.0.0").is_err());
+        release["assets"][0]["browser_download_url"] = serde_json::json!(url.replace("/v2.0.0/", "/v1.0.0/"));
+        assert!(install_asset(&parse(&release, "arm64"), "2.0.0").is_err());
+    }
 
     #[test]
     fn parses_standard_github_release_assets_and_digest_across_macos_and_windows() {

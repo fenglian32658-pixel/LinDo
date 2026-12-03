@@ -3958,6 +3958,14 @@ impl BridgeEngine {
         None
     }
 
+    fn verification_result(page: &Value, closed: bool) -> Option<bool> {
+        if page["forum"] == true && page["challenge"] != true {
+            Some(true)
+        } else {
+            closed.then_some(false)
+        }
+    }
+
     fn verification_page(challenged_url: Option<&str>) -> String {
         challenged_url.and_then(Self::extract_topic_id_from_url)
             .map(|id| format!("https://linux.do/t/{id}"))
@@ -4007,24 +4015,23 @@ impl BridgeEngine {
             format!("({FORUM_DOCUMENT})(document)")
         };
         let check = format!("window.__lindoLeavingNonce === {} ? null : ({probe})", json!(leaving));
-        let mut saw_challenge = false;
         let mut identity_ready_since = None;
         let mut reported_cookie_wait = false;
-        let mut forum_ready = false;
         emit_diag(app, "INFO", "AUTH", "SiteWindow", "已打开站点页面，等待用户完成操作", None);
         let deadline = Instant::now() + Duration::from_secs(300);
         while Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(300)).await;
             let status = native_call("status", json!({}), 5).await?;
             let closed = status["cancelled"] == true;
-            if closed && (needs_user || !forum_ready) { return Ok(false); }
-            if needs_user && status["loading"] != true &&
-                status["error"].as_str().is_some_and(|error| !error.is_empty()) {
-                return Err("登录页面未能加载，请检查连接后重试".into());
+            if closed && needs_user { return Ok(false); }
+            if status["loading"] != true && status["error"].as_str().is_some_and(|error| !error.is_empty()) {
+                if closed { return Ok(false); }
+                return Err("站点页面未能加载，请检查连接后重试".into());
             }
-            if !needs_user && status["loading"] == true { continue; }
+            if !needs_user && !closed && status["loading"] == true { continue; }
             let page = match native_call("evaluate", json!({ "isolated": true, "script": check }), 5).await {
                 Ok(page) => page,
+                Err(_) if closed => return Ok(false),
                 Err(_) if needs_user && status["loading"] == true => continue,
                 Err(error) => return Err(error),
             };
@@ -4049,9 +4056,13 @@ impl BridgeEngine {
                     _ => continue,
                 }
             } else {
-                if page["challenge"] == true { saw_challenge = true; }
-                forum_ready = page["forum"] == true;
-                if !forum_ready || (!saw_challenge && !closed) { continue; }
+                // Even after a close, inspect the current document once. A forum page may
+                // already be ready on the first poll, without an intermediate challenge.
+                match Self::verification_result(&page, closed) {
+                    Some(true) => (),
+                    Some(false) => return Ok(false),
+                    None => continue,
+                }
                 self.sync_cookies_from_webkit(false).await?;
             }
             {
@@ -5176,6 +5187,17 @@ pub(crate) fn resolve_proactive_cf_presentation(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn completed_forum_document_can_be_the_first_or_final_window_observation() {
+        for closed in [false, true] {
+            assert_eq!(BridgeEngine::verification_result(&json!({"forum": true}), closed), Some(true));
+        }
+        for page in [Value::Null, json!({}), json!({"challenge": true}), json!({"forum":false})] {
+            assert_eq!(BridgeEngine::verification_result(&page, false), None);
+            assert_eq!(BridgeEngine::verification_result(&page, true), Some(false));
+        }
+    }
+
     #[test]
     fn restoring_a_saved_account_leaves_runtime_and_live_forum_cookies_in_the_browser() {
         let saved = BridgeEngine::parse_cookie_map("_t=account; _forum_session=old; _rt=stale");

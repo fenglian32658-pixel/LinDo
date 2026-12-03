@@ -295,7 +295,7 @@ def rich_content():
                    input=fixture.read_bytes(), capture_output=True, check=True)
     start("rich")
     wait_for("富文本回归标题")
-    tap("▸ 折叠测试")
+    tap("折叠测试")
     root = tree()
     text = " ".join(n.get("text", "") for n in root.iter("node"))
     assert "格式文本" in text, "Expanded rich content is missing"
@@ -304,7 +304,7 @@ def rich_content():
     found = set()
     for _ in range(7):
         text = " ".join(n.get("text", "") for n in tree().iter("node"))
-        for marker in ("表头 A", "单元格一", "配图测试", "复制代码", "投票选项测试", "前往原帖投票", "播放媒体内容"):
+        for marker in ("表头 A", "单元格一", "查看图片", "复制代码", "投票选项测试", "前往原帖投票", "视频预览"):
             if marker in text:
                 found.add(marker)
         adb("shell", "input", "swipe", "360", "1260", "360", "550", "280")

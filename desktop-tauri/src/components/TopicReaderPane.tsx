@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
+import { usePaneHeader } from "../lib/usePaneHeader";
 import { isImeComposingEvent } from "../lib/imeGuard";
 import { resolveEffectiveViewedFloor } from "../lib/topicReadState";
 import {
@@ -439,6 +440,8 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
   onDismissCfAttention,
   onFloorSeen,
 }) => {
+  const header = usePaneHeader();
+  const headerHeightRef = header.heightRef;
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [notifMenuOpen, setNotifMenuOpen] = useState(false);
@@ -1307,8 +1310,8 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
     if (!dividerEl) return;
     const decision = computeFilterScrollTarget({
       scrollTop: container.scrollTop,
-      clientHeight: container.clientHeight,
-      dividerOffsetTop: dividerEl.offsetTop,
+      clientHeight: container.clientHeight - headerHeightRef.current,
+      dividerOffsetTop: dividerEl.offsetTop - headerHeightRef.current,
     });
     if (decision.shouldScroll) {
       container.scrollTo({
@@ -1384,8 +1387,9 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
       const curDetail = detailRef.current;
       if (!curDetail) return;
 
-      const viewTop = container.scrollTop;
-      const viewHeight = container.clientHeight;
+      const inset = headerHeightRef.current;
+      const viewTop = container.scrollTop + inset;
+      const viewHeight = container.clientHeight - inset;
       const viewMid = viewTop + viewHeight * 0.38;
       const viewBottom = viewTop + viewHeight;
 
@@ -1820,21 +1824,13 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
   const currentNotifLabel =
     NOTIFICATION_LEVELS.find((l) => l.level === (detail?.notificationLevel ?? 1))?.label ?? "常规";
 
-  return (
-    <main
-      className="relative flex h-full flex-1 flex-col min-w-0"
-      style={{ backgroundColor: "var(--canvas)" }}
-    >
-      {/* 1. 阅读器轻量面包屑顶栏（去掉生硬「话题」二字，展示分类面包屑与 #ID；仅顶栏 48px 响应窗口拖拽） */}
+  const topBar = (
+    <div ref={header.ref} className="sticky top-0 z-20">
       <header
         onMouseDown={handleTitlebarMouseDown}
-        className="flex h-[46px] shrink-0 items-center justify-between px-5"
-        style={{
-          backgroundColor: "var(--canvas)",
-          borderBottom: "0.5px solid var(--hairline-soft)",
-        }}
+        className="flex items-center justify-between gap-2 px-3 py-1.5"
       >
-        <div className="flex min-w-0 items-center gap-2">
+        <div className="lindo-glass-pill no-scrollbar flex min-h-9 min-w-0 flex-1 items-center gap-2 overflow-x-auto whitespace-nowrap px-3">
           {canGoBackHistory && onGoBackHistory ? (
             <button
               type="button"
@@ -1939,7 +1935,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
           )}
         </div>
 
-        <div className="lindo-no-drag flex items-center gap-1" data-ai-summary-popover="1">
+        <div className="lindo-glass-pill lindo-no-drag flex h-9 shrink-0 items-center gap-0.5 px-1" data-ai-summary-popover="1">
           {post1Headings.length >= 3 && (
             <button
               type="button"
@@ -2339,13 +2335,18 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
           </button>
         </div>
       )}
+    </div>
+  );
 
-      {/* 2. 主阅读滚动视口（全宽滚轮响应 + 900px 居中高信息密度舒适阅读版心） */}
+  return (
+    <main className="relative flex h-full min-w-0 flex-1 flex-col" style={{ backgroundColor: "var(--canvas)" }}>
       <div
         ref={scrollContainerRef}
         className="lindo-scroll lindo-reader-scroll relative flex-1 min-h-0"
+        style={{ scrollPaddingTop: header.height }}
       >
-        <div className="mx-auto w-full max-w-[900px] px-5">
+        {topBar}
+        <div className="isolate mx-auto w-full max-w-[900px] px-5">
         {/* 话题大标题与元数据区 */}
         <div
           className="pt-3.5 pb-3"
@@ -2514,7 +2515,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
               const middleGapBanner =
                 middleGapIds.length > 0 ? (
                   <LazyReaderLoad key={middleGapKey} label="中间楼层" load={async (marker, isCurrent) => {
-                    const rootTop = scrollContainerRef.current?.getBoundingClientRect().top ?? 0;
+                    const rootTop = (scrollContainerRef.current?.getBoundingClientRect().top ?? 0) + headerHeightRef.current;
                     const readingFromBelow = marker.getBoundingClientRect().top <= rootTop + 24;
                     const batch = readingFromBelow ? middleGapIds.slice(-20) : middleGapIds.slice(0, 20);
                     const loaded = await fetchPostsByIds(detail.id, batch, knownAuthorBadges,
@@ -2526,7 +2527,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                     if (loaded.length) {
                       const root = scrollContainerRef.current;
                       const lower = root?.querySelector<HTMLElement>(`[data-floor="${post.postNumber}"]`);
-                      if (lower && root && marker.getBoundingClientRect().top <= root.getBoundingClientRect().top + 24) {
+                      if (lower && root && marker.getBoundingClientRect().top <= root.getBoundingClientRect().top + headerHeightRef.current + 24) {
                         gapAnchor.current = { topic: detail.id, floor: post.postNumber, top: lower.getBoundingClientRect().top };
                       }
                       onAppendPosts(loaded, "after");

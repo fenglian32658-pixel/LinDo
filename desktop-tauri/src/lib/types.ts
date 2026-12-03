@@ -18,10 +18,7 @@ export interface UserProfile {
 
 export interface SavedAccountEntry {
   profile: UserProfile;
-  cookies: string;
   needsLogin: boolean;
-  readFloors: Record<string, number>;
-  drafts?: Record<string, LocalDraftRecord>;
 }
 
 export type EchRoutingModePref =
@@ -69,10 +66,8 @@ export interface CloudDraftItem {
   createdAt?: string;
 }
 
-export interface PersistedState {
+export interface BootstrapState {
   currentUser?: UserProfile | null;
-  rawCookies: string;
-  clientId: string;
   expiredUsername?: string | null;
   unreadNotifications: number;
   savedAccounts: SavedAccountEntry[];
@@ -83,7 +78,7 @@ export interface PersistedState {
 
 export interface BootstrapPayload {
   isAuthorized: boolean;
-  state: PersistedState;
+  state: BootstrapState;
   platform: "macos" | "windows" | "linux";
 }
 

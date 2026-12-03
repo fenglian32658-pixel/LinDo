@@ -1,3 +1,4 @@
+import DOMPurify from "dompurify";
 import {
   getCachedForumMediaBlobUrl,
   getCachedImageNaturalDimensions,
@@ -659,9 +660,18 @@ function appendInlineStyle(el: Element, cssFragment: string): void {
   el.setAttribute("style", `${existing}${sep}${cssFragment}`);
 }
 
+export function sanitizeForumExcerpt(html: string): string {
+  return DOMPurify.sanitize(html, {
+    ALLOWED_TAGS: ["p", "br", "strong", "b", "em", "i", "a", "img", "span", "code", "ul", "ol", "li", "blockquote", "del", "small"],
+    ALLOWED_ATTR: ["href", "src", "alt", "title"],
+    ALLOW_DATA_ATTR: false,
+    ALLOW_ARIA_ATTR: false,
+  });
+}
+
 export function prepareCookedHtml(
   rawHtml: string,
-  opts?: { stripPolls?: boolean; currentTopicId?: number }
+  opts?: { stripPolls?: boolean; currentTopicId?: number; localPreviewUrls?: string[] }
 ): string {
   if (!rawHtml) return "";
   const parser = new DOMParser();
@@ -694,8 +704,24 @@ export function prepareCookedHtml(
     }
   });
 
-  // Remove unsafe executable tags
-  doc.querySelectorAll("script, iframe, object, embed, form, meta, base, link").forEach((el) => el.remove());
+  // An editor preview can contain object URLs for files selected in this app.
+  // Retain only image sources explicitly supplied by the editor.
+  const localImages = new Map<HTMLImageElement, string>();
+  if (opts?.localPreviewUrls?.length) {
+    const allowed = new Set(opts.localPreviewUrls);
+    for (const image of doc.querySelectorAll("img")) {
+      const src = image.getAttribute("src") ?? "";
+      if (src.startsWith("blob:") && allowed.has(src)) localImages.set(image, src);
+    }
+  }
+  normalizeCookedSvgIcons(doc);
+  DOMPurify.sanitize(doc.body, {
+    IN_PLACE: true,
+    USE_PROFILES: { html: true, svg: true, mathMl: true },
+    FORBID_TAGS: ["style", "form", "iframe", "object", "embed", "base", "link", "meta"],
+  });
+
+  for (const [image, src] of localImages) image.setAttribute("src", src);
 
   // Strip raw static .poll blocks when interactive PollCard is rendered below cooked body
   if (opts?.stripPolls) {
@@ -861,7 +887,6 @@ export function prepareCookedHtml(
   transformObsidianCallouts(doc);
 
   // Normalize inline Discourse SVG icons & missing `<use href="#...">` sprites so icons never explode to 250px or blank gaps
-  normalizeCookedSvgIcons(doc);
 
   // Wrap bare `<table>` elements in a horizontal-scroll wrapper so wide multi-column tables never clip or crush
   doc.querySelectorAll("table").forEach((table) => {

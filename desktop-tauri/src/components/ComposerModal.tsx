@@ -1330,7 +1330,9 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
 
   const previewHtml = useMemo(() => {
     if (viewMode === "SOURCE" || !raw.trim()) return "";
-    return prepareCookedHtml(renderDiscourseMarkdownPreview(raw, uploadedPreviewMap));
+    return prepareCookedHtml(renderDiscourseMarkdownPreview(raw, uploadedPreviewMap), {
+      localPreviewUrls: Object.values(uploadedPreviewMap),
+    });
   }, [viewMode, raw, uploadedPreviewMap]);
 
   useEffect(() => {

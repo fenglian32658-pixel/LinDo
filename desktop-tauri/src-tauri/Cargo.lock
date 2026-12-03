@@ -2302,7 +2302,7 @@ dependencies = [
 
 [[package]]
 name = "lindo-desktop"
-version = "1.1.28"
+version = "1.1.29"
 dependencies = [
  "base64 0.22.1",
  "cc",
@@ -2314,6 +2314,7 @@ dependencies = [
  "glib",
  "gtk",
  "javascriptcore-rs",
+ "libc",
  "lindo_ech",
  "log",
  "rand 0.8.8",
@@ -2327,6 +2328,7 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-opener",
  "tauri-plugin-single-instance",
+ "tempfile",
  "tokio",
  "url",
  "uuid",

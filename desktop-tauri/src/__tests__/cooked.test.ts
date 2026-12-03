@@ -6,10 +6,26 @@ import {
   parseInternalTopicLink,
   prepareCookedHtml,
   prepareCookedHtmlCached,
+  sanitizeForumExcerpt,
 } from "../lib/cooked";
 import { generateMessageBusClientId } from "../lib/messageBus";
 
 describe("prepareCookedHtml — Discourse rich content & regressions", () => {
+  it("preserves a selected upload preview through rich text filtering", () => {
+    const src = "blob:https://lindo.localhost/local-preview";
+    const html = prepareCookedHtml(`<img src="${src}">`, { localPreviewUrls: [src] });
+    const doc = new DOMParser().parseFromString(html, "text/html");
+    expect(doc.querySelector("img")?.getAttribute("src")).toBe(src);
+  });
+
+  it("limits remote profile and badge excerpts to display markup", () => {
+    const root = document.createElement("div");
+    root.innerHTML = sanitizeForumExcerpt('<p id="remote"><strong>昵称</strong><a href="/u/demo">资料</a><form><input></form></p>');
+    expect(root.querySelector("strong")?.textContent).toBe("昵称");
+    expect(root.querySelector("a")?.getAttribute("href")).toBe("/u/demo");
+    expect(root.querySelector("[id], form, input")).toBeNull();
+  });
+
   it("transforms Obsidian collapsible [+]/[-] and static callouts matching Linux.do Web", () => {
     const shot1Html = `
       <blockquote>
