@@ -122,7 +122,13 @@ internal fun webVerificationProbeScript(): String = """
         var controller = new AbortController();
         var timer = setTimeout(function() { controller.abort(); }, 12000);
         try {
-            var r = await fetch(probeUrl, {credentials:'include',cache:'no-store',signal:controller.signal});
+            var r = await fetch(probeUrl, {
+                credentials:'include',
+                cache:'no-store',
+                referrer:'https://linux.do/',
+                referrerPolicy:'strict-origin-when-cross-origin',
+                signal:controller.signal
+            });
             if (r.headers.get('cf-mitigated') === 'challenge') { window.__lindoRecoveryResult = {blocked:true}; return; }
             if (r.status === 429) { window.__lindoRecoveryResult = {status:429,retryAfter:r.headers.get('Retry-After')||''}; return; }
             if (!r.ok) { window.__lindoRecoveryResult = {error:true}; return; }
@@ -149,9 +155,18 @@ internal fun webVerificationProbeScript(): String = """
  */
 internal fun forceRefreshCsrfProbeScript(): String = """
 (function() {
-    if (typeof location === 'undefined' || !location || location.origin !== 'https://linux.do') return JSON.stringify({pending:true});
-    if (window.__lindoForceRefreshCsrfResult) return JSON.stringify(window.__lindoForceRefreshCsrfResult);
+    if (typeof location === 'undefined' || !location || location.origin !== 'https://linux.do' || typeof document === 'undefined' || !document || document.readyState === 'loading') return JSON.stringify({pending:true});
+    var nowMs = (typeof Date !== 'undefined' && Date.now) ? Date.now() : 0;
+    var cached = window.__lindoForceRefreshCsrfResult;
+    if (cached) {
+        if (cached.status === 0 && (cached.zeroRetries || 0) < 2 && (nowMs - (cached.finishedAt || 0)) >= 600) {
+            // Allow transient abort retry on settled origin 404 document without poisoning preserved healthy cf_clearance.
+        } else {
+            return JSON.stringify(cached);
+        }
+    }
     if (window.__lindoForceRefreshCsrfRunning) return JSON.stringify({pending:true});
+    var prevZeroRetries = cached ? (cached.zeroRetries || 0) : 0;
     window.__lindoForceRefreshCsrfRunning = true;
     (async function() {
         var controller = new AbortController();
@@ -160,6 +175,8 @@ internal fun forceRefreshCsrfProbeScript(): String = """
             var r = await fetch('/session/csrf.json', {
                 credentials: 'include',
                 cache: 'no-store',
+                referrer: 'https://linux.do/',
+                referrerPolicy: 'strict-origin-when-cross-origin',
                 headers: {
                     'Accept': 'application/json',
                     'X-Requested-With': 'XMLHttpRequest'
@@ -168,21 +185,21 @@ internal fun forceRefreshCsrfProbeScript(): String = """
             });
             var mitigated = (r.headers.get('cf-mitigated') || '').toLowerCase();
             if (mitigated.indexOf('challenge') !== -1) {
-                window.__lindoForceRefreshCsrfResult = { status: r.status, challenged: true, ok: false };
+                window.__lindoForceRefreshCsrfResult = { status: r.status, challenged: true, ok: false, zeroRetries: prevZeroRetries, finishedAt: (typeof Date !== 'undefined' && Date.now) ? Date.now() : 0 };
                 return;
             }
             if (r.status >= 200 && r.status < 300) {
                 var data = await r.json().catch(function() { return null; });
                 var csrf = (data && typeof data.csrf === 'string') ? data.csrf : '';
-                window.__lindoForceRefreshCsrfResult = { status: r.status, challenged: false, ok: true, csrf: csrf };
+                window.__lindoForceRefreshCsrfResult = { status: r.status, challenged: false, ok: true, csrf: csrf, zeroRetries: prevZeroRetries, finishedAt: (typeof Date !== 'undefined' && Date.now) ? Date.now() : 0 };
                 return;
             }
             var errBody = await r.text().catch(function() { return ''; });
             var htmlChallenged = r.status === 403 || r.status === 503 ||
                 /<title>\s*(Just a moment|请稍候|Attention Required|Security Check)/i.test(errBody);
-            window.__lindoForceRefreshCsrfResult = { status: r.status, challenged: htmlChallenged, ok: false };
+            window.__lindoForceRefreshCsrfResult = { status: r.status, challenged: htmlChallenged, ok: false, zeroRetries: prevZeroRetries, finishedAt: (typeof Date !== 'undefined' && Date.now) ? Date.now() : 0 };
         } catch (_) {
-            window.__lindoForceRefreshCsrfResult = { status: 0, challenged: false, ok: false };
+            window.__lindoForceRefreshCsrfResult = { status: 0, challenged: false, ok: false, zeroRetries: prevZeroRetries + 1, finishedAt: (typeof Date !== 'undefined' && Date.now) ? Date.now() : 0 };
         } finally {
             window.__lindoForceRefreshCsrfRunning = false;
             clearTimeout(timer);
@@ -213,15 +230,16 @@ private fun escapeJsStringLiteral(value: String): String = buildString(value.len
  * confirms via same-origin XHR `GET /session/csrf.json` that Cloudflare WAF + Discourse Rails accept it,
  * even when `/challenge` stays on the Turnstile DOM or `POST /challenge` returned non-404 status.
  */
-internal fun rotatedClearanceXhrProbeScript(candidateKey: String): String {
-    val quotedKey = escapeJsStringLiteral(candidateKey)
+internal fun rotatedClearanceXhrProbeScript(candidateKey: String, attempt: Int = 0): String {
+    val slotKey = if (attempt <= 0) candidateKey else "$candidateKey#$attempt"
+    val quotedKey = escapeJsStringLiteral(slotKey)
     return ROTATED_CLEARANCE_XHR_PROBE_TEMPLATE.replace("__LINDO_CANDIDATE_KEY__", quotedKey)
 }
 
 private val ROTATED_CLEARANCE_XHR_PROBE_TEMPLATE: String = """
 (function() {
     var key = __LINDO_CANDIDATE_KEY__;
-    if (typeof location === 'undefined' || !location || location.origin !== 'https://linux.do') {
+    if (typeof location === 'undefined' || !location || location.origin !== 'https://linux.do' || typeof document === 'undefined' || !document || document.readyState === 'loading') {
         return JSON.stringify({ key: key, pending: true });
     }
     var nowMs = (typeof Date !== 'undefined' && Date.now) ? Date.now() : 0;
@@ -245,6 +263,8 @@ private val ROTATED_CLEARANCE_XHR_PROBE_TEMPLATE: String = """
             var r = await fetch('/session/csrf.json', {
                 credentials: 'include',
                 cache: 'no-store',
+                referrer: 'https://linux.do/',
+                referrerPolicy: 'strict-origin-when-cross-origin',
                 headers: {
                     'Accept': 'application/json',
                     'X-Requested-With': 'XMLHttpRequest'

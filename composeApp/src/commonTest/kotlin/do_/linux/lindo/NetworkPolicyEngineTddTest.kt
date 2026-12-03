@@ -1196,13 +1196,17 @@ class NetworkPolicyEngineTddTest {
                 "Pending notification mark-read drain must pause while background write challenge is unresolved"
             )
 
-            // 7. forceRefreshCsrfProbeScript & rotatedClearanceXhrProbeScript flag 403/503 HTML challenge without blocking on document.readyState === 'loading', and bootstrap matches minified visitorId
+            // 7. forceRefreshCsrfProbeScript & rotatedClearanceXhrProbeScript gate on document.readyState === 'loading', pass referrer: 'https://linux.do/', flag 403/503 HTML challenge, and bootstrap matches minified visitorId
             val csrfProbeJs = do_.linux.lindo.core.network.forceRefreshCsrfProbeScript()
             assertTrue(csrfProbeJs.contains("r.status === 403 || r.status === 503"))
-            assertFalse(csrfProbeJs.contains("readyState === 'loading'"))
+            assertTrue(csrfProbeJs.contains("readyState === 'loading'"))
+            assertTrue(csrfProbeJs.contains("referrer: 'https://linux.do/'"))
             val rotatedProbeJs = do_.linux.lindo.core.network.rotatedClearanceXhrProbeScript("cf_cand")
-            assertFalse(rotatedProbeJs.contains("readyState === 'loading'"))
+            assertTrue(rotatedProbeJs.contains("readyState === 'loading'"))
+            assertTrue(rotatedProbeJs.contains("referrer: 'https://linux.do/'"))
             assertTrue(rotatedProbeJs.contains("r.status === 403 || r.status === 503"))
+            val rotatedRetryProbeJs = do_.linux.lindo.core.network.rotatedClearanceXhrProbeScript("cf_cand", attempt = 1)
+            assertTrue(rotatedRetryProbeJs.contains("cf_cand#1"))
             val bootJs = do_.linux.lindo.core.network.DiscourseSessionBootstrap.buildBootstrapScript("req_test")
             assertTrue(bootJs.contains("source.indexOf('visitorId') >= 0"))
             assertTrue(bootJs.contains("const exportsObj = {};"))
@@ -1213,6 +1217,191 @@ class NetworkPolicyEngineTddTest {
             UserApiKeyAuthManager.requireBrowserTransportOnly = prevBrowserOnly
             UserApiKeyAuthManager.logout()
             do_.linux.lindo.core.compose.LocalComposerDrafts.clearAll()
+            NetworkPolicyEngine.resetForTesting()
+            CfClearanceAuthority.reset()
+            CookieSentinel.clearAll()
+        }
+    }
+
+    @Test
+    fun t16_v1124_rotatedProbe429Adoption_snoozeUiClear_connectCacheFirst_and_cf429Backoff() = runBlocking {
+        // 1. Cf429AdaptiveClassifier default first-hit cooldown is 2_500ms when healthy incumbent exists
+        val classifier = Cf429AdaptiveClassifier()
+        val first429 = classifier.classify(hasHealthyIncumbent = true, nowMs = 10_000L)
+        assertEquals(Cf429Decision.ShortCooldown(2_500L), first429)
+        assertEquals(Cf429Decision.EscalateVerify, classifier.classify(hasHealthyIncumbent = true, nowMs = 12_600L))
+
+        // 2. ManualForceRefreshPolicy.evaluateRotatedXhrProbe never blacklists 429 or 5xx (even with cf-mitigated: challenge)
+        assertEquals(
+            do_.linux.lindo.core.network.RotatedXhrProbeOutcome.TRANSIENT_ABORT_RETRYABLE,
+            ManualForceRefreshPolicy.evaluateRotatedXhrProbe(
+                status = 429,
+                challenged = true,
+                candidateRotated = true,
+                candidatePostChallengeNavs = 1,
+                transientRetryCount = 0,
+                maxTransientRetries = 1
+            )
+        )
+        assertEquals(
+            do_.linux.lindo.core.network.RotatedXhrProbeOutcome.ADOPT_ROTATED_UNDER_RATE_LIMIT,
+            ManualForceRefreshPolicy.evaluateRotatedXhrProbe(
+                status = 429,
+                challenged = true,
+                candidateRotated = true,
+                candidatePostChallengeNavs = 1,
+                transientRetryCount = 1,
+                maxTransientRetries = 1
+            )
+        )
+        assertEquals(
+            do_.linux.lindo.core.network.RotatedXhrProbeOutcome.REJECT_DO_NOT_REPOLL,
+            ManualForceRefreshPolicy.evaluateRotatedXhrProbe(
+                status = 429,
+                challenged = true,
+                candidateRotated = true,
+                candidatePostChallengeNavs = 0,
+                transientRetryCount = 1,
+                maxTransientRetries = 1
+            )
+        )
+        assertEquals(
+            do_.linux.lindo.core.network.RotatedXhrProbeOutcome.TRANSIENT_ABORT_RETRYABLE,
+            ManualForceRefreshPolicy.evaluateRotatedXhrProbe(
+                status = 502,
+                challenged = false,
+                candidateRotated = true,
+                candidatePostChallengeNavs = 1,
+                transientRetryCount = 0,
+                maxTransientRetries = 1
+            )
+        )
+        assertEquals(
+            do_.linux.lindo.core.network.RotatedXhrProbeOutcome.REJECT_DO_NOT_REPOLL,
+            ManualForceRefreshPolicy.evaluateRotatedXhrProbe(
+                status = 502,
+                challenged = false,
+                candidateRotated = true,
+                candidatePostChallengeNavs = 1,
+                transientRetryCount = 1,
+                maxTransientRetries = 1
+            )
+        )
+        assertEquals(
+            do_.linux.lindo.core.network.RotatedXhrProbeOutcome.REJECT_MARK_CHALLENGED,
+            ManualForceRefreshPolicy.evaluateRotatedXhrProbe(
+                status = 403,
+                challenged = true,
+                candidateRotated = true,
+                candidatePostChallengeNavs = 1,
+                transientRetryCount = 0,
+                maxTransientRetries = 1
+            )
+        )
+
+        val prevExec = UserApiKeyAuthManager.webViewHttpExecutor
+        val prevConnectFetcher = UserApiKeyAuthManager.webViewConnectHtmlFetcher
+        val prevPlatformHandles = UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit
+        val prevBrowserOnly = UserApiKeyAuthManager.requireBrowserTransportOnly
+        try {
+            UserApiKeyAuthManager.requireBrowserTransportOnly = true
+            UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit = true
+            UserApiKeyAuthManager.recordWebSessionLogin(
+                username = "jedilus",
+                displayName = "Jedilus",
+                avatarUrl = "",
+                trustLevel = 3,
+                userId = 42
+            )
+            CookieSentinel.syncFromAuthoritativeBrowserCookieString("_t=tok_user; cf_clearance=cf_v1124_healthy", verified = true)
+            LinuxDoRepository.updateCsrfToken("csrf_v1124")
+
+            // 3. Background 429 rate-limit hits must NEVER falsify/poison healthy cf_clearance
+            var httpCalls = 0
+            UserApiKeyAuthManager.webViewHttpExecutor = { url, _, _, _ ->
+                httpCalls += 1
+                if (url.contains("/notifications/mark-read")) {
+                    429 to "${CF_MITIGATED_CHALLENGE_PREFIX}<!doctype html><title>Just a moment...</title>"
+                } else {
+                    200 to """{"topic_list":{"topics":[]}}"""
+                }
+            }
+            LinuxDoRepository.markSingleNotificationRead(701)
+            LinuxDoRepository.markSingleNotificationRead(702)
+            assertFalse(
+                CfClearanceAuthority.isChallenged("cf_v1124_healthy"),
+                "429 rate-limit must never blacklist a healthy incumbent cf_clearance"
+            )
+            assertTrue(CfClearanceAuthority.hasHealthyIncumbent())
+
+            // 4. Foreground healthy 200 OK must clear verifyAttentionNeeded & verifyPillVisible even while snooze timer is active
+            NetworkPolicyEngine.recordUserDismissedVerify()
+            NetworkPolicyEngine.updateVerifyAttentionNeeded(true)
+            do_.linux.lindo.ui.PlatformSessionRecovery.verifyPillVisible = true
+            assertTrue(NetworkPolicyEngine.isProactiveVerifySnoozed())
+            assertTrue(NetworkPolicyEngine.verifyAttentionNeeded)
+            assertTrue(do_.linux.lindo.ui.PlatformSessionRecovery.verifyPillVisible)
+
+            LinuxDoRepository.fetchTopics("latest.json", page = 0)
+            assertTrue(
+                NetworkPolicyEngine.isProactiveVerifySnoozed(),
+                "Snooze timer against automatic modal popups should remain intact"
+            )
+            assertFalse(
+                NetworkPolicyEngine.verifyAttentionNeeded,
+                "Healthy 200 OK foreground response must clear stale verifyAttentionNeeded"
+            )
+            assertFalse(
+                do_.linux.lindo.ui.PlatformSessionRecovery.verifyPillVisible,
+                "Healthy 200 OK foreground response must hide stuck 需安全确认 pill"
+            )
+
+            // 5. ConnectReportCache hit returns with 0 resolveProfileOnce() network requests when connect fetcher returns null
+            val cachedReport = do_.linux.lindo.core.connect.ConnectTrustLevelReport(
+                title = "信任等级 3 要求",
+                subtitle = "过去 100 天内",
+                statusBadgeText = "符合",
+                isQualified = true,
+                timePeriodDays = 100,
+                daysVisited = 68,
+                topicsEntered = 520,
+                postsRead = 21000,
+                topicsRepliedTo = 25,
+                likesGiven = 45,
+                likesReceived = 32,
+                likesReceivedDays = 10,
+                likesReceivedUsers = 8,
+                metrics = listOf(
+                    do_.linux.lindo.core.connect.ConnectMetricItem(
+                        label = "访问天数",
+                        currentValue = 68,
+                        targetValue = 50,
+                        displayCurrent = "68",
+                        displayTarget = "50",
+                        isMet = true,
+                        kind = do_.linux.lindo.core.connect.ConnectMetricKind.RING
+                    )
+                ),
+                isLiveConnectData = true
+            )
+            do_.linux.lindo.core.connect.ConnectReportCache.put("jedilus", cachedReport)
+            UserApiKeyAuthManager.webViewConnectHtmlFetcher = { _: Boolean -> null }
+            val callsBeforeConnect = httpCalls
+            val report = LinuxDoRepository.fetchConnectTrustLevelReport(allowInteractiveEscalation = false)
+            assertEquals(true, report.isLiveConnectData)
+            assertEquals(68, report.daysVisited)
+            assertEquals(
+                callsBeforeConnect,
+                httpCalls,
+                "ConnectReportCache hit must return immediately with 0 resolveProfileOnce() HTTP requests"
+            )
+        } finally {
+            do_.linux.lindo.core.connect.ConnectReportCache.clearAll()
+            UserApiKeyAuthManager.webViewConnectHtmlFetcher = prevConnectFetcher
+            UserApiKeyAuthManager.webViewHttpExecutor = prevExec
+            UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit = prevPlatformHandles
+            UserApiKeyAuthManager.requireBrowserTransportOnly = prevBrowserOnly
+            UserApiKeyAuthManager.logout()
             NetworkPolicyEngine.resetForTesting()
             CfClearanceAuthority.reset()
             CookieSentinel.clearAll()

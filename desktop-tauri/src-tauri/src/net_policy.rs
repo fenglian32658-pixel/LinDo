@@ -540,7 +540,7 @@ impl Default for Cf429AdaptiveClassifier {
     fn default() -> Self {
         Self {
             burst_window: Duration::from_secs(12),
-            first_hit_cooldown_ms: 1_800,
+            first_hit_cooldown_ms: 2_500,
             consecutive_hits: 0,
             last_hit_at: None,
         }
@@ -573,6 +573,58 @@ impl Cf429AdaptiveClassifier {
     pub fn reset(&mut self) {
         self.consecutive_hits = 0;
         self.last_hit_at = None;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RotatedXhrProbeOutcome {
+    ConfirmedPass,
+    AdoptRotatedUnderRateLimit,
+    TransientAbortRetryable,
+    RejectMarkChallenged,
+    RejectDoNotRepoll,
+}
+
+/// Evaluates same-origin `/session/csrf.json` XHR probe outcome for a rotated `cf_clearance` candidate
+/// (100% isomorphic with Android `ManualForceRefreshPolicy::evaluateRotatedXhrProbe`):
+/// - `200..=299` without challenge -> `ConfirmedPass`;
+/// - `0` (navigation/network abort) -> `TransientAbortRetryable`;
+/// - `429` (rate limit, even with `cf-mitigated: challenge`):
+///   - first hit (`transient_retry_count < max_transient_retries`) -> `TransientAbortRetryable`;
+///   - after retry when `candidate_rotated && candidate_post_challenge_navs >= 1` -> `AdoptRotatedUnderRateLimit` (NEVER blacklist!);
+///   - otherwise -> `RejectDoNotRepoll` (NEVER `RejectMarkChallenged`!);
+/// - `500..=599`: retry once, then `RejectDoNotRepoll` (NEVER `RejectMarkChallenged`!);
+/// - `403` (or non-429/non-5xx challenge) -> `RejectMarkChallenged`.
+pub fn evaluate_rotated_xhr_probe(
+    status: u16,
+    challenged: bool,
+    candidate_rotated: bool,
+    candidate_post_challenge_navs: u32,
+    transient_retry_count: u32,
+    max_transient_retries: u32,
+) -> RotatedXhrProbeOutcome {
+    if (200..300).contains(&status) && !challenged {
+        RotatedXhrProbeOutcome::ConfirmedPass
+    } else if status == 0 {
+        RotatedXhrProbeOutcome::TransientAbortRetryable
+    } else if status == 429 {
+        if transient_retry_count < max_transient_retries {
+            RotatedXhrProbeOutcome::TransientAbortRetryable
+        } else if candidate_rotated && candidate_post_challenge_navs >= 1 {
+            RotatedXhrProbeOutcome::AdoptRotatedUnderRateLimit
+        } else {
+            RotatedXhrProbeOutcome::RejectDoNotRepoll
+        }
+    } else if (500..600).contains(&status) {
+        if transient_retry_count < max_transient_retries {
+            RotatedXhrProbeOutcome::TransientAbortRetryable
+        } else {
+            RotatedXhrProbeOutcome::RejectDoNotRepoll
+        }
+    } else if status == 403 || challenged {
+        RotatedXhrProbeOutcome::RejectMarkChallenged
+    } else {
+        RotatedXhrProbeOutcome::RejectDoNotRepoll
     }
 }
 
@@ -3162,5 +3214,54 @@ mod tests {
             evaluate_force_refresh_decision(outcome_35s, false, true, false, false, false),
             ForceRefreshOutcomeDecision::PurgeOnceAndNavigate
         );
+    }
+
+    #[test]
+    fn v1124_rotated_xhr_probe_never_blacklists_429_or_5xx_and_adopts_post_submit_429() {
+        // 1. 200 OK without challenge -> ConfirmedPass
+        assert_eq!(
+            evaluate_rotated_xhr_probe(200, false, true, 1, 0, 1),
+            RotatedXhrProbeOutcome::ConfirmedPass
+        );
+        // 2. 429 with cf-mitigated: challenge on 1st attempt -> TransientAbortRetryable (1.5s backoff)
+        assert_eq!(
+            evaluate_rotated_xhr_probe(429, true, true, 1, 0, 1),
+            RotatedXhrProbeOutcome::TransientAbortRetryable
+        );
+        // 3. 429 with cf-mitigated: challenge on 2nd attempt after post-Turnstile submit redirect (navs >= 1)
+        //    -> AdoptRotatedUnderRateLimit (NEVER blacklist brand-new rotated cf_clearance!)
+        assert_eq!(
+            evaluate_rotated_xhr_probe(429, true, true, 1, 1, 1),
+            RotatedXhrProbeOutcome::AdoptRotatedUnderRateLimit
+        );
+        // 4. 429 before Turnstile submit redirect (navs == 0) after retry -> RejectDoNotRepoll (still NOT RejectMarkChallenged!)
+        assert_eq!(
+            evaluate_rotated_xhr_probe(429, true, true, 0, 1, 1),
+            RotatedXhrProbeOutcome::RejectDoNotRepoll
+        );
+        // 5. 502 / 503 transient 5xx -> retry once, then RejectDoNotRepoll (never RejectMarkChallenged!)
+        assert_eq!(
+            evaluate_rotated_xhr_probe(502, false, true, 1, 0, 1),
+            RotatedXhrProbeOutcome::TransientAbortRetryable
+        );
+        assert_eq!(
+            evaluate_rotated_xhr_probe(503, true, true, 1, 1, 1),
+            RotatedXhrProbeOutcome::RejectDoNotRepoll
+        );
+        // 6. Genuine 403 -> RejectMarkChallenged immediately
+        assert_eq!(
+            evaluate_rotated_xhr_probe(403, true, true, 1, 0, 1),
+            RotatedXhrProbeOutcome::RejectMarkChallenged
+        );
+        // 7. Cf429AdaptiveClassifier first hit cooldown is 2500ms
+        let mut cls = Cf429AdaptiveClassifier::default();
+        assert_eq!(
+            cls.classify(true, Instant::now()),
+            Cf429Decision::ShortCooldown { cooldown_ms: 2_500 }
+        );
+        // 8. Post-challenge mask holds across 1.5s 429/5xx backoff while candidate is unfailed,
+        //    and releases promptly (>650ms doc settle) once 403 rejects the candidate so 1st retry shield is never deadlocked!
+        assert!(should_hold_post_challenge_confirm_mask(1, 1_800, true, 1_600, true));
+        assert!(!should_hold_post_challenge_confirm_mask(1, 900, true, 750, false));
     }
 }

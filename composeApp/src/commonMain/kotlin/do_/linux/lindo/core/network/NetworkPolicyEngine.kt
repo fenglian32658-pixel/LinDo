@@ -375,7 +375,7 @@ sealed interface Cf429Decision {
 
 class Cf429AdaptiveClassifier(
     private val burstWindowMs: Long = 12_000L,
-    private val firstHitCooldownMs: Long = 1_800L
+    private val firstHitCooldownMs: Long = 2_500L
 ) {
     private var consecutiveHits: Int = 0
     private var lastHitAtMs: Long = 0L
@@ -1039,11 +1039,17 @@ enum class ForceRefreshEval {
 enum class RotatedXhrProbeOutcome {
     /** `/session/csrf.json` returned 2xx without `cf-mitigated: challenge` -> fresh ticket confirmed! */
     CONFIRMED_PASS,
-    /** Status <= 0 (navigation / network abort) -> allow retry in next probe cycle without blacklisting. */
+    /**
+     * Brand-new rotated ticket already completed Turnstile submit redirect (`candidatePostChallengeNavs >= 1`),
+     * and after 429 backoff retry `/session/csrf.json` is still rate-limited (`429`, NOT `403`):
+     * adopt the brand-new ticket without blacklisting or exposing a 2nd/3rd Turnstile shield!
+     */
+    ADOPT_ROTATED_UNDER_RATE_LIMIT,
+    /** Status <= 0 (navigation / network abort) or first 429/5xx backoff -> allow retry without blacklisting. */
     TRANSIENT_ABORT_RETRYABLE,
-    /** Returned 403 or `cf-mitigated: challenge` -> mark candidate challenged and never re-probe it. */
+    /** Returned 403 (or non-429/non-5xx `cf-mitigated: challenge`) -> mark candidate challenged and never re-probe it. */
     REJECT_MARK_CHALLENGED,
-    /** Returned non-2xx (e.g. 429/500) without challenge header -> stop re-probing this candidate without poisoning CfClearanceAuthority. */
+    /** Returned non-2xx (e.g. 429/500) without 403 ticket falsification -> stop re-probing at current stage without poisoning CfClearanceAuthority. */
     REJECT_DO_NOT_REPOLL
 }
 
@@ -1116,11 +1122,24 @@ object ManualForceRefreshPolicy {
 
     fun evaluateRotatedXhrProbe(
         status: Int,
-        challenged: Boolean
+        challenged: Boolean,
+        candidateRotated: Boolean = false,
+        candidatePostChallengeNavs: Int = 0,
+        transientRetryCount: Int = 0,
+        maxTransientRetries: Int = 0
     ): RotatedXhrProbeOutcome = when {
         status in 200..299 && !challenged -> RotatedXhrProbeOutcome.CONFIRMED_PASS
         status <= 0 -> RotatedXhrProbeOutcome.TRANSIENT_ABORT_RETRYABLE
-        challenged || status == 403 -> RotatedXhrProbeOutcome.REJECT_MARK_CHALLENGED
+        status == 429 -> when {
+            transientRetryCount < maxTransientRetries -> RotatedXhrProbeOutcome.TRANSIENT_ABORT_RETRYABLE
+            candidateRotated && candidatePostChallengeNavs >= 1 -> RotatedXhrProbeOutcome.ADOPT_ROTATED_UNDER_RATE_LIMIT
+            else -> RotatedXhrProbeOutcome.REJECT_DO_NOT_REPOLL
+        }
+        status in 500..599 -> when {
+            transientRetryCount < maxTransientRetries -> RotatedXhrProbeOutcome.TRANSIENT_ABORT_RETRYABLE
+            else -> RotatedXhrProbeOutcome.REJECT_DO_NOT_REPOLL
+        }
+        status == 403 || challenged -> RotatedXhrProbeOutcome.REJECT_MARK_CHALLENGED
         else -> RotatedXhrProbeOutcome.REJECT_DO_NOT_REPOLL
     }
 
@@ -1322,6 +1341,23 @@ object NetworkPolicyEngine {
             if (hadAttentionOrSnooze) {
                 onClearVerifyUiIndicators?.invoke()
             } else {
+                onClearStaleConnectionStage?.invoke()
+            }
+        }
+    }
+
+    /**
+     * Clears visible "需安全确认" pill / attention UI indicators as soon as a real foreground
+     * business request succeeds with healthy 2xx, while preserving any active `userDismissedUntilMs`
+     * auto-popup snooze timer so non-write auto-popups remain suppressed for the remainder of the snooze.
+     */
+    fun clearVerifyAttentionUiPreservingSnooze() {
+        val hadAttention = verifyAttentionNeeded || pendingInteractiveVerifyFromBackground
+        pendingInteractiveVerifyFromBackground = false
+        updateVerifyAttentionNeeded(false)
+        if (!verifyCoordinator.isActive()) {
+            onClearVerifyUiIndicators?.invoke()
+            if (!hadAttention) {
                 onClearStaleConnectionStage?.invoke()
             }
         }

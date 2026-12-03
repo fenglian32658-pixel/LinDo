@@ -101,6 +101,11 @@ class CloudflareShieldSimulationInstrumentedTest {
 
     private fun seedLoggedInPrefsAndCookies(initialCf: String? = null) {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
+        KeystorePreferences(context).edit()
+            .remove("pre_verify_temp_cf_value")
+            .remove("pre_verify_temp_cf_spec")
+            .remove("pre_verify_temp_cf_saved_at_ms")
+            .commit()
         val prefs = context.getSharedPreferences("lindo_auth_prefs", Context.MODE_PRIVATE)
         val nativeUa = WebSettings.getDefaultUserAgent(context)
         prefs.edit()
@@ -1281,5 +1286,311 @@ class CloudflareShieldSimulationInstrumentedTest {
         assertEquals("Burst 429 with healthy cf_clearance must open 0 modals", modalBeforeTopicB, MainActivity.currentModalSessionNonceForTest())
         assertEquals("sim_cf_s12_fresh", readLiveCfClearance())
         assertTrue("Healthy cf_clearance must remain intact after burst 429 recovery", CfClearanceAuthority.hasHealthyIncumbent())
+    }
+
+    /**
+     * 场景 S13（v1.1.24 根因 A/B/C/D 真机级端到端门禁）：
+     * 1) 冷启动零 `cold_start` `SessionBootstrap`（绝不在冷启动与首屏并发抓取 `/` HTML + 插件 JS 打爆 429）；
+     * 2) Turnstile 签发新票 `sim_cf_s13_rotated` 并重定向二次 `/challenge` 期间，同源 `/session/csrf.json` 返回
+     *    `HTTP 429 [cf-mitigated: challenge]`（初探 + 1.5s 退避重试均返回 429） -> 绝不将新票拉黑为 403 死票、
+     *    绝不掀开遮罩无限刷第 2/3 个盾，单次采纳新票完成收尾；
+     * 3) `https://connect.linux.do/` 遇交互挑战时直接在内置弹窗打开 `https://connect.linux.do/`（零访问主站 `/challenge`、
+     *    绝不预删或拉黑主站 `linux.do` 的健康 `sim_cf_s13_rotated`），提取 100 天数据写入 `ConnectReportCache` 后自动关窗，
+     *    且二次调用 `fetchConnectTrustLevelReport` 命中缓存 0 网络请求直接返回！
+     */
+    @Test
+    fun s13_postTurnstile429OnCsrfProbeAdoptsRotatedTicket_zeroColdStartBootstrap_and_connectChallengePreservesMainCf() {
+        seedLoggedInPrefsAndCookies(initialCf = "sim_cf_s13_stale")
+        do_.linux.lindo.core.connect.ConnectReportCache.clearAll()
+        val challengePhaseArmed = AtomicBoolean(false)
+        val postSubmitRedirectStarted = AtomicBoolean(false)
+        val modalChallengeNavCount = java.util.concurrent.atomic.AtomicInteger(0)
+        val modalCsrf429ProbeCount = java.util.concurrent.atomic.AtomicInteger(0)
+        val connectModalOpenedUrls = CopyOnWriteArrayList<String>()
+
+        val mockConnectLiveHtml = """
+            <!doctype html><html><head><title>LINUX DO Connect</title></head>
+            <body>
+              <div class="card">
+                <h2 class="card-title">信任等级 3 要求</h2>
+                <div class="card-subtitle">过去 100 天内</div>
+                <span class="badge badge-success">符合信任等级 3</span>
+                <div class="tl3-ring">
+                  <div class="tl3-ring-circle met" style="--val: 72; --max: 50;"></div>
+                  <div class="tl3-ring-label">访问天数</div>
+                </div>
+                <div class="tl3-bar-item">
+                  <div class="tl3-bar-label">浏览话题</div>
+                  <div class="tl3-bar-nums">620 / 500</div>
+                  <div class="tl3-bar-fill met" style="--val: 620; --max: 500;"></div>
+                </div>
+              </div>
+            </body></html>
+        """.trimIndent()
+
+        MainActivity.webViewTestInterceptor = MainActivity.WebViewTestInterceptor { role, req ->
+            val host = req.url?.host.orEmpty()
+            val path = req.url?.path.orEmpty()
+            val method = req.method.orEmpty().uppercase()
+            val liveCf = readLiveCfClearance()
+            hits.add(InterceptedHit(role, method, path, req.url.toString(), liveCf, req.isForMainFrame))
+
+            if (host.equals("connect.linux.do", ignoreCase = true)) {
+                return@WebViewTestInterceptor when (role) {
+                    MainActivity.WebViewHostRole.CONNECT_PROBE -> {
+                        // 模拟 connect.linux.do 子域触发交互式 Turnstile 挑战
+                        challengeResp(403, interactive = true)
+                    }
+                    MainActivity.WebViewHostRole.INTERACTIVE_MODAL -> {
+                        if (req.isForMainFrame) {
+                            connectModalOpenedUrls.add(req.url.toString())
+                        }
+                        htmlResp(200, "OK", mockConnectLiveHtml)
+                    }
+                    else -> htmlResp(200, "OK", mockConnectLiveHtml)
+                }
+            }
+
+            if (!host.equals("linux.do", ignoreCase = true)) return@WebViewTestInterceptor empty204()
+            when {
+                path == "/session/csrf.json" && role == MainActivity.WebViewHostRole.INTERACTIVE_MODAL -> {
+                    modalCsrf429ProbeCount.incrementAndGet()
+                    // 模拟共享 VPN 在 Turnstile 签发新票后仍处于 Cloudflare 429 速率限流窗口（含 cf-mitigated: challenge）
+                    challengeResp(429)
+                }
+                path == "/session/csrf.json" -> jsonResp(200, "OK", """{"csrf":"sim_csrf_s13_bridge"}""")
+                path == "/site.json" -> jsonResp(200, "OK", """{"categories":[]}""")
+                path == "/session/current.json" -> jsonResp(200, "OK", """{"current_user":{"id":42,"username":"jedilus","name":"jedilus","trust_level":3}}""")
+                path == "/notifications.json" -> jsonResp(200, "OK", """{"notifications":[]}""")
+                path.startsWith("/message-bus/") -> jsonResp(404, "Not Found", "Not Found.")
+                path.startsWith("/challenge") && role == MainActivity.WebViewHostRole.SILENT_VERIFY -> {
+                    challengeResp(403, interactive = true)
+                }
+                path.startsWith("/challenge") && role == MainActivity.WebViewHostRole.INTERACTIVE_MODAL && req.isForMainFrame -> {
+                    modalChallengeNavCount.incrementAndGet()
+                    postSubmitRedirectStarted.set(true)
+                    mintCfClearanceDelayed("sim_cf_s13_rotated", delayMs = 80L)
+                    val secondaryChallengeHtml = """
+                        <!doctype html><html dir="ltr"><head><title>Just a moment...</title></head>
+                        <body>
+                          <div id="challenge-stage"><div class="cf-turnstile"></div>
+                            <iframe src="https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/g/turnstile/v1"></iframe>
+                          </div>
+                          <script>
+                            window._cf_chl_opt={cType:'managed'};
+                            setTimeout(function(){ window.postMessage('interactiveBegin', '*'); }, 20);
+                          </script>
+                        </body></html>
+                    """.trimIndent()
+                    htmlResp(403, "Forbidden", secondaryChallengeHtml, mapOf("cf-mitigated" to "challenge"))
+                }
+                path.startsWith("/t/3290013.json") -> {
+                    if (!challengePhaseArmed.get() || liveCf == "sim_cf_s13_rotated") {
+                        jsonResp(200, "OK", """{"id":3290013,"title":"v1124_ok","post_stream":{"posts":[]}}""")
+                    } else {
+                        challengeResp(403)
+                    }
+                }
+                else -> jsonResp(200, "OK", """{"topic_list":{"topics":[]}}""")
+            }
+        }
+
+        // Step 1: 冷启动并校验绝不触发 cold_start SessionBootstrap
+        launchAndWaitReady()
+        val coldStartBootstrapHits = hits.filter { it.url.contains("__lindo_session_bootstrap") }
+        val coldStartBootstrapLogs = LinDoDiagnosticLogger.snapshotEntries().filter {
+            it.tag == "SessionBootstrap" && it.summary.contains("reason=cold_start")
+        }
+        assertTrue("Cold start MUST NOT fire __lindo_session_bootstrap, got $coldStartBootstrapHits", coldStartBootstrapHits.isEmpty())
+        assertTrue("Cold start MUST NOT log SessionBootstrap(reason=cold_start), got $coldStartBootstrapLogs", coldStartBootstrapLogs.isEmpty())
+
+        // Step 2: 前台请求撞 403 升舱 -> Turnstile 签发 sim_cf_s13_rotated 并跳回二次 /challenge，期间 /session/csrf.json 持续返回 429 [cf-mitigated: challenge]
+        challengePhaseArmed.set(true)
+        LinDoDiagnosticLogger.clearAllLogs()
+        hits.clear()
+        MainActivity.postChallengeMaskDropCountForTest = 0
+
+        val reqDone = AtomicBoolean(false)
+        val reqRes = AtomicReference<Pair<Int, String>?>(null)
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                reqRes.set(
+                    UserApiKeyAuthManager.webViewHttpExecutor!!.invoke(
+                        "https://linux.do/t/3290013.json?track_visit=true",
+                        "GET",
+                        null,
+                        mapOf("Accept" to "application/json", "X-Requested-With" to "XMLHttpRequest")
+                    )
+                )
+            } finally {
+                reqDone.set(true)
+            }
+        }
+
+        composeRule.waitUntil(timeoutMillis = 8_000L) { NetworkRecoveryPolicy.androidVerifying }
+        val prefs = KeystorePreferences(InstrumentationRegistry.getInstrumentation().targetContext)
+        assertEquals(
+            "403 pre-purge in silentRevalidateChallenge MUST synchronously persist one-shot pre_verify_temp_cf_value before wiping WebKit",
+            "sim_cf_s13_stale",
+            prefs.getString("pre_verify_temp_cf_value", null)
+        )
+
+        val deadline = System.currentTimeMillis() + 22_000L
+        var triggeredDialogNav = false
+        var sawConfirmMask = false
+        while (!reqDone.get() && System.currentTimeMillis() < deadline) {
+            runCatching { composeRule.waitForIdle() }
+            if (NetworkRecoveryPolicy.androidVerifying && !triggeredDialogNav) {
+                mainHandler.post {
+                    if (triggeredDialogNav) return@post
+                    runCatching {
+                        val wmgClass = Class.forName("android.view.WindowManagerGlobal")
+                        val wmg = wmgClass.getMethod("getInstance").invoke(null)
+                        @Suppress("UNCHECKED_CAST")
+                        val views = wmgClass.getDeclaredField("mViews").apply { isAccessible = true }.get(wmg) as? List<android.view.View>
+                        fun findDialogWv(v: android.view.View): android.webkit.WebView? {
+                            if (v is android.webkit.WebView && v.url?.contains("/challenge") == true && v.alpha > 0.5f) return v
+                            if (v is android.view.ViewGroup) {
+                                for (i in 0 until v.childCount) {
+                                    findDialogWv(v.getChildAt(i))?.let { return it }
+                                }
+                            }
+                            return null
+                        }
+                        for (root in views.orEmpty()) {
+                            val wv = findDialogWv(root)
+                            if (wv != null && !postSubmitRedirectStarted.get()) {
+                                triggeredDialogNav = true
+                                wv.evaluateJavascript("window.location.replace('https://linux.do/challenge');", null)
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            if (postSubmitRedirectStarted.get() && NetworkRecoveryPolicy.androidVerifying) {
+                val maskVisibleNow = runCatching {
+                    composeRule.onAllNodes(
+                        hasTestTag("verify_modal_recovery_mask").or(hasText("安全确认已完成，正在恢复", substring = true)),
+                        useUnmergedTree = true
+                    ).fetchSemanticsNodes().isNotEmpty()
+                }.getOrDefault(false)
+                if (maskVisibleNow) {
+                    sawConfirmMask = true
+                }
+            }
+            Thread.sleep(60L)
+        }
+
+        val s13Diag = buildString {
+            append("triggeredDialogNav=").append(triggeredDialogNav)
+            append(" postSubmitRedirect=").append(postSubmitRedirectStarted.get())
+            append(" modalNavCount=").append(modalChallengeNavCount.get())
+            append(" csrf429Probes=").append(modalCsrf429ProbeCount.get())
+            append(" liveCf=").append(readLiveCfClearance())
+            append(" androidVerifying=").append(NetworkRecoveryPolicy.androidVerifying)
+            append(" forumStage=").append(PlatformSessionRecovery.forumConnection.stage)
+            append("\nLogs:\n")
+            LinDoDiagnosticLogger.snapshotEntries().forEach { e ->
+                append("[").append(e.tag).append("] ").append(e.summary).append('\n')
+            }
+            append("Hits:\n")
+            hits.forEach { h ->
+                append(h.role).append(' ').append(h.method).append(' ').append(h.path).append(" cf=").append(h.cfClearance).append(" main=").append(h.isMainFrame).append('\n')
+            }
+        }
+        assertTrue("Expected request to complete within budget without infinite shield loop\n$s13Diag", reqDone.get())
+        assertEquals("Expected replay GET /t/3290013.json 200 OK with adopted rotated ticket", 200, reqRes.get()?.first)
+        assertTrue("Expected initial + 1.5s retry 429 probes on /session/csrf.json (>=2), got ${modalCsrf429ProbeCount.get()}", modalCsrf429ProbeCount.get() >= 2)
+        assertEquals("sim_cf_s13_rotated", readLiveCfClearance())
+        assertFalse("429 on /session/csrf.json MUST NEVER blacklist freshly rotated ticket", CfClearanceAuthority.isChallenged("sim_cf_s13_rotated"))
+        assertTrue("Adopted rotated ticket must be healthy incumbent", CfClearanceAuthority.hasHealthyIncumbent())
+        assertTrue("Adopted rotated ticket must record noteVerifyRotated", CfClearanceAuthority.isFreshlyRotatedWithin("sim_cf_s13_rotated"))
+        assertEquals(
+            "Adopting rotated ticket MUST clear pre_verify_temp_cf_value backup",
+            null,
+            prefs.getString("pre_verify_temp_cf_value", null)
+        )
+        assertEquals("Modal must NEVER loop onto a 2nd or 3rd shield", 1, modalChallengeNavCount.get())
+        assertTrue("Expected recovery confirmation mask to be displayed during post-submit redirect", sawConfirmMask)
+        assertEquals("Post-challenge recovery mask must NEVER drop during 1.5s 429 backoff retry", 0, MainActivity.postChallengeMaskDropCountForTest)
+
+        // Step 3: Connect 子域交互挑战 -> 内置弹窗直接打开 https://connect.linux.do/（绝不访问主站 /challenge、绝不删主站 sim_cf_s13_rotated）
+        hits.clear()
+        connectModalOpenedUrls.clear()
+        val connectDone = AtomicBoolean(false)
+        val connectReportRef = AtomicReference<do_.linux.lindo.core.connect.ConnectTrustLevelReport?>(null)
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                connectReportRef.set(LinuxDoRepository.fetchConnectTrustLevelReport(allowInteractiveEscalation = true))
+            } finally {
+                connectDone.set(true)
+            }
+        }
+        composeRule.waitUntil(timeoutMillis = 15_000L) { connectDone.get() }
+        val connectReport = connectReportRef.get()
+        assertTrue("Expected live Connect 100-day report from embedded connect.linux.do modal", connectReport?.isLiveConnectData == true)
+        assertEquals(72, connectReport?.daysVisited)
+        assertTrue("Expected embedded modal to open https://connect.linux.do/, got $connectModalOpenedUrls", connectModalOpenedUrls.isNotEmpty() && connectModalOpenedUrls.all { it.startsWith("https://connect.linux.do") })
+        assertTrue("Connect escalation MUST NOT hit main-site /challenge", hits.none { it.path.startsWith("/challenge") })
+        assertEquals("Connect escalation MUST NOT purge main-site cf_clearance", "sim_cf_s13_rotated", readLiveCfClearance())
+        assertFalse("Connect escalation MUST NOT mark main-site cf_clearance challenged", CfClearanceAuthority.isChallenged("sim_cf_s13_rotated"))
+        assertTrue(CfClearanceAuthority.hasHealthyIncumbent())
+        assertFalse("Closing Connect modal must NOT arm main-site verify dismiss snooze", NetworkPolicyEngine.isProactiveVerifySnoozed())
+
+        // Step 4: ConnectReportCache 已命中时，无感刷新（CONNECT_PROBE 失败返回 null）必须 0 主站 Profile 请求直接返回缓存
+        hits.clear()
+        val cachedCheckDone = AtomicBoolean(false)
+        val cachedCheckRef = AtomicReference<do_.linux.lindo.core.connect.ConnectTrustLevelReport?>(null)
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                cachedCheckRef.set(LinuxDoRepository.fetchConnectTrustLevelReport(allowInteractiveEscalation = false))
+            } finally {
+                cachedCheckDone.set(true)
+            }
+        }
+        composeRule.waitUntil(timeoutMillis = 10_000L) { cachedCheckDone.get() }
+        assertEquals(72, cachedCheckRef.get()?.daysVisited)
+        assertTrue(
+            "ConnectReportCache hit must issue 0 resolveProfileOnce (/u/jedilus) requests, got $hits",
+            hits.none { it.path.startsWith("/u/") || it.path == "/session/current.json" }
+        )
+        do_.linux.lindo.core.connect.ConnectReportCache.clearAll()
+
+        // Step 5: 模拟 403 预删期间 App 被强杀（WebKit 无票但一次性临时备份仍在）-> 冷启动无死锁秒级恢复一次并清空备份标记
+        kotlinx.coroutines.runBlocking {
+            MainActivity.activeInstance!!.purgeCfCookiesInWebKit(
+                MainActivity.currentWebViewCookieManager(),
+                saveTempBackup = true
+            )
+        }
+        assertEquals(null, readLiveCfClearance())
+        assertEquals("sim_cf_s13_rotated", prefs.getString("pre_verify_temp_cf_value", null))
+
+        scenario?.close()
+        scenario = null
+        CfClearanceAuthority.reset()
+        CookieSentinel.clearAll()
+        LinDoDiagnosticLogger.clearAllLogs()
+
+        launchAndWaitReady()
+        assertEquals(
+            "Cold start after mid-verify kill MUST restore one-shot temp cf_clearance backup into WebKit",
+            "sim_cf_s13_rotated",
+            readLiveCfClearance()
+        )
+        assertEquals(
+            "One-shot temp cf_clearance backup MUST be consumed and deleted on restore",
+            null,
+            prefs.getString("pre_verify_temp_cf_value", null)
+        )
+        assertTrue(
+            "Restored one-shot temp cf_clearance backup must seed healthy incumbent for cold start",
+            CfClearanceAuthority.hasHealthyIncumbent()
+        )
+        assertTrue(
+            "Expected CfBackupRestore diagnostic log entry on cold-start restore",
+            LinDoDiagnosticLogger.snapshotEntries().any { it.tag == "CfBackupRestore" }
+        )
     }
 }

@@ -2914,9 +2914,11 @@ object LinuxDoRepository {
         noteRateLimitHit(maxOf(baseMs.coerceAtMost(15_000L), headerMs))
     }
 
-    private fun noteChallengeHit(cooldownMs: Long = 12_000L) {
-        val carriedCf = CookieSentinel.resolveWinningCookies(targetHost = "linux.do")["cf_clearance"]?.value
-        CfClearanceAuthority.noteChallenged(carriedCf)
+    private fun noteChallengeHit(cooldownMs: Long = 12_000L, status: Int = 403) {
+        if (status != 429) {
+            val carriedCf = CookieSentinel.resolveWinningCookies(targetHost = "linux.do")["cf_clearance"]?.value
+            CfClearanceAuthority.noteChallenged(carriedCf)
+        }
         ScreenTrackEngine.pauseAndDropForSiteVerification()
         val until = System.currentTimeMillis() + cooldownMs
         challengeBlockedUntilMs.updateAndGet { prev -> maxOf(prev, until) }
@@ -2927,8 +2929,9 @@ object LinuxDoRepository {
     /**
      * 后台请求撞盾：绝不拉起全局 `challengeBlockedUntilMs` 熔断（不阻断前台操作）；
      * - 首次偶发撞盾且持有健康票据时：静默忽略（防瞬时毛刺死循环）；
-     * - 无健康票据、或连续 >= 2 次后台撞盾（如 VPN 出口切换后 `POST /topics/timings`、`PUT /notifications/mark-read.json` 持续 403）：
-     *   按实测证伪淘汰失效票据并触发单飞零 UI 预热，破除持续数小时的静默死锁。
+     * - 无健康票据、或连续 >= 2 次后台 403/503 硬挑战撞盾（如 VPN 出口切换后 `POST /topics/timings`、`PUT /notifications/mark-read.json` 持续 403）：
+     *   按实测证伪淘汰失效票据并触发单飞零 UI 预热，破除持续数小时的静默死锁；
+     * - `HTTP 429` 速率限流绝不毒化在位健康 `cf_clearance`。
      */
     private fun noteBackgroundChallenge(method: String, url: String, status: Int) {
         val now = System.currentTimeMillis()
@@ -2943,7 +2946,7 @@ object LinuxDoRepository {
             nowMs = now,
             isTelemetryPoll = isTelemetryPoll
         )
-        if (decision.invalidateClearance && !carriedCf.isNullOrBlank()) {
+        if (decision.invalidateClearance && status != 429 && !carriedCf.isNullOrBlank()) {
             CfClearanceAuthority.noteChallenged(carriedCf)
             CookieSentinel.removeCookieByName("cf_clearance", domain = "linux.do")
         }
@@ -3291,7 +3294,7 @@ object LinuxDoRepository {
                     if (!isSilentTiming && writeResult?.first == 429 && !writeIsCfChallenge && (!NetworkRecoveryPolicy.enabled || !isRateLimitedNow())) noteRateLimitHit()
                     if (writeIsCfChallenge && !isLocalPausedVerificationResponse(writeResult?.second)) {
                         if (SilentVerifyPolicy.backgroundChallengeArmsGlobalPause(!isForegroundRequest)) {
-                            noteChallengeHit()
+                            noteChallengeHit(status = writeResult.first)
                         } else {
                             noteBackgroundChallenge(method, url, writeResult.first)
                         }
@@ -3350,7 +3353,7 @@ object LinuxDoRepository {
                         if (candidate?.first == 429 && !candidateIsCfChallenge && (!NetworkRecoveryPolicy.enabled || !isRateLimitedNow())) noteRateLimitHit()
                         if (candidateIsCfChallenge && !isLocalPausedVerificationResponse(candidate?.second)) {
                             if (SilentVerifyPolicy.backgroundChallengeArmsGlobalPause(!isForegroundRequest)) {
-                                noteChallengeHit()
+                                noteChallengeHit(status = candidate.first)
                             } else {
                                 noteBackgroundChallenge(method, url, candidate.first)
                             }
@@ -3379,6 +3382,8 @@ object LinuxDoRepository {
                                 (CfClearanceAuthority.hasHealthyIncumbent() || isForegroundRequest)
                             ) {
                                 NetworkPolicyEngine.clearVerifyAttentionAndSnooze()
+                            } else if (isForegroundRequest) {
+                                NetworkPolicyEngine.clearVerifyAttentionUiPreservingSnooze()
                             }
                         }
                         NetworkPolicyEngine.backgroundChallengeTracker.noteHealthyResponse(isWrite = false)
@@ -8360,13 +8365,25 @@ object LinuxDoRepository {
             }
         }
 
-        // 若当前账号已有缓存的 Connect 真实周期数据，网络或风控暂态波动时优先保留周期数据，避免闪退回累计统计
-        val realProfile = resolveProfileOnce()
-        val effectiveUsername = initialUsername.ifBlank {
-            UserApiKeyAuthManager.currentUser?.username?.trim() ?: realProfile?.username?.trim().orEmpty()
+        // 若当前账号已有缓存的 Connect 真实周期数据，优先以已知 username 直接零网络请求命中返回，避免在 429/风控波动时再连发 3 个 Profile 请求
+        val knownUsername = initialUsername.ifBlank {
+            UserApiKeyAuthManager.currentUser?.username?.trim()
+                ?: UserApiKeyAuthManager.fullProfileCache?.username?.trim().orEmpty()
         }
-        do_.linux.lindo.core.connect.ConnectReportCache.get(effectiveUsername)?.let { cachedLive ->
-            return cachedLive
+        if (knownUsername.isNotBlank()) {
+            do_.linux.lindo.core.connect.ConnectReportCache.get(knownUsername)?.let { cachedLive ->
+                return cachedLive
+            }
+        }
+
+        val realProfile = resolveProfileOnce()
+        val effectiveUsername = knownUsername.ifBlank {
+            realProfile?.username?.trim().orEmpty()
+        }
+        if (effectiveUsername.isNotBlank() && effectiveUsername != knownUsername) {
+            do_.linux.lindo.core.connect.ConnectReportCache.get(effectiveUsername)?.let { cachedLive ->
+                return cachedLive
+            }
         }
 
         if (realProfile != null) {

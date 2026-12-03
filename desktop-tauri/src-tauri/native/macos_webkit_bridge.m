@@ -552,7 +552,7 @@ static NSDictionary *lindoReadLocalMediaFile(NSString *path, NSUInteger maxBytes
 - (BOOL)isHoldingPostChallengeMask {
     if (self.postChallengeNavs < 1 || self.lastPostChallengeNavAt <= 0.0) return NO;
     NSTimeInterval elapsed = NSDate.date.timeIntervalSince1970 - self.lastPostChallengeNavAt;
-    return elapsed >= 0.0 && elapsed < 2.2;
+    return elapsed >= 0.0 && elapsed < 4.5;
 }
 
 - (void)handleCfScriptEvent:(NSString *)eventName {
@@ -824,6 +824,9 @@ static NSDictionary *lindoReadLocalMediaFile(NSString *path, NSUInteger maxBytes
 - (void)setVerifyMask:(BOOL)visible dark:(BOOL)dark message:(NSString *)msg {
     _maskVisibleState = visible && !self.showingForumConnection;
     _maskDarkState = dark;
+    if (!visible) {
+        _lastPostChallengeNavAt = 0.0;
+    }
     if (msg.length > 0) {
         _maskMessageState = [msg copy];
     }

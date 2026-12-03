@@ -6,14 +6,15 @@ use crate::legacy::{
 use crate::net_policy::{
     classify_clean_ip_xhr_response, compute_bridge_timeouts, decide_clean_ip_settle_action,
     effective_force_refresh, evaluate_force_refresh_decision, evaluate_leaving_nonce_guard,
-    is_logout_exempt_from_session_recovery, is_transient_retryable_status, parse_retry_after_secs,
-    strip_cf_cookies_preserving_session, should_hold_post_challenge_confirm_mask,
-    transient_backoff_ms, AdaptiveTokenBucket, AttemptBudget, BackgroundChallengeTracker,
-    BridgeTimeoutSpec, CallDeadline, Cf429AdaptiveClassifier, Cf429Decision, CfClearanceAuthority,
-    CleanIpProbeResult, CleanIpSettleAction, DiscourseRtBootstrapState,
-    ForceRefreshOutcomeDecision, PriorityGate, RequestPriority, SlidingWindowPacer,
-    VerificationTimeline, VerifyCoordinator, VerifyFlightGuard, VerifyJoin, VerifyOutcome,
-    VerifyPresentation, VerifyTicketOutcome, VERIFY_PILL_DELAY_MS, VERIFY_TYPING_QUIET_GUARD_MS,
+    evaluate_rotated_xhr_probe, is_logout_exempt_from_session_recovery,
+    is_transient_retryable_status, parse_retry_after_secs, should_hold_post_challenge_confirm_mask,
+    strip_cf_cookies_preserving_session, transient_backoff_ms, AdaptiveTokenBucket, AttemptBudget,
+    BackgroundChallengeTracker, BridgeTimeoutSpec, CallDeadline, Cf429AdaptiveClassifier,
+    Cf429Decision, CfClearanceAuthority, CleanIpProbeResult, CleanIpSettleAction,
+    DiscourseRtBootstrapState, ForceRefreshOutcomeDecision, PriorityGate, RequestPriority,
+    RotatedXhrProbeOutcome, SlidingWindowPacer, VerificationTimeline, VerifyCoordinator,
+    VerifyFlightGuard, VerifyJoin, VerifyOutcome, VerifyPresentation, VerifyTicketOutcome,
+    VERIFY_PILL_DELAY_MS, VERIFY_TYPING_QUIET_GUARD_MS,
 };
 use crate::forum_recovery::{retry_forum_read, ForumReadTarget, ReadResult};
 use crate::net_policy::PendingForumConnection;
@@ -46,6 +47,18 @@ enum UnifiedVerifyDisposition {
     Failed,
     Abandoned,
     UserDismissed,
+}
+
+enum ConfirmFreshXhrStep {
+    NoCandidate,
+    Confirmed {
+        winner: String,
+        csrf: Option<String>,
+        adopted_under_429: bool,
+    },
+    BackoffRetry,
+    StoppedNon2xx,
+    Rejected403,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2050,6 +2063,13 @@ impl BridgeEngine {
 
     // Login and Connect can leave the forum origin. The normal verification flow uses a forum read.
     async fn restore_about_origin_context(&self) -> OriginRecovery {
+        self.restore_about_origin_context_after_verify(false).await
+    }
+
+    async fn restore_about_origin_context_after_verify(
+        &self,
+        preserve_verified_origin_on_block: bool,
+    ) -> OriginRecovery {
         // Fast path: if the bridge WebView is ALREADY committed on a clean non-challenged `https://linux.do`
         // document (e.g., `/challenge` 404 HTML right after passing Turnstile), reuse it in-place (<5ms)
         // without navigating to `/about`!
@@ -2133,10 +2153,45 @@ impl BridgeEngine {
                 }
                 Some("challenge") => {
                     saw_challenge = true;
+                    if preserve_verified_origin_on_block {
+                        break;
+                    }
                 }
                 _ => {}
             }
             tokio::time::sleep(Duration::from_millis(65)).await;
+        }
+        if preserve_verified_origin_on_block {
+            // Avoid re-poisoning `bootstrap_challenged = true` if `/about` hits a transient 429 rate-limit
+            // challenge immediately after Turnstile already verified/rotated `cf_clearance`!
+            let on_linux_do_origin = native_call(
+                "evaluate",
+                json!({
+                    "isolated": true,
+                    "script": "(() => location.origin === 'https://linux.do')()"
+                }),
+                3,
+            )
+            .await
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+            if on_linux_do_origin {
+                let preserve_js = format!(
+                    "(() => {{ try {{ if (document && document.documentElement) {{ document.documentElement.innerHTML = '<head><meta name=\"lindo-bridge-document\" content=\"1\"><title>LinDo Bridge</title></head><body></body>'; }} }} catch (_) {{}} const fb = {fb_json}; if (fb) {{ window.__lindoCsrfOwner = {owner_json}; window.__lindoCsrf = fb; }} window.__lindoIgnoreDomCsrf = true; window.__lindoCsrfCooldownUntil = 0; window.__lindoCsrfPromise = null; return true; }})()",
+                    fb_json = json!(fallback_csrf),
+                    owner_json = json!(csrf_owner)
+                );
+                let _ = native_call("evaluate", json!({ "script": preserve_js }), 3).await;
+                let mut rt = self.inner.lock().unwrap();
+                rt.origin_ready = true;
+                rt.bootstrap_challenged = false;
+                return OriginRecovery::Ready;
+            }
+            let mut rt = self.inner.lock().unwrap();
+            rt.origin_ready = false;
+            rt.bootstrap_challenged = false;
+            return OriginRecovery::Unavailable;
         }
         let _ = native_call(
             "evaluate",
@@ -2544,7 +2599,7 @@ impl BridgeEngine {
                     };
                     let _nav = self.nav_lock.write().await;
                     if exited_from_active_challenge {
-                        let _ = self.restore_about_origin_context().await;
+                        let _ = self.restore_about_origin_context_after_verify(true).await;
                     }
                     let (result, reply) = retry_forum_read(reconnect.is_some(),
                         || self.read_forum_for_recovery(app, &timeline, read),
@@ -2612,33 +2667,43 @@ impl BridgeEngine {
 
     async fn confirm_fresh_cf_clearance_via_xhr(
         &self,
+        app: &AppHandle,
         stale_cf: &mut std::collections::HashSet<String>,
         probed_fresh_cfs: &mut std::collections::HashSet<String>,
+        non_2xx_stage_keys: &mut std::collections::HashSet<String>,
+        candidate_transient_retries: &mut HashMap<String, u32>,
         had_challenged_before_verify: bool,
-    ) -> Option<(String, Option<String>)> {
+        candidate_post_challenge_navs: u32,
+    ) -> ConfirmFreshXhrStep {
         let current_cfs = self.browser_cf_clearances().await;
         let candidates: Vec<String> = {
             let auth = self.cf_authority.lock().unwrap();
             current_cfs
                 .into_iter()
                 .filter(|c| {
+                    let stage_key = format!("{c}#{candidate_post_challenge_navs}");
                     !c.is_empty()
                         && !auth.is_challenged(c)
                         && !probed_fresh_cfs.contains(c)
+                        && !non_2xx_stage_keys.contains(&stage_key)
                         && (!had_challenged_before_verify || !stale_cf.contains(c))
                 })
                 .collect()
         };
-        if candidates.is_empty() {
-            return None;
-        }
+        let Some(winner) = candidates.last().cloned() else {
+            return ConfirmFreshXhrStep::NoCandidate;
+        };
+        let is_genuinely_rotated = !stale_cf.contains(&winner);
+        let attempt = candidate_transient_retries.get(&winner).copied().unwrap_or(0);
 
         let probe_js = r#"(async () => {
-            if (location.origin !== 'https://linux.do') return { status: 0, cf: '', csrf: '', htmlChallenged: false };
+            if (location.origin !== 'https://linux.do' || document.readyState === 'loading') return { status: 0, cf: '', csrf: '', htmlChallenged: false };
             try {
                 const r = await fetch('/session/csrf.json', {
                     credentials: 'include',
                     cache: 'no-store',
+                    referrer: 'https://linux.do/',
+                    referrerPolicy: 'strict-origin-when-cross-origin',
                     headers: {
                         'Accept': 'application/json',
                         'X-Requested-With': 'XMLHttpRequest'
@@ -2646,7 +2711,7 @@ impl BridgeEngine {
                     signal: AbortSignal.timeout(5000)
                 });
                 const cf = r.headers.get('cf-mitigated') || '';
-                if (r.ok && cf.toLowerCase() !== 'challenge') {
+                if (r.ok && !cf.toLowerCase().includes('challenge')) {
                     const data = await r.json().catch(() => null);
                     const csrf = (data && typeof data.csrf === 'string') ? data.csrf.trim() : '';
                     return { status: r.status, cf, csrf, htmlChallenged: false };
@@ -2663,7 +2728,7 @@ impl BridgeEngine {
         let Ok(val) =
             native_call("evaluate", json!({ "isolated": true, "script": probe_js }), 6).await
         else {
-            return None;
+            return ConfirmFreshXhrStep::NoCandidate;
         };
         let status = val.get("status").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
         let cf = val.get("cf").and_then(|v| v.as_str()).unwrap_or("");
@@ -2671,35 +2736,78 @@ impl BridgeEngine {
             .get("htmlChallenged")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        if (200..300).contains(&status) && !cf.eq_ignore_ascii_case("challenge") {
-            let csrf = val
-                .get("csrf")
-                .and_then(|v| v.as_str())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-            let winner = candidates.last()?.clone();
-            return Some((winner, csrf));
+        let challenged = cf.to_ascii_lowercase().contains("challenge") || html_challenged;
+        let outcome = evaluate_rotated_xhr_probe(
+            status,
+            challenged,
+            is_genuinely_rotated,
+            candidate_post_challenge_navs,
+            attempt,
+            1,
+        );
+        if status > 0 && (!(200..300).contains(&status) || challenged) {
+            emit_diag(
+                app,
+                "WARN",
+                "AUTH",
+                "VerifyXhrProbe",
+                "安全确认候选票据同源探针返回非 2xx",
+                Some(&format!(
+                    "status={status}, challenged={challenged}, candidateRotated={is_genuinely_rotated}, navs={candidate_post_challenge_navs}, attempt={attempt}, outcome={outcome:?}"
+                )),
+            );
         }
-        if status > 0 {
-            let mut auth = self.cf_authority.lock().unwrap();
-            for c in candidates {
-                probed_fresh_cfs.insert(c.clone());
-                stale_cf.insert(c.clone());
-                if cf.eq_ignore_ascii_case("challenge") || html_challenged || status == 403 {
-                    auth.note_challenged(Some(&c));
+        match outcome {
+            RotatedXhrProbeOutcome::ConfirmedPass => {
+                let csrf = val
+                    .get("csrf")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                ConfirmFreshXhrStep::Confirmed {
+                    winner,
+                    csrf,
+                    adopted_under_429: false,
                 }
             }
+            RotatedXhrProbeOutcome::AdoptRotatedUnderRateLimit => ConfirmFreshXhrStep::Confirmed {
+                winner,
+                csrf: None,
+                adopted_under_429: true,
+            },
+            RotatedXhrProbeOutcome::TransientAbortRetryable => {
+                if status == 429 || (500..600).contains(&status) {
+                    candidate_transient_retries.insert(winner, attempt.saturating_add(1));
+                    ConfirmFreshXhrStep::BackoffRetry
+                } else {
+                    ConfirmFreshXhrStep::NoCandidate
+                }
+            }
+            RotatedXhrProbeOutcome::RejectDoNotRepoll => {
+                non_2xx_stage_keys.insert(format!("{winner}#{candidate_post_challenge_navs}"));
+                ConfirmFreshXhrStep::StoppedNon2xx
+            }
+            RotatedXhrProbeOutcome::RejectMarkChallenged => {
+                let mut auth = self.cf_authority.lock().unwrap();
+                for c in candidates {
+                    probed_fresh_cfs.insert(c.clone());
+                    stale_cf.insert(c.clone());
+                    auth.note_challenged(Some(&c));
+                }
+                ConfirmFreshXhrStep::Rejected403
+            }
         }
-        None
     }
 
-    async fn probe_clean_origin_csrf_via_xhr(&self) -> (CleanIpProbeResult, Option<String>, bool) {
+    async fn probe_clean_origin_csrf_via_xhr(&self) -> (CleanIpProbeResult, Option<String>, bool, u16) {
         let probe_js = r#"(async () => {
-            if (location.origin !== 'https://linux.do') return { status: 0, cf: '', csrf: '', challenged: false };
+            if (location.origin !== 'https://linux.do' || document.readyState === 'loading') return { status: 0, cf: '', csrf: '', challenged: false };
             try {
                 const r = await fetch('/session/csrf.json', {
                     credentials: 'include',
                     cache: 'no-store',
+                    referrer: 'https://linux.do/',
+                    referrerPolicy: 'strict-origin-when-cross-origin',
                     headers: {
                         'Accept': 'application/json',
                         'X-Requested-With': 'XMLHttpRequest'
@@ -2726,7 +2834,7 @@ impl BridgeEngine {
         let Ok(val) =
             native_call("evaluate", json!({ "isolated": true, "script": probe_js }), 6).await
         else {
-            return (CleanIpProbeResult::TransientRetry, None, false);
+            return (CleanIpProbeResult::TransientRetry, None, false, 0);
         };
         let status = val.get("status").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
         let cf = val.get("cf").and_then(|v| v.as_str()).unwrap_or("");
@@ -2739,7 +2847,7 @@ impl BridgeEngine {
             .get("challenged")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        (classify_clean_ip_xhr_response(status, cf), csrf, challenged)
+        (classify_clean_ip_xhr_response(status, cf), csrf, challenged, status)
     }
 
     async fn run_unified_cf_verify(
@@ -2773,10 +2881,12 @@ impl BridgeEngine {
         ) = {
             let auth = self.cf_authority.lock().unwrap();
             let any_challenged = auth.last_challenged.is_some() || unresolved_challenge_hint;
-            let recent_rot = !effective_force
-                && initial_cfs
-                    .iter()
-                    .any(|c| !auth.is_challenged(c) && auth.is_freshly_rotated_within(c, 30_000, open_now_ms));
+            let preserve_healthy_or_recent = !effective_force
+                && initial_cfs.iter().any(|c| {
+                    !auth.is_challenged(c)
+                        && (auth.is_freshly_rotated_within(c, 30_000, open_now_ms)
+                            || auth.has_healthy_incumbent())
+                });
             let backup_cf = initial_cfs
                 .last()
                 .cloned()
@@ -2785,14 +2895,14 @@ impl BridgeEngine {
                 Some(cf) => auth.is_challenged(cf),
                 None => any_challenged,
             };
-            (any_challenged, recent_rot, backup_cf, backup_chal)
+            (any_challenged, preserve_healthy_or_recent, backup_cf, backup_chal)
         };
         let require_fresh_ticket = had_challenged_before_verify || effective_force;
         if had_challenged_before_verify {
             *saw_interactive_or_challenge = true;
         }
-        // Snapshot incumbent clearance (preserve healthy unchallenged cf_clearance unless proven challenged
-        // OR explicitly requested via single-shot manual `force_refresh`; also preserve <=30s freshly rotated ticket on open).
+        // Snapshot incumbent clearance (preserve healthy unchallenged cf_clearance unless proven 403-challenged
+        // OR explicitly requested via single-shot manual `force_refresh`; never pre-delete healthy incumbent on 429!).
         let mut stale_cf: std::collections::HashSet<String> =
             initial_cfs.into_iter().collect();
         let mut kept_recent_rotated_on_open = preserve_recent_rotated_cf;
@@ -2842,6 +2952,11 @@ impl BridgeEngine {
         let mut clean_ip_probe_attempts = 0u32;
         let mut fallback_main_site_tried = false;
         let mut probed_fresh_cfs: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut non_2xx_stage_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut candidate_transient_retries: HashMap<String, u32> = HashMap::new();
+        let mut next_xhr_probe_at: Option<Instant> = None;
+        let mut candidate_nav_baseline = 0u32;
+        let mut rejected_403_candidates = 0u32;
         let mut last_reload_epoch: Option<u64> = None;
         let mut seen_challenge_in_round = false;
         let mut prev_loading = true;
@@ -2964,14 +3079,28 @@ impl BridgeEngine {
                     expected_leaving_nonce = None;
                     seen_challenge_in_round = false;
                     post_challenge_navs = 0;
+                    candidate_nav_baseline = 0;
+                    rejected_403_candidates = 0;
+                    non_2xx_stage_keys.clear();
+                    candidate_transient_retries.clear();
+                    next_xhr_probe_at = None;
                     post_challenge_nav_at = None;
                     post_challenge_doc_ready_at = None;
                     prev_loading = true;
                     crate::ech_desktop::notify_network_route_changed();
                     crate::ech_desktop::rotate_sticky_ip();
-                    let purged = self.purge_cf_clearance_for_reverify().await;
-                    for p in purged {
-                        stale_cf.insert(p);
+                    let has_rotated_before_reload = {
+                        let observed = self.browser_cf_clearances().await;
+                        let auth = self.cf_authority.lock().unwrap();
+                        auth.select_rotated_verify_candidate(&observed, &stale_cf, &probed_fresh_cfs)
+                            .is_some()
+                    };
+                    if !stale_purged_once && !has_rotated_before_reload {
+                        stale_purged_once = true;
+                        let purged = self.purge_cf_clearance_for_reverify().await;
+                        for p in purged {
+                            stale_cf.insert(p);
+                        }
                     }
                     emit_diag(
                         app,
@@ -3251,53 +3380,119 @@ impl BridgeEngine {
                 clean_ip_settle_ticks = 0;
                 clean_ip_probe_attempts = 0;
                 challenge_ticks += 1;
-                if page_settled && post_challenge_navs >= 1 && post_challenge_doc_ready_at.is_none() {
+                let mut effective_candidate_navs =
+                    post_challenge_navs.saturating_sub(candidate_nav_baseline);
+                let mut native_confirm_mask_active =
+                    mask_visible && native_mask_message == "正在确认验证结果…";
+                if page_settled
+                    && (effective_candidate_navs >= 1 || native_confirm_mask_active)
+                    && post_challenge_doc_ready_at.is_none()
+                {
                     post_challenge_doc_ready_at = Some(Instant::now());
                 }
-                let is_post_submit_confirm = post_challenge_navs >= 1
-                    || (mask_visible && native_mask_message == "正在确认验证结果…");
+                if native_confirm_mask_active && post_challenge_nav_at.is_none() {
+                    post_challenge_nav_at = Some(Instant::now());
+                }
+                let is_post_submit_confirm =
+                    effective_candidate_navs >= 1 || native_confirm_mask_active;
 
                 // When `/challenge` re-challenges after Turnstile already submitted (`is_post_submit_confirm`)
                 // or after 2.2s (`challenge_ticks >= 10`), confirm any rotated `cf_clearance` against
                 // `/session/csrf.json` BEFORE lifting the confirmation mask, preventing secondary shield exposure!
-                if page_settled && (is_post_submit_confirm || challenge_ticks >= 10) {
-                    if let Some((rotated_cf, fresh_csrf)) = self
-                        .confirm_fresh_cf_clearance_via_xhr(&mut stale_cf, &mut probed_fresh_cfs, true)
+                let backoff_ready = next_xhr_probe_at.is_none_or(|t| Instant::now() >= t);
+                if page_settled && backoff_ready && (is_post_submit_confirm || challenge_ticks >= 10) {
+                    match self
+                        .confirm_fresh_cf_clearance_via_xhr(
+                            app,
+                            &mut stale_cf,
+                            &mut probed_fresh_cfs,
+                            &mut non_2xx_stage_keys,
+                            &mut candidate_transient_retries,
+                            true,
+                            effective_candidate_navs,
+                        )
                         .await
                     {
-                        timeline.page_passed(app, panel_shown).await;
-                        self.cf_authority.lock().unwrap().mark_rotation_open();
-                        let _ = self.sync_cookies_from_webkit_verified(false, true).await;
-                        self.cf_authority
-                            .lock()
-                            .unwrap()
-                            .note_verify_rotated(&rotated_cf, now_epoch_ms());
-                        if let Some(ref tok) = fresh_csrf {
-                            self.apply_verified_csrf_to_bridge(tok).await;
-                        }
-                        *exited_from_active_challenge = true;
-                        let pass_detail = format!(
-                            "round={round}, panelShown={panel_shown}, elapsedMs={}, outcome=RotatedViaXhr, postChallengeNavs={post_challenge_navs}",
-                            loop_started.elapsed().as_millis()
-                        );
-                        emit_diag(
-                            app,
-                            "INFO",
-                            "AUTH",
-                            "VerifyPassed",
-                            if panel_shown {
-                                "已通过同源会话探针确认网页验证结果"
+                        ConfirmFreshXhrStep::Confirmed {
+                            winner: rotated_cf,
+                            csrf: fresh_csrf,
+                            adopted_under_429,
+                        } => {
+                            timeline.page_passed(app, panel_shown).await;
+                            self.cf_authority.lock().unwrap().mark_rotation_open();
+                            let _ = self.sync_cookies_from_webkit_verified(false, true).await;
+                            self.cf_authority
+                                .lock()
+                                .unwrap()
+                                .note_verify_rotated(&rotated_cf, now_epoch_ms());
+                            if let Some(ref tok) = fresh_csrf {
+                                self.apply_verified_csrf_to_bridge(tok).await;
+                            }
+                            *exited_from_active_challenge = true;
+                            let outcome_label = if adopted_under_429 {
+                                "AdoptedRotatedUnder429"
                             } else {
-                                "已通过同源会话探针确认后台网页验证结果"
-                            },
-                            Some(&pass_detail),
-                        );
-                        disposition = UnifiedVerifyDisposition::Passed;
-                        break;
+                                "RotatedViaXhr"
+                            };
+                            let pass_detail = format!(
+                                "round={round}, panelShown={panel_shown}, elapsedMs={}, outcome={outcome_label}, postChallengeNavs={effective_candidate_navs}",
+                                loop_started.elapsed().as_millis()
+                            );
+                            emit_diag(
+                                app,
+                                "INFO",
+                                "AUTH",
+                                "VerifyPassed",
+                                if panel_shown {
+                                    "已通过同源会话探针确认网页验证结果"
+                                } else {
+                                    "已通过同源会话探针确认后台网页验证结果"
+                                },
+                                Some(&pass_detail),
+                            );
+                            disposition = UnifiedVerifyDisposition::Passed;
+                            break;
+                        }
+                        ConfirmFreshXhrStep::BackoffRetry => {
+                            next_xhr_probe_at = Some(Instant::now() + Duration::from_millis(1_500));
+                        }
+                        ConfirmFreshXhrStep::Rejected403 => {
+                            rejected_403_candidates = rejected_403_candidates.saturating_add(1);
+                            candidate_nav_baseline = post_challenge_navs;
+                            effective_candidate_navs = 0;
+                            post_challenge_nav_at = None;
+                            post_challenge_doc_ready_at = None;
+                            challenge_ticks = 0;
+                            next_xhr_probe_at = None;
+                            if rejected_403_candidates >= 2 {
+                                disposition = UnifiedVerifyDisposition::Failed;
+                                break;
+                            }
+                            if native_confirm_mask_active {
+                                native_confirm_mask_active = false;
+                                if native_interactive || has_rendered_widget {
+                                    mask_visible = false;
+                                    let _ = native_call(
+                                        "setVerifyMask",
+                                        json!({ "visible": false, "dark": is_dark }),
+                                        4,
+                                    )
+                                    .await;
+                                } else {
+                                    let _ = native_call(
+                                        "setVerifyMask",
+                                        json!({ "visible": true, "dark": is_dark, "message": "校验连接中…" }),
+                                        4,
+                                    )
+                                    .await;
+                                }
+                            }
+                        }
+                        ConfirmFreshXhrStep::NoCandidate | ConfirmFreshXhrStep::StoppedNon2xx => {}
                     }
                 }
 
-                if is_post_submit_confirm {
+                if effective_candidate_navs >= 1 || native_confirm_mask_active {
                     let has_unfailed_candidate = {
                         let current_cfs = self.browser_cf_clearances().await;
                         let auth = self.cf_authority.lock().unwrap();
@@ -3308,6 +3503,8 @@ impl BridgeEngine {
                                 && (!had_challenged_before_verify || !stale_cf.contains(c))
                         })
                     };
+                    let backoff_in_flight =
+                        has_unfailed_candidate && next_xhr_probe_at.is_some_and(|t| Instant::now() < t);
                     let nav_elapsed_ms = post_challenge_nav_at
                         .map(|t| t.elapsed().as_millis() as u64)
                         .unwrap_or(0);
@@ -3315,11 +3512,11 @@ impl BridgeEngine {
                         .map(|t| t.elapsed().as_millis() as u64)
                         .unwrap_or(0);
                     if should_hold_post_challenge_confirm_mask(
-                        post_challenge_navs.max(1),
+                        effective_candidate_navs.max(1),
                         nav_elapsed_ms,
                         page_settled,
                         doc_elapsed_ms,
-                        has_unfailed_candidate,
+                        has_unfailed_candidate || backoff_in_flight,
                     ) {
                         continue;
                     }
@@ -3473,13 +3670,15 @@ impl BridgeEngine {
                 && !has_rendered_widget
                 && !in_challenge;
             let mut clean_ip_probe_challenged = false;
+            let mut clean_ip_probe_status = 0u16;
             let mut probed_origin_csrf: Option<String> = None;
             let clean_ip_csrf_ok = if should_probe_origin_csrf {
                 clean_ip_settle_ticks = clean_ip_settle_ticks.saturating_add(1);
                 let probe_result = if page_settled {
                     clean_ip_probe_attempts = clean_ip_probe_attempts.saturating_add(1);
-                    let (res, csrf_opt, is_chal) = self.probe_clean_origin_csrf_via_xhr().await;
+                    let (res, csrf_opt, is_chal, st_code) = self.probe_clean_origin_csrf_via_xhr().await;
                     clean_ip_probe_challenged = is_chal;
+                    clean_ip_probe_status = st_code;
                     probed_origin_csrf = csrf_opt;
                     Some(res)
                 } else {
@@ -3512,7 +3711,12 @@ impl BridgeEngine {
                 && !matches!(ticket_outcome, VerifyTicketOutcome::Rotated)
             {
                 kept_recent_rotated_on_open = false;
-                if clean_ip_csrf_ok {
+                if clean_ip_csrf_ok
+                    || clean_ip_probe_status == 429
+                    || ((500..600).contains(&clean_ip_probe_status) && !clean_ip_probe_challenged)
+                {
+                    // Preserve unchallenged healthy clearance when `/challenge` reached origin 404
+                    // and `/session/csrf.json` returned 200 OK, 429 rate-limit, or non-challenged 5xx (NOT 403!).
                     ForceRefreshOutcomeDecision::PassExistingValid
                 } else if !stale_purged_once {
                     ForceRefreshOutcomeDecision::PurgeOnceAndNavigate
@@ -4906,7 +5110,7 @@ impl BridgeEngine {
                             }
                         }
                     }
-                    if is_write {
+                    if is_write && st != 429 {
                         self.verify_coord.lock().unwrap().note_write_challenge();
                     }
                     let carried_cf = {
@@ -4922,7 +5126,7 @@ impl BridgeEngine {
                             .unwrap()
                             .snapshot(Instant::now())
                             .cooldown_is_ineffective;
-                        if !in_ineffective_cooldown {
+                        if !in_ineffective_cooldown && st != 429 {
                             self.cf_authority
                                 .lock()
                                 .unwrap()
@@ -4989,7 +5193,7 @@ impl BridgeEngine {
                         let freshly_rotated_in_round = carried_cf
                             .as_deref()
                             .is_some_and(|cf_val| !cf_val.is_empty() && pre_verify_stale_cf.as_deref() != Some(cf_val));
-                        if freshly_rotated_in_round {
+                        if freshly_rotated_in_round || st == 429 {
                             preserve_rotated_cf_on_ineffective = true;
                         } else {
                             self.cf_authority
@@ -4998,7 +5202,7 @@ impl BridgeEngine {
                                 .note_challenged(carried_cf.as_deref());
                         }
                         let mut coord = self.verify_coord.lock().unwrap();
-                        if is_write {
+                        if is_write && st != 429 {
                             coord.note_write_challenge();
                         }
                         verify_cooldown_ms = coord.record_ineffective_clearance(passed_round, Instant::now());
@@ -5140,7 +5344,7 @@ impl BridgeEngine {
 
         let mut rate_limited_ms = None;
         if is_challenge {
-            if is_write {
+            if is_write && !is_challenge_429 {
                 self.verify_coord.lock().unwrap().note_write_challenge();
             }
             let lower_body = body.to_ascii_lowercase();
@@ -5160,7 +5364,7 @@ impl BridgeEngine {
                     let esc = tr.note_background_challenge_with_health(is_write, had_healthy_cf, now);
                     (esc, tr.consecutive_write_hits())
                 };
-                if bg_escalated {
+                if bg_escalated && !is_challenge_429 {
                     self.cf_authority
                         .lock()
                         .unwrap()
@@ -5174,7 +5378,7 @@ impl BridgeEngine {
                 };
                 rt.bg_challenge_until = Some(now + Duration::from_secs(bg_cool_secs));
             } else {
-                if !preserve_rotated_cf_on_ineffective && !ineffective_clearance {
+                if !is_challenge_429 && !preserve_rotated_cf_on_ineffective && !ineffective_clearance {
                     self.cf_authority
                         .lock()
                         .unwrap()
@@ -5752,7 +5956,9 @@ impl BridgeEngine {
             let is_cf = Self::is_cf_challenge_response(st, cf, ct, bd);
 
             if is_cf && cf.eq_ignore_ascii_case("challenge") {
-                self.verify_coord.lock().unwrap().note_write_challenge();
+                if st != 429 {
+                    self.verify_coord.lock().unwrap().note_write_challenge();
+                }
                 let carried_cf = {
                     let raw = self.state.lock().unwrap().raw_cookies.clone();
                     Self::parse_cookie_map(&raw).remove("cf_clearance")
@@ -5764,7 +5970,7 @@ impl BridgeEngine {
                         .unwrap()
                         .snapshot(Instant::now())
                         .cooldown_is_ineffective;
-                    if !in_ineffective_cooldown {
+                    if !in_ineffective_cooldown && st != 429 {
                         self.cf_authority
                             .lock()
                             .unwrap()
@@ -5808,14 +6014,16 @@ impl BridgeEngine {
                             .unwrap()
                             .is_freshly_rotated_within(cf_val, 30_000, now_ms)
                     });
-                    if !freshly_rotated {
+                    if !freshly_rotated && st != 429 {
                         self.cf_authority
                             .lock()
                             .unwrap()
                             .note_challenged(carried_cf.as_deref());
                     }
                     let mut coord = self.verify_coord.lock().unwrap();
-                    coord.note_write_challenge();
+                    if st != 429 {
+                        coord.note_write_challenge();
+                    }
                     verify_cooldown_ms = coord.record_ineffective_clearance(passed_round, Instant::now());
                     ineffective_clearance = true;
                     break eval_val;
@@ -6370,11 +6578,8 @@ impl BridgeEngine {
         } else {
             false
         };
-        let mut stale_cf: std::collections::HashSet<String> = if !login && !is_otp_flow {
-            self.browser_cf_clearances().await.into_iter().collect()
-        } else {
-            std::collections::HashSet::new()
-        };
+        let mut stale_cf: std::collections::HashSet<String> =
+            self.browser_cf_clearances().await.into_iter().collect();
         let mut stale_purged_once = false;
         if had_challenged_before_verify {
             let purged = self.purge_cf_clearance_for_reverify().await;
@@ -6420,6 +6625,17 @@ impl BridgeEngine {
         let mut clean_ip_settle_ticks = 0u32;
         let mut clean_ip_probe_attempts = 0u32;
         let mut fallback_main_site_tried = false;
+        let mut probed_fresh_cfs: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut non_2xx_stage_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut candidate_transient_retries: HashMap<String, u32> = HashMap::new();
+        let mut next_xhr_probe_at: Option<Instant> = None;
+        let mut seen_challenge_in_round = false;
+        let mut prev_loading = true;
+        let mut post_challenge_navs = 0u32;
+        let mut candidate_nav_baseline = 0u32;
+        let mut rejected_403_candidates = 0u32;
+        let mut post_challenge_nav_at: Option<Instant> = None;
+        let mut post_challenge_doc_ready_at: Option<Instant> = None;
         let mut last_reload_epoch: Option<u64> = None;
         let mut terminated_reloaded = false;
         let mut last_current_session_poll: Option<Instant> = None;
@@ -6449,6 +6665,10 @@ impl BridgeEngine {
                 .get("reloadEpoch")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0);
+            let native_post_challenge_navs = status_obj
+                .get("postChallengeNavs")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as u32;
             let native_mask_visible = status_obj.get("maskVisible").and_then(|v| v.as_bool());
             let native_mask_message = status_obj
                 .get("maskMessage")
@@ -6478,6 +6698,16 @@ impl BridgeEngine {
                     clean_ip_settle_ticks = 0;
                     clean_ip_probe_attempts = 0;
                     fallback_main_site_tried = false;
+                    seen_challenge_in_round = false;
+                    post_challenge_navs = 0;
+                    candidate_nav_baseline = 0;
+                    rejected_403_candidates = 0;
+                    non_2xx_stage_keys.clear();
+                    candidate_transient_retries.clear();
+                    next_xhr_probe_at = None;
+                    post_challenge_nav_at = None;
+                    post_challenge_doc_ready_at = None;
+                    prev_loading = true;
                     expected_leaving_nonce = None;
                     emit_diag(
                         app,
@@ -6491,6 +6721,44 @@ impl BridgeEngine {
                 _ => {}
             }
             if user_cancelled {
+                let observed_on_cancel = self.browser_cf_clearances().await;
+                let rotated_on_cancel = {
+                    let auth = self.cf_authority.lock().unwrap();
+                    auth.select_rotated_verify_candidate(
+                        &observed_on_cancel,
+                        &stale_cf,
+                        &probed_fresh_cfs,
+                    )
+                    .map(|s| s.to_string())
+                };
+                if let Some(rot_cf) = rotated_on_cancel {
+                    self.cf_authority.lock().unwrap().mark_rotation_open();
+                    let _ = self.sync_cookies_from_webkit_verified(false, true).await;
+                    self.cf_authority
+                        .lock()
+                        .unwrap()
+                        .note_verify_rotated(&rot_cf, now_epoch_ms());
+                    if !login && !requested_login && !is_otp_flow {
+                        let _ = native_call("hide", json!({}), 5).await;
+                        self.bg_challenge_tracker.lock().unwrap().reset();
+                        {
+                            let mut rt = self.inner.lock().unwrap();
+                            rt.last_challenge_url = None;
+                            rt.fg_challenge_until = None;
+                            rt.bg_challenge_until = None;
+                            rt.bootstrap_challenged = false;
+                            rt.challenge_429_streak = 0;
+                            rt.cf_attention_notified = false;
+                        }
+                        {
+                            let _nav = self.nav_lock.write().await;
+                            let _ = self.restore_about_origin_context_after_verify(true).await;
+                        }
+                        let _ = app.emit("lindo://cf-attention-needed", false);
+                        let _ = app.emit("lindo://verified", ());
+                        return Ok(true);
+                    }
+                }
                 return Ok(false);
             }
             if !login && !requested_login && native_terminated && !terminated_reloaded {
@@ -6714,9 +6982,175 @@ impl BridgeEngine {
                 break;
             }
 
+            if !native_user_reloading {
+                let nav_advanced = native_post_challenge_navs > post_challenge_navs
+                    || (seen_challenge_in_round && !prev_loading && native_loading);
+                if nav_advanced {
+                    post_challenge_navs = post_challenge_navs
+                        .saturating_add(1)
+                        .max(native_post_challenge_navs);
+                    post_challenge_nav_at = Some(Instant::now());
+                    post_challenge_doc_ready_at = None;
+                }
+            }
+            prev_loading = native_loading;
+
             if in_challenge {
+                seen_challenge_in_round = true;
                 quiet_rounds = 0;
                 challenge_ticks += 1;
+
+                let mut effective_candidate_navs =
+                    post_challenge_navs.saturating_sub(candidate_nav_baseline);
+                let mut native_confirm_mask_active =
+                    mask_visible && native_mask_message == "正在确认验证结果…";
+                if page_settled
+                    && (effective_candidate_navs >= 1 || native_confirm_mask_active)
+                    && post_challenge_doc_ready_at.is_none()
+                {
+                    post_challenge_doc_ready_at = Some(Instant::now());
+                }
+                if native_confirm_mask_active && post_challenge_nav_at.is_none() {
+                    post_challenge_nav_at = Some(Instant::now());
+                }
+                let is_post_submit_confirm =
+                    effective_candidate_navs >= 1 || native_confirm_mask_active;
+                let backoff_ready = next_xhr_probe_at.is_none_or(|t| Instant::now() >= t);
+                if page_settled && backoff_ready && (is_post_submit_confirm || challenge_ticks >= 10) {
+                    match self
+                        .confirm_fresh_cf_clearance_via_xhr(
+                            app,
+                            &mut stale_cf,
+                            &mut probed_fresh_cfs,
+                            &mut non_2xx_stage_keys,
+                            &mut candidate_transient_retries,
+                            true,
+                            effective_candidate_navs,
+                        )
+                        .await
+                    {
+                        ConfirmFreshXhrStep::Confirmed {
+                            winner: rotated_cf,
+                            csrf: fresh_csrf,
+                            ..
+                        } => {
+                            self.cf_authority.lock().unwrap().mark_rotation_open();
+                            let _ = self.sync_cookies_from_webkit_verified(false, true).await;
+                            self.cf_authority
+                                .lock()
+                                .unwrap()
+                                .note_verify_rotated(&rotated_cf, now_epoch_ms());
+                            if let Some(ref tok) = fresh_csrf {
+                                self.apply_verified_csrf_to_bridge(tok).await;
+                            }
+                            if is_otp_flow && !otp_submitted {
+                                // Rotated cf_clearance confirmed while `/session/otp/...` or `/challenge` re-challenged:
+                                // navigate straight to the OTP endpoint once so form redemption finishes without a 2nd shield!
+                                challenge_ticks = 0;
+                                seen_challenge_in_round = false;
+                                candidate_nav_baseline = post_challenge_navs;
+                                let nav_nonce = self.next_nav_nonce();
+                                self.stamp_leaving_nonce(&nav_nonce).await;
+                                expected_leaving_nonce = Some((nav_nonce, Instant::now()));
+                                let _ = native_call("navigate", json!({ "url": initial_url }), 8).await;
+                                continue;
+                            } else if requested_login {
+                                challenge_ticks = 0;
+                                seen_challenge_in_round = false;
+                                candidate_nav_baseline = post_challenge_navs;
+                                let nav_nonce = self.next_nav_nonce();
+                                self.stamp_leaving_nonce(&nav_nonce).await;
+                                expected_leaving_nonce = Some((nav_nonce, Instant::now()));
+                                let _ = native_call("navigate", json!({ "url": "https://linux.do/" }), 8).await;
+                                continue;
+                            } else {
+                                let _ = native_call("hide", json!({}), 5).await;
+                                self.bg_challenge_tracker.lock().unwrap().reset();
+                                {
+                                    let mut rt = self.inner.lock().unwrap();
+                                    rt.last_challenge_url = None;
+                                    rt.fg_challenge_until = None;
+                                    rt.bg_challenge_until = None;
+                                    rt.bootstrap_challenged = false;
+                                    rt.challenge_429_streak = 0;
+                                    rt.cf_attention_notified = false;
+                                }
+                                {
+                                    let _nav = self.nav_lock.write().await;
+                                    let _ = self.restore_about_origin_context_after_verify(true).await;
+                                }
+                                let _ = app.emit("lindo://cf-attention-needed", false);
+                                let _ = app.emit("lindo://verified", ());
+                                return Ok(true);
+                            }
+                        }
+                        ConfirmFreshXhrStep::BackoffRetry => {
+                            next_xhr_probe_at = Some(Instant::now() + Duration::from_millis(1_500));
+                        }
+                        ConfirmFreshXhrStep::Rejected403 => {
+                            rejected_403_candidates = rejected_403_candidates.saturating_add(1);
+                            candidate_nav_baseline = post_challenge_navs;
+                            effective_candidate_navs = 0;
+                            post_challenge_nav_at = None;
+                            post_challenge_doc_ready_at = None;
+                            challenge_ticks = 0;
+                            next_xhr_probe_at = None;
+                            if rejected_403_candidates >= 2 {
+                                return Ok(false);
+                            }
+                            if native_confirm_mask_active {
+                                native_confirm_mask_active = false;
+                                if native_interactive || has_rendered_widget {
+                                    mask_visible = false;
+                                    let _ = native_call(
+                                        "setVerifyMask",
+                                        json!({ "visible": false, "dark": is_dark }),
+                                        4,
+                                    )
+                                    .await;
+                                } else {
+                                    let _ = native_call(
+                                        "setVerifyMask",
+                                        json!({ "visible": true, "dark": is_dark, "message": "校验连接中…" }),
+                                        4,
+                                    )
+                                    .await;
+                                }
+                            }
+                        }
+                        ConfirmFreshXhrStep::NoCandidate | ConfirmFreshXhrStep::StoppedNon2xx => {}
+                    }
+                }
+
+                if effective_candidate_navs >= 1 || native_confirm_mask_active {
+                    let has_unfailed_candidate = {
+                        let current_cfs = self.browser_cf_clearances().await;
+                        let auth = self.cf_authority.lock().unwrap();
+                        current_cfs.iter().any(|c| {
+                            !c.is_empty()
+                                && !auth.is_challenged(c)
+                                && !probed_fresh_cfs.contains(c)
+                                && !stale_cf.contains(c)
+                        })
+                    };
+                    let backoff_in_flight =
+                        has_unfailed_candidate && next_xhr_probe_at.is_some_and(|t| Instant::now() < t);
+                    let nav_elapsed_ms = post_challenge_nav_at
+                        .map(|t| t.elapsed().as_millis() as u64)
+                        .unwrap_or(0);
+                    let doc_elapsed_ms = post_challenge_doc_ready_at
+                        .map(|t| t.elapsed().as_millis() as u64)
+                        .unwrap_or(0);
+                    if should_hold_post_challenge_confirm_mask(
+                        effective_candidate_navs.max(1),
+                        nav_elapsed_ms,
+                        page_settled,
+                        doc_elapsed_ms,
+                        has_unfailed_candidate || backoff_in_flight,
+                    ) {
+                        continue;
+                    }
+                }
 
                 // Show compact card immediately when `interactiveBegin` or widget rendered, or after 2 ticks (~440ms)
                 if (native_interactive || has_rendered_widget || challenge_ticks >= 2) && !panel_shown {
@@ -6854,7 +7288,7 @@ impl BridgeEngine {
                             let mut csrf_opt: Option<String> = None;
                             let probe_result = if page_settled {
                                 clean_ip_probe_attempts = clean_ip_probe_attempts.saturating_add(1);
-                                let (res, tok, is_chal) = self.probe_clean_origin_csrf_via_xhr().await;
+                                let (res, tok, is_chal, _) = self.probe_clean_origin_csrf_via_xhr().await;
                                 probe_challenged = is_chal;
                                 csrf_opt = tok;
                                 Some(res)
@@ -6976,10 +7410,13 @@ impl BridgeEngine {
                     rt.challenge_429_streak = 0;
                     rt.cf_attention_notified = false;
                 }
-                // Restore clean origin context (in-place <5ms when `/challenge` 404 is already on `https://linux.do`)
+                // Restore clean origin context (in-place <5ms when `/challenge` 404 is already on `https://linux.do`,
+                // and never discard a verified clearance if `/about` hits a transient 429 rate limit)
                 {
                     let _nav = self.nav_lock.write().await;
-                    if self.restore_about_origin_context().await != OriginRecovery::Ready { return Ok(false); }
+                    if self.restore_about_origin_context_after_verify(ticket_verified).await != OriginRecovery::Ready && !ticket_verified {
+                        return Ok(false);
+                    }
                 }
                 let pass_detail = format!(
                     "elapsedMs={}, hasFreshCf={}, origin404={}, ready={}",
@@ -7118,6 +7555,44 @@ impl BridgeEngine {
             }
 
             if user_cancelled {
+                let observed_on_cancel = self.browser_cf_clearances().await;
+                let rotated_on_cancel = {
+                    let auth = self.cf_authority.lock().unwrap();
+                    auth.select_rotated_verify_candidate(
+                        &observed_on_cancel,
+                        &stale_cf,
+                        &probed_fresh_cfs,
+                    )
+                    .map(|s| s.to_string())
+                };
+                if let Some(rot_cf) = rotated_on_cancel {
+                    self.cf_authority.lock().unwrap().mark_rotation_open();
+                    let _ = self.sync_cookies_from_webkit_verified(false, true).await;
+                    self.cf_authority
+                        .lock()
+                        .unwrap()
+                        .note_verify_rotated(&rot_cf, now_epoch_ms());
+                    if !login && !requested_login && !is_otp_flow {
+                        let _ = native_call("hide", json!({}), 5).await;
+                        self.bg_challenge_tracker.lock().unwrap().reset();
+                        {
+                            let mut rt = self.inner.lock().unwrap();
+                            rt.last_challenge_url = None;
+                            rt.fg_challenge_until = None;
+                            rt.bg_challenge_until = None;
+                            rt.bootstrap_challenged = false;
+                            rt.challenge_429_streak = 0;
+                            rt.cf_attention_notified = false;
+                        }
+                        {
+                            let _nav = self.nav_lock.write().await;
+                            let _ = self.restore_about_origin_context_after_verify(true).await;
+                        }
+                        let _ = app.emit("lindo://cf-attention-needed", false);
+                        let _ = app.emit("lindo://verified", ());
+                        return Ok(true);
+                    }
+                }
                 return Ok(false);
             }
 
@@ -8809,8 +9284,10 @@ impl BridgeEngine {
             );
         }
         {
+            let has_healthy_main_cf = self.cf_authority.lock().unwrap().has_healthy_incumbent();
             let _nav = self.nav_lock.write().await;
-            self.restore_about_origin_context().await;
+            self.restore_about_origin_context_after_verify(!extracted_html.is_empty() || has_healthy_main_cf)
+                .await;
         }
         {
             let mut rt = self.inner.lock().unwrap();

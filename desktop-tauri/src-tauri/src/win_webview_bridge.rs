@@ -18,6 +18,8 @@ static VERIFY_CANCELLED: AtomicBool = AtomicBool::new(false);
 static BRIDGE_LOADING: AtomicBool = AtomicBool::new(false);
 static BRIDGE_ORIGIN_404: AtomicBool = AtomicBool::new(false);
 static BRIDGE_INTERACTIVE: AtomicBool = AtomicBool::new(false);
+static BRIDGE_CHALLENGE_SEEN: AtomicBool = AtomicBool::new(false);
+static POST_CHALLENGE_NAVS: AtomicU64 = AtomicU64::new(0);
 static BRIDGE_LAST_TEARDOWN_MS: AtomicU64 = AtomicU64::new(0);
 static EVAL_SEQ: AtomicU64 = AtomicU64::new(1);
 static RELOAD_EPOCH: AtomicU64 = AtomicU64::new(0);
@@ -345,6 +347,8 @@ pub async fn native_call(
     match method {
         "init" => {
             VERIFY_CANCELLED.store(false, Ordering::SeqCst);
+            BRIDGE_CHALLENGE_SEEN.store(false, Ordering::Relaxed);
+            POST_CHALLENGE_NAVS.store(0, Ordering::Relaxed);
             register_windows_url_protocols_once();
             let wv = ensure_bridge_window(&app)?;
             purge_storage_auth_js(&wv);
@@ -385,6 +389,8 @@ pub async fn native_call(
             Ok(json!({}))
         }
         "hide" => {
+            BRIDGE_CHALLENGE_SEEN.store(false, Ordering::Relaxed);
+            POST_CHALLENGE_NAVS.store(0, Ordering::Relaxed);
             if let Some(wv) = app.get_webview_window(BRIDGE_WINDOW_LABEL) {
                 wv.hide().map_err(|err| err.to_string())?;
             }
@@ -403,6 +409,8 @@ pub async fn native_call(
             if let Some(wv) = app.get_webview_window(BRIDGE_WINDOW_LABEL) {
                 let probe_js = r#"(() => {
   try {
+    var newDoc = !window.__lindoWinDocSeen;
+    window.__lindoWinDocSeen = true;
     if (!window.__lindoWinInteractiveHook) {
       window.__lindoWinInteractiveHook = true;
       window.__lindoWinInteractiveBegin = false;
@@ -432,10 +440,14 @@ pub async fn native_call(
       || lower.indexOf('exist or is private') !== -1
       || lower.indexOf('page you requested') !== -1
     );
+    var challengeDom = !origin404 && (
+      !!document.querySelector('#challenge-running, #challenge-stage, #challenge-form, .cf-turnstile, #turnstile-wrapper, iframe[src*="challenges.cloudflare.com"]')
+      || /^(just a moment|请稍候|attention required|security check)/i.test(document.title || '')
+    );
     var interactive = !!window.__lindoWinInteractiveBegin;
-    return JSON.stringify({ ua: navigator.userAgent || '', loading: loading, origin404: origin404, interactive: interactive });
+    return JSON.stringify({ ua: navigator.userAgent || '', loading: loading, origin404: origin404, interactive: interactive, challengeDom: challengeDom, newDoc: newDoc });
   } catch (_) {
-    return JSON.stringify({ ua: '', loading: false, origin404: false, interactive: false });
+    return JSON.stringify({ ua: '', loading: false, origin404: false, interactive: false, challengeDom: false, newDoc: false });
   }
 })()"#.to_string();
                 if let Ok(raw) = eval_single_sync(&wv, probe_js).await {
@@ -449,6 +461,11 @@ pub async fn native_call(
                             }
                             ua = u.to_string();
                         }
+                        if parsed.get("newDoc").and_then(|v| v.as_bool()) == Some(true)
+                            && BRIDGE_CHALLENGE_SEEN.load(Ordering::Relaxed)
+                        {
+                            POST_CHALLENGE_NAVS.fetch_add(1, Ordering::Relaxed);
+                        }
                         if let Some(l) = parsed.get("loading").and_then(|v| v.as_bool()) {
                             loading = l;
                             BRIDGE_LOADING.store(l, Ordering::Relaxed);
@@ -461,7 +478,11 @@ pub async fn native_call(
                             interactive_required = i;
                             if i {
                                 BRIDGE_INTERACTIVE.store(true, Ordering::Relaxed);
+                                BRIDGE_CHALLENGE_SEEN.store(true, Ordering::Relaxed);
                             }
+                        }
+                        if parsed.get("challengeDom").and_then(|v| v.as_bool()) == Some(true) {
+                            BRIDGE_CHALLENGE_SEEN.store(true, Ordering::Relaxed);
                         }
                     }
                 }
@@ -474,6 +495,7 @@ pub async fn native_call(
                 "interactiveRequired": interactive_required,
                 "userReloading": false,
                 "reloadEpoch": RELOAD_EPOCH.load(Ordering::Relaxed),
+                "postChallengeNavs": POST_CHALLENGE_NAVS.load(Ordering::Relaxed),
                 "maskVisible": Value::Null,
                 "maskMessage": "",
                 "processTerminated": false,
@@ -506,6 +528,8 @@ pub async fn native_call(
             BRIDGE_LOADING.store(true, Ordering::Relaxed);
             BRIDGE_ORIGIN_404.store(false, Ordering::Relaxed);
             BRIDGE_INTERACTIVE.store(false, Ordering::Relaxed);
+            BRIDGE_CHALLENGE_SEEN.store(false, Ordering::Relaxed);
+            POST_CHALLENGE_NAVS.store(0, Ordering::Relaxed);
             let raw_url = params.get("url").and_then(|v| v.as_str()).unwrap_or("");
             let parsed: Url = raw_url
                 .parse()

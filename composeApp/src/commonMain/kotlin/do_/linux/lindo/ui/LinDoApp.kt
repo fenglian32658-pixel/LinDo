@@ -2066,6 +2066,7 @@ internal fun LinDoApp(
     var isFeedPaneCollapsed by remember { mutableStateOf(false) }
     var pendingVerifyTargetUrl by remember { mutableStateOf("https://linux.do/challenge#lindo-verify") }
     val verifyWaiters = remember { mutableSetOf<(VerificationDialogResult) -> Unit>() }
+    val connectModalWaiters = remember { mutableSetOf<(String?) -> Unit>() }
     var embeddedPageGeneration by remember { mutableStateOf(0L) }
     var networkOpenedPageGeneration by remember { mutableStateOf<Long?>(null) }
     var openingVerifyModal by remember { mutableStateOf(false) }
@@ -2086,6 +2087,12 @@ internal fun LinDoApp(
         val callbacks = verifyWaiters.toList()
         verifyWaiters.clear()
         callbacks.forEach { it(result) }
+    }
+
+    fun finishConnectModalWaiters(extractedHtml: String?) {
+        val callbacks = connectModalWaiters.toList()
+        connectModalWaiters.clear()
+        callbacks.forEach { it(extractedHtml) }
     }
 
     fun cancelPendingVerifyModalIfAny() {
@@ -2836,6 +2843,40 @@ internal fun LinDoApp(
             }
             detach
         }
+        PlatformSessionRecovery.openEmbeddedConnectModal = { onResult ->
+            val target = "https://connect.linux.do/#lindo-connect-verify"
+            if (!hasEmbeddedWebLogin ||
+                showSiteVerifySheet ||
+                (activeWebLoginUrl != null && activeWebLoginUrl != target)
+            ) {
+                onResult(null)
+            } else {
+                connectModalWaiters.add(onResult)
+                if (activeWebLoginUrl != target) {
+                    PlatformWebLoginHost.armOneShotForceRefresh(false)
+                    openEmbeddedPage(target)
+                    networkOpenedPageGeneration = embeddedPageGeneration
+                }
+            }
+            val generation = embeddedPageGeneration
+            val detach: () -> Unit = {
+                if (connectModalWaiters.remove(onResult) &&
+                    connectModalWaiters.isEmpty() &&
+                    generation == networkOpenedPageGeneration &&
+                    activeWebLoginUrl == target
+                ) {
+                    activeWebLoginUrl = null
+                }
+            }
+            detach
+        }
+        PlatformSessionRecovery.completeEmbeddedConnectModal = { extractedHtml ->
+            if (activeWebLoginUrl == "https://connect.linux.do/#lindo-connect-verify") {
+                activeWebLoginUrl = null
+            }
+            PlatformWebLoginHost.armOneShotForceRefresh(false)
+            finishConnectModalWaiters(extractedHtml)
+        }
         PlatformSessionRecovery.onSilentVerifyPassed = {
             do_.linux.lindo.core.network.NetworkPolicyEngine.clearVerifyAttentionAndSnooze()
             PlatformSessionRecovery.verifyPillVisible = false
@@ -2854,7 +2895,10 @@ internal fun LinDoApp(
         }
         onDispose {
             finishVerifyWaiters(VerificationDialogResult.Expired)
+            finishConnectModalWaiters(null)
             PlatformSessionRecovery.openEmbeddedVerifyModal = null
+            PlatformSessionRecovery.openEmbeddedConnectModal = null
+            PlatformSessionRecovery.completeEmbeddedConnectModal = null
             PlatformSessionRecovery.onSilentVerifyPassed = null
             PlatformSessionRecovery.dismissStaleVerifyModalOnLongResume = null
         }
@@ -3327,6 +3371,10 @@ internal fun LinDoApp(
         )
         activeWebLoginUrl = null
         PlatformWebLoginHost.armOneShotForceRefresh(false)
+        if (closedUrl == "https://connect.linux.do/#lindo-connect-verify") {
+            finishConnectModalWaiters(null)
+            return
+        }
         if (closedUrl != null && do_.linux.lindo.core.network.webPagePurpose(closedUrl) == do_.linux.lindo.core.network.WebPagePurpose.VERIFICATION) {
             do_.linux.lindo.core.network.NetworkPolicyEngine.recordUserDismissedVerify()
             PlatformSessionRecovery.verifyPillVisible = true
