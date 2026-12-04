@@ -28,6 +28,42 @@ static id evaluate(WKWebView *view, NSString *js, NSDictionary *args) {
     return result;
 }
 
+static BOOL resetFinished;
+static void afterBrowserReset(long long request, const char *json) {
+    require(strstr(json, "\"error\"") == NULL, @"Account browser reset failed");
+    resetFinished = YES;
+}
+
+static void checkAccountBrowserReset(LindoBridgeHost *host, NSString *origin) {
+    gHost = host;
+    WKHTTPCookieStore *store = host.web.configuration.websiteDataStore.httpCookieStore;
+    for (NSString *domain in @[@"connect.linux.do", @"linux.do"]) {
+        NSHTTPCookie *cookie = [NSHTTPCookie cookieWithProperties:@{
+            NSHTTPCookieName: @"fixture_scope", NSHTTPCookieValue: @"old",
+            NSHTTPCookieDomain: domain, NSHTTPCookiePath: @"/settings"
+        }];
+        __block BOOL saved = NO;
+        [store setCookie:cookie completionHandler:^{ saved = YES; }];
+        waitFor(^BOOL{ return saved; });
+    }
+    gBrowser = [LindoBrowseHost new];
+    [gBrowser openUrl:[NSURL URLWithString:origin] dark:NO];
+    NSWindow *oldWindow = gBrowser.window;
+    require(oldWindow.isVisible, @"Expected a visible browsing window");
+    lindo_bridge_command(1, "{\"method\":\"resetAccountBrowser\"}", afterBrowserReset);
+    waitFor(^BOOL{ return resetFinished; });
+    require(gBrowser == nil && !oldWindow.isVisible, @"Previous account page survived a switch");
+    __block NSArray *remaining;
+    [store getAllCookies:^(NSArray<NSHTTPCookie *> *cookies) {
+        NSPredicate *match = [NSPredicate predicateWithFormat:@"name == %@", @"fixture_scope"];
+        remaining = [[cookies filteredArrayUsingPredicate:match] valueForKey:@"domain"];
+    }];
+    waitFor(^BOOL{ return remaining != nil; });
+    require(remaining.count == 1 && [[remaining.firstObject stringByTrimmingCharactersInSet:
+        [NSCharacterSet characterSetWithCharactersInString:@"."]] isEqual:@"linux.do"],
+        @"Only the Connect domain should be cleared");
+}
+
 int main(int argc, const char **argv) {
     @autoreleasepool {
         require(argc == 3, @"Expected loopback URL and request script");
@@ -56,6 +92,7 @@ int main(int argc, const char **argv) {
         require([evaluate(host.web, @"return sessionStorage.fixture", @{}) isEqual:@"same tab"], @"Tab changed");
         require([send(@"draft")[@"status"] integerValue] == 200, @"Manual resend failed");
         require([send(@"next")[@"status"] integerValue] == 200, @"Next reply failed");
+        checkAccountBrowserReset(host, origin);
     }
     return 0;
 }

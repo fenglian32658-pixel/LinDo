@@ -258,27 +258,13 @@ class CloudflareShieldSimulationInstrumentedTest {
     }
 
     @Test
-    fun connectOpensNativelyAndReturnsRenderedValuesAfterWebSync() {
-        val passiveReads = java.util.concurrent.atomic.AtomicInteger()
-        val visibleReads = java.util.concurrent.atomic.AtomicInteger()
-        fun dashboard(value: Int) = """
-            <a href="/oauth/account">账户</a><div class="tl3-ring">
-            <div class="tl3-ring-circle"><span class="tl3-ring-current">$value</span>
-            <span class="tl3-ring-target">/ 50</span></div><span class="tl3-ring-label">访问天数</span></div>
-        """.trimIndent()
-        val shell = """<div class="tl3-ring"><div class="tl3-ring-circle"></div></div>"""
+    fun connectOpensOfficialWebPageAndClosesBackToEachEntry() {
+        val documents = CopyOnWriteArrayList<Pair<MainActivity.WebViewHostRole, String>>()
         MainActivity.webViewTestInterceptor = MainActivity.WebViewTestInterceptor { role, req ->
             when {
-                req.url.host == "connect.linux.do" && req.isForMainFrame -> when (role) {
-                    MainActivity.WebViewHostRole.CONNECT_PROBE -> if (passiveReads.incrementAndGet() == 1) {
-                        htmlResp(200, "OK", dashboard(37) +
-                            """<script>document.querySelector('.tl3-ring-current').textContent='999'</script>""")
-                    } else htmlResp(403, "Forbidden", "<p>请登录</p>")
-                    MainActivity.WebViewHostRole.INTERACTIVE_MODAL -> {
-                        visibleReads.incrementAndGet()
-                        htmlResp(200, "OK", shell)
-                    }
-                    else -> empty204()
+                req.url.host == "connect.linux.do" && req.isForMainFrame -> {
+                    documents.add(role to req.url.toString())
+                    htmlResp(200, "OK", "<html><title>Connect</title><body>Connect dashboard</body></html>")
                 }
                 req.isForMainFrame -> bridgeBootstrap200Resp()
                 else -> jsonResp(200, "OK", "{}")
@@ -286,58 +272,29 @@ class CloudflareShieldSimulationInstrumentedTest {
         }
         seedLoggedInPrefsAndCookies()
         launchAndWaitReady()
-        do_.linux.lindo.core.connect.ConnectReportCache.clearAll(persistEmpty = true)
-        fun waitForText(text: String) = composeRule.waitUntil(15_000) {
-            composeRule.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty()
-        }
-        composeRule.onNodeWithText("发现").performTouchInput { click() }
-        composeRule.onAllNodes(hasScrollToNodeAction()).onLast().performScrollToNode(hasText("Connect 中心"))
-        composeRule.onNodeWithText("Connect 中心").performClick()
-        waitForText("37")
-        assertEquals(0, visibleReads.get())
-
-        composeRule.onNodeWithTag("connect_open_web_btn").performClick()
-        waitForText("关闭")
-        composeRule.onNodeWithText("关闭").performClick()
-        waitForText("显示上次同步的 Connect 报告")
-        waitForText("37")
-        for ((index, value) in listOf(41, 44).withIndex()) {
-            composeRule.onNodeWithTag("connect_open_web_btn").performClick()
-            composeRule.waitUntil(10_000) { visibleReads.get() == index + 2 }
-            val rendered = CountDownLatch(1)
-            val document = org.json.JSONObject.quote(dashboard(value))
-            composeRule.waitUntil(10_000) {
-                var found = false
+        val url = "https://connect.linux.do/"
+        val entries = listOf("发现" to "Connect 中心", "我的" to "Connect 保级与成长")
+        for ((index, entry) in entries.withIndex()) {
+            val (tab, label) = entry
+            composeRule.onAllNodesWithText(tab).onLast().performTouchInput { click() }
+            composeRule.onAllNodes(hasScrollToNodeAction()).onLast().performScrollToNode(hasText(label))
+            composeRule.onNodeWithText(label).performClick()
+            composeRule.waitUntil(15_000) {
+                var pageReady = false
                 scenario!!.onActivity { activity ->
-                    val view = (activity.window.decorView as android.view.ViewGroup).descendants
-                        .filterIsInstance<WebView>().firstOrNull { it.url?.startsWith("https://connect.linux.do/") == true }
-                    if (view != null) {
-                        view.evaluateJavascript("document.body ? (document.body.innerHTML = $document, true) : false") { ok ->
-                            if (ok == "true") {
-                                if (index == 0) activity.onBackPressedDispatcher.onBackPressed()
-                                rendered.countDown()
-                            }
-                        }
-                        found = true
-                    }
+                    pageReady = (activity.window.decorView as android.view.ViewGroup).descendants
+                        .filterIsInstance<WebView>().any { it.isShown && it.url == url && it.title == "Connect" }
                 }
-                found && rendered.await(200, TimeUnit.MILLISECONDS)
+                pageReady
             }
-            waitForText(value.toString())
-            assertEquals(value, do_.linux.lindo.core.connect.ConnectReportCache.get("jedilus")?.daysVisited)
+            assertEquals(List(index + 1) { MainActivity.WebViewHostRole.INTERACTIVE_MODAL to url }, documents.toList())
+            if (index == 0) composeRule.onNodeWithText("关闭").performClick()
+            else scenario!!.onActivity { it.onBackPressedDispatcher.onBackPressed() }
+            composeRule.waitUntil(5_000) {
+                composeRule.onAllNodesWithText("关闭").fetchSemanticsNodes().isEmpty() &&
+                    composeRule.onAllNodesWithText(label).fetchSemanticsNodes().isNotEmpty()
+            }
         }
-        scenario!!.onActivity { it.onBackPressedDispatcher.onBackPressed() }
-        composeRule.onNodeWithText("Connect 中心").performClick()
-        waitForText("显示上次同步的 Connect 报告")
-        waitForText("44")
-        assertEquals(3, visibleReads.get())
-
-        scenario!!.onActivity { it.onBackPressedDispatcher.onBackPressed() }
-        do_.linux.lindo.core.connect.ConnectReportCache.clearAll(persistEmpty = true)
-        composeRule.onNodeWithText("Connect 中心").performClick()
-        waitForText("尚未取得 Connect 报告。若需登录或授权，请点右上角「网页同步」。")
-        assertEquals(3, passiveReads.get())
-        assertEquals(3, visibleReads.get())
     }
 
     @Test
@@ -492,6 +449,7 @@ class CloudflareShieldSimulationInstrumentedTest {
     private fun confirmVisibleOtp(qr: Boolean) {
         val revocations = CopyOnWriteArrayList<String?>()
         val documentLoads = java.util.concurrent.atomic.AtomicInteger()
+        val confirmed = AtomicBoolean()
         val backgroundOtp = java.util.concurrent.atomic.AtomicInteger()
         MainActivity.webViewTestInterceptor = MainActivity.WebViewTestInterceptor { role, req ->
             when {
@@ -499,10 +457,12 @@ class CloudflareShieldSimulationInstrumentedTest {
                 req.url.path == "/session/otp/fixture" -> {
                     if (role == MainActivity.WebViewHostRole.INTERACTIVE_MODAL && req.isForMainFrame) documentLoads.incrementAndGet()
                     else backgroundOtp.incrementAndGet()
-                    htmlResp(200, "OK", """<button id="accept" onclick="location.href='/confirmed'">确认</button>""")
+                    htmlResp(200, "OK", """<button id="accept" onclick="this.disabled=true; location.href='/confirmed'">确认</button>""")
                 }
-                role == MainActivity.WebViewHostRole.INTERACTIVE_MODAL && req.url.path == "/confirmed" ->
+                role == MainActivity.WebViewHostRole.INTERACTIVE_MODAL && req.url.path == "/confirmed" -> {
+                    confirmed.set(true)
                     htmlResp(200, "OK", """<script>document.cookie="_t=fixture_login; Path=/; Secure"</script><script id="data-preloaded" type="application/json">{"currentUser":{"id":81,"username":"window_user"}}</script>""")
+                }
                 req.url.path == "/user-api-key/revoke.json" && req.method == "POST" -> {
                     revocations.add(req.requestHeaders.entries.find { it.key.equals("User-Api-Key", true) }?.value)
                     jsonResp(200, "OK", "{}")
@@ -523,16 +483,12 @@ class CloudflareShieldSimulationInstrumentedTest {
             QrLoginManager.acceptScannedQrPayload(QrLoginManager.encodePayload("fixture-key", "fixture", "window_user")).getOrThrow()
         }
         composeRule.waitUntil(15_000) {
-            var found = false
-            scenario!!.onActivity { activity ->
-                val view = (activity.window.decorView as android.view.ViewGroup).descendants
-                    .filterIsInstance<android.webkit.WebView>().firstOrNull { it.url?.endsWith("/session/otp/fixture") == true }
-                if (view != null) {
-                    view.evaluateJavascript("document.getElementById('accept')?.click()", null)
-                    found = true
-                }
+            if (!confirmed.get()) scenario!!.onActivity { activity ->
+                (activity.window.decorView as android.view.ViewGroup).descendants
+                    .filterIsInstance<WebView>().firstOrNull { it.url?.endsWith("/session/otp/fixture") == true }
+                    ?.evaluateJavascript("document.querySelector('#accept:not(:disabled)')?.click()", null)
             }
-            found
+            confirmed.get()
         }
         composeRule.waitUntil(15_000) { UserApiKeyAuthManager.currentUser?.username == "window_user" }
         composeRule.waitUntil(5_000) {

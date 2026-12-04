@@ -658,6 +658,26 @@ async fn native_call(method: &str, params: Value, timeout_secs: u64) -> Result<V
     }
 }
 
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+pub(crate) async fn reset_account_browser(
+    browser: Option<tauri::WebviewWindow>,
+    store: tauri::WebviewWindow,
+) -> Result<Value, String> {
+    if let Some(browser) = browser {
+        browser.destroy().map_err(|e| format!("关闭旧账号网页失败: {e}"))?;
+    }
+    tokio::task::spawn_blocking(move || {
+        let cookies = store.cookies().map_err(|e| format!("读取网页存储失败: {e}"))?;
+        for cookie in cookies {
+            let domain = cookie.domain().unwrap_or("").trim_start_matches('.');
+            if domain.eq_ignore_ascii_case("connect.linux.do") {
+                store.delete_cookie(cookie).map_err(|e| format!("清理 Connect 会话失败: {e}"))?;
+            }
+        }
+        Ok(json!({}))
+    }).await.map_err(|e| format!("清理旧账号网页失败: {e}"))?
+}
+
 #[cfg(not(target_os = "macos"))]
 async fn native_call(method: &str, params: Value, timeout_secs: u64) -> Result<Value, String> {
     crate::platform_bridge::native_webview_call(GLOBAL_APP_HANDLE.get(), method, params, timeout_secs)
@@ -3355,6 +3375,9 @@ impl BridgeEngine {
         let Ok(_cookies) = self.cookie_lock.try_lock() else { return };
         if browser_token().await != Some(original_token) ||
             self.passive_identity(generation, navigation).as_ref() != Some(&identity) { return; }
+        if let Err(error) = native_call("resetAccountBrowser", json!({}), 10).await {
+            emit_diag(app, "ERROR", "AUTH", "SessionExpired", "关闭旧账号网页失败", Some(&error));
+        }
         {
             let mut st = self.state.lock().unwrap();
             let Some(profile) = st.current_user.clone() else { return };
@@ -3920,7 +3943,7 @@ impl BridgeEngine {
         let _navigation = self.nav_lock.write().await;
         // A pending background sync must see either the old account or the committed new identity.
         let _cookies = if changes_account { Some(self.cookie_lock.lock().await) } else { None };
-        let previous = changes_account.then(|| self.begin_account_change());
+        let previous = if changes_account { Some(self.begin_account_change().await?) } else { None };
         let mut result = self.run_verify_loop(app, window, is_dark).await;
         if !matches!(result, Ok(true)) {
             let _ = native_call("hide", json!({}), 5).await;
@@ -4829,11 +4852,12 @@ impl BridgeEngine {
             .await
     }
 
-    fn begin_account_change(&self) -> String {
+    async fn begin_account_change(&self) -> Result<String, String> {
+        native_call("resetAccountBrowser", json!({}), 10).await?;
         let mut st = self.state.lock().unwrap();
         st.account_change_pending = true;
         save_state(&st);
-        st.current_user.as_ref().map(|_| st.raw_cookies.clone()).unwrap_or_default()
+        Ok(st.current_user.as_ref().map(|_| st.raw_cookies.clone()).unwrap_or_default())
     }
 
     // Rollback leaves the next ordinary request to load its forum document.
@@ -4999,7 +5023,7 @@ impl BridgeEngine {
         if entry.needs_login || entry.cookies.is_empty() {
             return Ok(false);
         }
-        let previous = self.begin_account_change();
+        let previous = self.begin_account_change().await?;
         if let Err(error) = self.replace_account_cookies_locked(&entry.cookies).await {
             self.restore_login_account(&previous).await?;
             return Err(error);
@@ -5025,7 +5049,7 @@ impl BridgeEngine {
         let _account = self.account_lock.write().await;
         let _navigation = self.nav_lock.write().await;
         let _cookies = self.cookie_lock.lock().await;
-        let previous = self.begin_account_change();
+        let previous = self.begin_account_change().await?;
         if let Err(error) = self.replace_account_cookies_locked("").await {
             self.restore_login_account(&previous).await?;
             return Err(error);
@@ -5124,41 +5148,20 @@ impl BridgeEngine {
     }
 
     pub async fn open_forum_web_panel(&self, url: &str, is_dark: bool) -> Result<(), String> {
+        let generation = self.session_generation.load(Ordering::Acquire);
         let initialized = self.inner.lock().unwrap().initialized;
         if !initialized {
             native_call("init", json!({}), 10).await?;
             self.inner.lock().unwrap().initialized = true;
         }
-        let _ = self.seed_session_verified(true).await;
+        self.seed_session_verified(true).await?;
+        // A queued click must not open a document after the account that requested it has gone.
+        let _account = self.account_lock.try_read().map_err(|_| "账号正在切换，请稍后再打开网页")?;
+        if generation != self.session_generation.load(Ordering::Acquire) {
+            return Err("账号已变更，请重新打开网页".into());
+        }
         native_call("openBrowser", json!({ "url": url, "dark": is_dark }), 10).await?;
         Ok(())
-    }
-
-    pub async fn fetch_connect_html(&self, app: &AppHandle, is_dark: bool) -> Result<String, String> {
-        let _verify_guard = self.verify_lock.lock().await;
-        let _flag = VerifyingFlagGuard::enter(&self.inner, false);
-        native_call("init", json!({}), 10).await?;
-        let _nav = self.nav_lock.write().await;
-        let result = async {
-            native_call("navigate", json!({"url":"https://connect.linux.do/"}), 10).await?;
-            native_call("show", json!({"dark":is_dark,"login":true}), 8).await?;
-            let deadline = Instant::now() + Duration::from_secs(180);
-            while Instant::now() < deadline {
-                tokio::time::sleep(Duration::from_millis(400)).await;
-                let status = native_call("status", json!({}), 5).await?;
-                if status["cancelled"] == true { break; }
-                if status["loading"] == true { continue; }
-                let html = native_call("evaluate", json!({ "isolated":true, "script":
-                    "location.origin === 'https://connect.linux.do' && document.querySelector('.tl3-ring,.tl3-bar-item,.tl3-quota-card,.tl3-veto-item,.card.empty-state,table') ? document.documentElement.outerHTML : ''"
-                }), 5).await?;
-                if let Some(value) = html.as_str().filter(|s| !s.is_empty()) { return Ok(value.to_string()); }
-            }
-            Ok(String::new())
-        }.await;
-        let _ = native_call("hide", json!({}), 5).await;
-        self.restore_about_origin_context().await;
-        emit_diag(app, "INFO", "AUTH", "Connect", "用户已离开 Connect 页面", None);
-        result
     }
 }
 

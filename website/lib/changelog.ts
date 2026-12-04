@@ -8,6 +8,14 @@ export type Release = {
 export const CHANGELOG: Release[] = [
   {
     date: "2026-12-04",
+    version: "v1.1.32",
+    items: [
+      "Android 和桌面端从「我的」或「发现」直接打开 Connect 官网，关闭网页即可回到刚才的页面。",
+      "桌面端切换或退出账号时会关闭旧账号的网页窗口。",
+    ],
+  },
+  {
+    date: "2026-12-04",
     version: "v1.1.31",
     items: [
       "桌面和 Android 会在前台检查新版本，通过悬浮条提醒。点「查看」可阅读更新说明，选「稍后」后仍可在「我的 → 检查更新」进入。",

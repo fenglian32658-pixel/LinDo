@@ -4222,11 +4222,6 @@ export interface ConnectBaselineSummary {
 }
 
 const CONNECT_REPORT_CACHE_KEY = "lindo_connect_report_cache_v1";
-let inflightConnectReportPromise: {
-  usernameKey: string;
-  promise: Promise<ConnectTrustLevelReport>;
-} | null = null;
-
 function normalizeConnectUsernameKey(username?: string | null): string {
   return (username || "").trim().replace(/^@/, "").toLowerCase();
 }
@@ -4651,117 +4646,6 @@ export function parseConnectHtml(
     isLiveConnectData: true,
     footerSummary,
   };
-}
-
-export async function fetchConnectTrustLevelReport(
-  username: string,
-  isDark = true
-): Promise<ConnectTrustLevelReport> {
-  const userKey = normalizeConnectUsernameKey(username);
-  if (inflightConnectReportPromise && inflightConnectReportPromise.usernameKey === userKey) {
-    return inflightConnectReportPromise.promise;
-  }
-
-  const run = (async (): Promise<ConnectTrustLevelReport> => {
-    const encoded = encodeURIComponent(username);
-    let loadedProfile: { u: any; us: any } | null = null;
-    const loadProfileOnce = async () => {
-      if (!loadedProfile) {
-        const [uRoot, sumRoot] = await Promise.all([
-          getJsonOrThrow(`https://linux.do/u/${encoded}.json`),
-          getJsonOrThrow(`https://linux.do/u/${encoded}/summary.json`).catch(() => null),
-        ]);
-        loadedProfile = { u: uRoot?.user || {}, us: sumRoot?.user_summary || {} };
-      }
-      return loadedProfile;
-    };
-
-    // 1. 通过内置顶层 WebView 探针（自动跟随主站 SSO 与 OAuth 登录，遇交互挑战复用安全确认窗）读取 connect.linux.do 实时周期数据
-    try {
-      const html = await invoke<string>("fetch_connect_page_html", { isDark });
-      if (html) {
-        let baseline: ConnectBaselineSummary | undefined;
-        if (html.includes("empty-state")) {
-          const prof = await loadProfileOnce().catch(() => null);
-          if (prof) {
-            baseline = {
-              trustLevel: Number(prof.u.trust_level ?? 1),
-              daysVisited: Number(prof.us.days_visited ?? 0),
-              topicsEntered: Number(prof.us.topics_entered ?? 0),
-              postsReadCount: Number(prof.us.posts_read_count ?? 0),
-              postCount: Number(prof.us.post_count ?? 0),
-              likesGiven: Number(prof.us.likes_given ?? 0),
-              likesReceived: Number(prof.us.likes_received ?? 0),
-              timeReadSeconds: Number(prof.us.time_read ?? 0),
-            };
-          }
-        }
-        const live = parseConnectHtml(html, username, baseline);
-        if (live) {
-          saveCachedConnectReport(username, live);
-          return live;
-        }
-      }
-    } catch {
-      // 若暂态网络波动或用户主动取消验证，优先回退到该账号最近一次真实 Connect 周期缓存
-    }
-
-    const cachedLive = getCachedConnectReport(username);
-    if (cachedLive) {
-      return cachedLive;
-    }
-
-    // 2. 首次尚未取得 Connect 周期数据时的个人累计统计兜底
-    const { u, us } = await loadProfileOnce();
-    const trustLevel = Number(u.trust_level ?? 1);
-    const daysVisited = Number(us.days_visited ?? 0);
-    const topicsEntered = Number(us.topics_entered ?? 0);
-    const postsRead = Number(us.posts_read_count ?? 0);
-    const topicCount = Number(us.topic_count ?? 0);
-    const postCount = Number(us.post_count ?? 0);
-    const likesGiven = Number(us.likes_given ?? 0);
-    const likesReceived = Number(us.likes_received ?? 0);
-    const readMinutes = Math.round(Number(us.time_read ?? 0) / 60);
-
-    const mk = (label: string, val: number, suffix = ""): ConnectMetricItem => ({
-      label,
-      currentValue: val,
-      targetValue: 0,
-      displayCurrent: `${val.toLocaleString()}${suffix}`,
-      displayTarget: "--",
-      isMet: false,
-      progress: 0,
-    });
-
-    return {
-      title: `Lv.${trustLevel} · @${u.username || username}`,
-      subtitle:
-        "当前展示社区累计真实活跃统计（可点击右上角刷新或打开网页版 Connect 同步 100 天滚动周期数据）",
-      statusBadgeText: "累计活跃统计",
-      isQualified: trustLevel >= 3,
-      timePeriodDays: 0,
-      isLiveConnectData: false,
-      metrics: [
-        mk("累计访问天数", daysVisited, " 天"),
-        mk("累计浏览话题", topicsEntered),
-        mk("累计已读帖子", postsRead),
-        mk("累计创建话题", topicCount),
-        mk("累计发表回复", postCount),
-        mk("累计送出赞同", likesGiven),
-        mk("累计收到赞同", likesReceived),
-        mk("累计阅读时长", readMinutes, " 分钟"),
-      ],
-    };
-  })();
-
-  inflightConnectReportPromise = { usernameKey: userKey, promise: run };
-  try {
-    return await run;
-  } finally {
-    if (inflightConnectReportPromise?.promise === run) {
-      inflightConnectReportPromise = null;
-    }
-  }
 }
 
 function stripHtmlTags(s: string): string {

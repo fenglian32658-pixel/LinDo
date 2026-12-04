@@ -198,8 +198,7 @@ class MainActivity : ComponentActivity() {
     internal enum class WebViewHostRole {
         API_BRIDGE,
         SILENT_VERIFY,
-        INTERACTIVE_MODAL,
-        CONNECT_PROBE
+        INTERACTIVE_MODAL
     }
 
     internal fun interface WebViewTestInterceptor {
@@ -593,8 +592,6 @@ class MainActivity : ComponentActivity() {
         )
     }
     private var silentVerifyHost: android.widget.FrameLayout? = null
-    private var connectProbeHost: android.widget.FrameLayout? = null
-    private val connectProbeWebViewMutex = kotlinx.coroutines.sync.Mutex()
     @Volatile
     internal var apiWebViewBootstrapChallenged: Boolean = false
     private var pendingQrImageCallback: ((Result<String>) -> Unit)? = null
@@ -1569,9 +1566,6 @@ class MainActivity : ComponentActivity() {
         }
         UserApiKeyAuthManager.webViewBinaryFetcher = { targetUrl ->
             AccountSessionGate.read { fetchBinaryViaWebViewBridge(targetUrl) }
-        }
-        UserApiKeyAuthManager.webViewConnectHtmlFetcher = { allowInteractiveEscalation ->
-            AccountSessionGate.read { fetchConnectPageHtmlViaWebView(allowInteractiveEscalation) }
         }
         PlatformMediaPicker.launchPicker = { mimeType, onPicked ->
             pendingMediaPickCallback = onPicked
@@ -2638,99 +2632,6 @@ class MainActivity : ComponentActivity() {
         decorGroup.addView(host)
         silentVerifyHost = host
         return host
-    }
-
-    private fun ensureConnectProbeHost(): ViewGroup? {
-        val decorGroup = window?.decorView as? ViewGroup ?: return null
-        connectProbeHost?.takeIf { it.parent === decorGroup }?.let { return it }
-        val host = object : android.widget.FrameLayout(this@MainActivity) {
-            override fun dispatchTouchEvent(ev: android.view.MotionEvent?): Boolean = false
-        }.apply {
-            alpha = 0.01f
-            clipChildren = true
-            clipToPadding = true
-            isClickable = false
-            isFocusable = false
-            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
-            layoutParams = ViewGroup.LayoutParams(1, 1)
-        }
-        decorGroup.addView(host)
-        connectProbeHost = host
-        return host
-    }
-
-    private suspend fun fetchConnectPageHtmlViaWebView(interactive: Boolean): String? {
-        if (isFinishing || isDestroyed || !UserApiKeyAuthManager.isAuthorized()) return null
-        return connectProbeWebViewMutex.withLock {
-            val html = if (interactive) awaitEmbeddedConnectInteractiveModal() else readConnectDocument()
-            LinDoDiagnosticLogger.info(DiagnosticCategory.NETWORK, "Connect",
-                "Report read (interactive=$interactive, document=${!html.isNullOrBlank()})")
-            html
-        }
-    }
-
-    /** One read of the report with the active profile. Remote scripts, subresources and sign-in redirects are disabled. */
-    private suspend fun readConnectDocument(): String? = withContext(Dispatchers.Main) {
-        val host = ensureConnectProbeHost() ?: return@withContext null
-        val url = "https://connect.linux.do/"
-        val result = CompletableDeferred<String?>()
-        val view = WebView(this@MainActivity)
-        try {
-            bindWebViewToActiveProfile(view)
-            view.settings.apply {
-                javaScriptEnabled = false
-                allowContentAccess = false
-                allowFileAccess = false
-                blockNetworkImage = true
-                cacheMode = WebSettings.LOAD_NO_CACHE
-            }
-            view.webViewClient = object : WebViewClient() {
-                override fun shouldOverrideUrlLoading(v: WebView?, req: WebResourceRequest): Boolean {
-                    if (req.isForMainFrame) result.complete(null)
-                    return true
-                }
-                override fun shouldInterceptRequest(v: WebView?, req: WebResourceRequest): android.webkit.WebResourceResponse? {
-                    if (req.isForMainFrame && req.url.toString() == url && req.method == "GET") {
-                        return webViewTestInterceptor?.intercept(WebViewHostRole.CONNECT_PROBE, req)
-                    }
-                    return android.webkit.WebResourceResponse("text/plain", "UTF-8", null)
-                }
-                override fun onReceivedHttpError(v: WebView?, req: WebResourceRequest, error: android.webkit.WebResourceResponse) {
-                    if (req.isForMainFrame) result.complete(null)
-                }
-                override fun onReceivedError(v: WebView?, req: WebResourceRequest, error: WebResourceError) {
-                    if (req.isForMainFrame) result.complete(null)
-                }
-                override fun onPageFinished(v: WebView, finishedUrl: String?) {
-                    if (result.isCompleted || finishedUrl != url) return
-                    // Only inspect the already parsed document, with networking switched off.
-                    v.settings.blockNetworkLoads = true
-                    v.settings.javaScriptEnabled = true
-                    v.evaluateJavascript(do_.linux.lindo.core.connect.ConnectDomProbeContract.REPORT_SCRIPT) {
-                        result.complete(decodeJsStringResult(it)?.takeIf(String::isNotBlank))
-                    }
-                }
-            }
-            host.addView(view, ViewGroup.LayoutParams(1, 1))
-            view.loadUrl(url)
-            withTimeoutOrNull(10_000L) { result.await() }
-        } finally {
-            result.cancel()
-            releaseNativeWebView(view)
-        }
-    }
-
-    private suspend fun awaitEmbeddedConnectInteractiveModal(): String? = withContext(Dispatchers.Main) {
-        if (isFinishing || isDestroyed) return@withContext null
-        val opener = do_.linux.lindo.ui.PlatformSessionRecovery.openEmbeddedConnectModal
-            ?: return@withContext null
-        val result = CompletableDeferred<String?>()
-        val detach = opener { result.complete(it) }
-        try {
-            withTimeoutOrNull(120_000L) { result.await() }
-        } finally {
-            detach()
-        }
     }
 
     private fun launchBrowserAuthCustomTab(url: String) {
@@ -4458,7 +4359,6 @@ class MainActivity : ComponentActivity() {
             UserApiKeyAuthManager.webViewHttpExecutor = null
             UserApiKeyAuthManager.webViewJsonFetcher = null
             UserApiKeyAuthManager.webViewBinaryFetcher = null
-            UserApiKeyAuthManager.webViewConnectHtmlFetcher = null
             PlatformMediaPicker.launchPicker = null
             PlatformMediaPicker.webViewBinaryUploadExecutor = null
             PlatformMediaPicker.webViewUploadExecutor = null
@@ -4481,10 +4381,6 @@ class MainActivity : ComponentActivity() {
             (host.parent as? ViewGroup)?.removeView(host)
         }
         silentVerifyHost = null
-        connectProbeHost?.let { host ->
-            (host.parent as? ViewGroup)?.removeView(host)
-        }
-        connectProbeHost = null
         iconManager.flushPendingOnBackground(isChangingConfigurations)
         super.onDestroy()
     }
@@ -4709,7 +4605,6 @@ private fun AndroidWebLoginModal(
     val purpose = remember(initialUrl) { do_.linux.lindo.core.network.webPagePurpose(initialUrl) }
     val verifying = purpose == do_.linux.lindo.core.network.WebPagePurpose.VERIFICATION
     val login = purpose == do_.linux.lindo.core.network.WebPagePurpose.LOGIN
-    val connect = initialUrl == "https://connect.linux.do/#lindo-connect-verify"
     val startUrl = if (verifying) verifyTopic?.let { "https://linux.do/t/$it" } ?: "https://linux.do/" else initialUrl
     var forumReady by remember(initialUrl) { mutableStateOf(false) }
     var webViewRef by remember(initialUrl) { mutableStateOf<WebView?>(null) }
@@ -4755,19 +4650,7 @@ private fun AndroidWebLoginModal(
     }
 
 
-    val scope = androidx.compose.runtime.rememberCoroutineScope()
-    fun finishConnect(html: String?) {
-        if (completed) return
-        completed = true
-        val finish = PlatformSessionRecovery.completeEmbeddedConnectModal
-        if (finish != null) finish(html) else onClose(webViewRef)
-    }
-    fun closePage() {
-        if (!connect) onClose(webViewRef) else scope.launch {
-            finishConnect(webViewRef?.readVisibleConnectReport())
-        }
-    }
-    BackNavigationBridge.Handler(enabled = connect, onBack = ::closePage)
+    fun closePage() = onClose(webViewRef)
     BackHandler { closePage() }
     Column(Modifier.fillMaxSize().background(androidx.compose.material3.MaterialTheme.colorScheme.surface)) {
         Row(Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.statusBars), verticalAlignment = Alignment.CenterVertically) {
@@ -4812,6 +4695,7 @@ private fun AndroidWebLoginModal(
         }, onRelease = { releaseNativeWebView(it) }, update = {})
     }
     LaunchedEffect(webViewRef, initialUrl) {
+        if (!login && !verifying) return@LaunchedEffect
         val view = webViewRef ?: return@LaunchedEffect
         fun asset(name: String) = view.context.assets.open(name).bufferedReader().use { it.readText() }
         val forumDocument = asset("visible-forum-page.js")
@@ -4822,12 +4706,7 @@ private fun AndroidWebLoginModal(
         var handledRetry = loginRetry
         var identityReadySince = 0L
         var sawChallenge = false
-        while (!completed && (login || verifying || connect)) {
-            if (connect) {
-                view.readVisibleConnectReport()?.let(::finishConnect)
-                delay(250)
-                continue
-            }
+        while (!completed) {
             val result = CompletableDeferred<String?>()
             if (handledRetry != loginRetry) {
                 handledRetry = loginRetry
@@ -4867,21 +4746,6 @@ private fun AndroidWebLoginModal(
                 onSuccess(view)
             }
             delay(250)
-        }
-    }
-}
-
-private suspend fun WebView.readVisibleConnectReport(): String? {
-    val result = CompletableDeferred<String?>()
-    evaluateJavascript(do_.linux.lindo.core.connect.ConnectDomProbeContract.REPORT_SCRIPT) {
-        result.complete(decodeJsStringResult(it)?.takeIf(String::isNotBlank))
-    }
-    val html = withTimeoutOrNull(1200L) { result.await() } ?: return null
-    return withContext(Dispatchers.Default) {
-        // A dashboard shell can render before its numbers. Keep the page open until a report is available.
-        html.takeIf {
-            do_.linux.lindo.core.connect.ConnectStatsParser.parseConnectHtml(it) != null ||
-                do_.linux.lindo.core.connect.ConnectStatsParser.promotionLevel(it) != null
         }
     }
 }

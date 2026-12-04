@@ -22,7 +22,6 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.saveable.rememberSaveable
 import coil3.disk.directory
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -113,7 +112,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
@@ -192,9 +190,6 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
-import do_.linux.lindo.core.connect.ConnectMetricItem
-import do_.linux.lindo.core.connect.ConnectMetricKind
-import do_.linux.lindo.core.connect.ConnectTrustLevelReport
 import do_.linux.lindo.core.connect.ScreenTrackEngine
 import do_.linux.lindo.core.connect.UserPresenceService
 import do_.linux.lindo.core.copy.*
@@ -724,12 +719,17 @@ internal fun isGuestLoginRequiredError(
     errorMessage: String?
 ): Boolean = !isAuthorized && UiErrorKind.classify(errorMessage, isAuthorized) == UiErrorKind.GUEST_LOGIN_REQUIRED
 
+private const val CONNECT_WEB_URL = "https://connect.linux.do/"
+private val connectWebUrlPattern = Regex("""^https?://connect\.linux\.do(?:[/?#].*)?$""", RegexOption.IGNORE_CASE)
+
+private fun isConnectWebUrl(url: String) = connectWebUrlPattern.matches(url)
+
 internal fun resolveGuestLoginPromptForUrl(rawUrl: String): GuestLoginPrompt? {
     val (_, cleaned) = stripWebOneQueryParam(rawUrl.trim())
     val target = cleaned.trim()
     if (target.isEmpty()) return null
     val scenario = when {
-        Regex("""^https?://connect\.linux\.do(?:[/?#].*)?$""", RegexOption.IGNORE_CASE).matches(target) ->
+        isConnectWebUrl(target) ->
             GuestGateScenario.CONNECT
         Regex("""^https?://credit\.linux\.do(?:[/?#].*)?$""", RegexOption.IGNORE_CASE).matches(target) ->
             GuestGateScenario.CREDIT
@@ -2006,7 +2006,6 @@ internal fun LinDoApp(
         }
     }
     var primaryLoginRunning by remember { mutableStateOf(false) }
-    var showConnectSheet by remember { mutableStateOf(false) }
     var showGlobalSearchSheet by remember { mutableStateOf(false) }
     var showCreateTopicSheet by remember { mutableStateOf(false) }
     var showNotificationsSheet by remember { mutableStateOf(false) }
@@ -2072,7 +2071,6 @@ internal fun LinDoApp(
     var isFeedPaneCollapsed by remember { mutableStateOf(false) }
     var pendingVerifyTargetUrl by remember { mutableStateOf("https://linux.do/challenge#lindo-verify") }
     val verifyWaiters = remember { mutableSetOf<(VerificationDialogResult) -> Unit>() }
-    val connectModalWaiters = remember { mutableSetOf<(String?) -> Unit>() }
     var embeddedPageGeneration by remember { mutableStateOf(0L) }
     var networkOpenedPageGeneration by remember { mutableStateOf<Long?>(null) }
     var openingVerifyModal by remember { mutableStateOf(false) }
@@ -2096,12 +2094,6 @@ internal fun LinDoApp(
         val callbacks = verifyWaiters.toList()
         verifyWaiters.clear()
         callbacks.forEach { it(result) }
-    }
-
-    fun finishConnectModalWaiters(extractedHtml: String?) {
-        val callbacks = connectModalWaiters.toList()
-        connectModalWaiters.clear()
-        callbacks.forEach { it(extractedHtml) }
     }
 
     fun cancelPendingVerifyModalIfAny() {
@@ -2305,7 +2297,6 @@ internal fun LinDoApp(
         showFollowSheet = false
         showAboutSheet = false
         showDebugDiagnosticsSheet = false
-        showConnectSheet = false
         showBadgesCenterSheet = false
         showPrivateMessagesSheet = false
         qrLoginSheetMode = null
@@ -2411,7 +2402,6 @@ internal fun LinDoApp(
         showFollowSheet = false
         showBadgesCenterSheet = false
         badgesCenterUsername = null
-        showConnectSheet = false
         showAuthSheet = false
         guestLoginPrompt = null
         showCreateTopicSheet = false
@@ -2858,40 +2848,6 @@ internal fun LinDoApp(
             }
             detach
         }
-        PlatformSessionRecovery.openEmbeddedConnectModal = { onResult ->
-            val target = "https://connect.linux.do/#lindo-connect-verify"
-            if (!hasEmbeddedWebLogin ||
-                showSiteVerifySheet ||
-                (activeWebLoginUrl != null && activeWebLoginUrl != target)
-            ) {
-                onResult(null)
-            } else {
-                connectModalWaiters.add(onResult)
-                if (activeWebLoginUrl != target) {
-                    PlatformWebLoginHost.armOneShotForceRefresh(false)
-                    openEmbeddedPage(target)
-                    networkOpenedPageGeneration = embeddedPageGeneration
-                }
-            }
-            val generation = embeddedPageGeneration
-            val detach: () -> Unit = {
-                if (connectModalWaiters.remove(onResult) &&
-                    connectModalWaiters.isEmpty() &&
-                    generation == networkOpenedPageGeneration &&
-                    activeWebLoginUrl == target
-                ) {
-                    activeWebLoginUrl = null
-                }
-            }
-            detach
-        }
-        PlatformSessionRecovery.completeEmbeddedConnectModal = { extractedHtml ->
-            if (activeWebLoginUrl == "https://connect.linux.do/#lindo-connect-verify") {
-                activeWebLoginUrl = null
-            }
-            PlatformWebLoginHost.armOneShotForceRefresh(false)
-            finishConnectModalWaiters(extractedHtml)
-        }
         PlatformSessionRecovery.onSilentVerifyPassed = {
             do_.linux.lindo.core.network.NetworkPolicyEngine.clearVerifyAttentionAndSnooze()
             PlatformSessionRecovery.verifyPillVisible = false
@@ -2910,10 +2866,7 @@ internal fun LinDoApp(
         }
         onDispose {
             finishVerifyWaiters(VerificationDialogResult.Expired)
-            finishConnectModalWaiters(null)
             PlatformSessionRecovery.openEmbeddedVerifyModal = null
-            PlatformSessionRecovery.openEmbeddedConnectModal = null
-            PlatformSessionRecovery.completeEmbeddedConnectModal = null
             PlatformSessionRecovery.onSilentVerifyPassed = null
             PlatformSessionRecovery.dismissStaleVerifyModalOnLongResume = null
         }
@@ -3419,10 +3372,6 @@ internal fun LinDoApp(
         if (closedUrl?.let(::webPagePurpose) == WebPagePurpose.LOGIN) {
             LinDoDiagnosticLogger.info(DiagnosticCategory.AUTH, "WebLogin", "用户关闭了登录页")
         }
-        if (closedUrl == "https://connect.linux.do/#lindo-connect-verify") {
-            finishConnectModalWaiters(null)
-            return
-        }
         if (closedUrl != null && do_.linux.lindo.core.network.webPagePurpose(closedUrl) == do_.linux.lindo.core.network.WebPagePurpose.VERIFICATION) {
             do_.linux.lindo.core.network.NetworkPolicyEngine.recordUserDismissedVerify()
             PlatformSessionRecovery.verifyPillVisible = true
@@ -3441,7 +3390,7 @@ internal fun LinDoApp(
             return
         }
         if (wasEditingProfile) syncUserProfile()
-        if (wasLinuxDoPage) {
+        if (wasLinuxDoPage && !isConnectWebUrl(closedUrl.orEmpty())) {
             scope.launch {
                 LinuxDoRepository.prepareForManualRecovery()
                 siteVerificationRestoreVersion++
@@ -3572,7 +3521,7 @@ internal fun LinDoApp(
     var pendingExternalLink by remember { mutableStateOf<LinuxDoSiteRules.ExternalUrlAssessment?>(null) }
     var blockedExternalLinkNotice by remember { mutableStateOf<String?>(null) }
 
-    // 站内链接原生智能路由：点击帖子内的话题、标签、分类、用户名片或 Connect 链接时直接在 App 原生界面打开，避免跳转 WebView 触发 Cloudflare 验证
+    // 站内链接原生智能路由：点击帖子内的话题、标签、分类、用户名片链接时直接在 App 原生界面打开，避免跳转 WebView 触发 Cloudflare 验证
     fun openSmartUrl(rawUrl: String) {
         val rawTrimmed = rawUrl.trim()
         if (rawTrimmed.isEmpty()) return
@@ -3686,11 +3635,7 @@ internal fun LinDoApp(
                 return
             }
         }
-        if (Regex("""^https?://connect\.linux\.do/?$""", RegexOption.IGNORE_CASE).matches(trimmed)) {
-            if (isAuthorized) showConnectSheet = true else requestGuestLogin(GuestGateScenario.CONNECT)
-            return
-        }
-        if (Regex("""^https?://connect\.linux\.do(?:/.*)?$""", RegexOption.IGNORE_CASE).matches(trimmed)) {
+        if (isConnectWebUrl(trimmed)) {
             openWebPage(trimmed)
             return
         }
@@ -3889,8 +3834,7 @@ internal fun LinDoApp(
         showFollowSheet ||
         showAccountPreferencesSheet ||
         showDebugDiagnosticsSheet ||
-        showAboutSheet ||
-        showConnectSheet
+        showAboutSheet
     SideEffect {
         val canIntercept = hasOpenOverlay ||
             (mobileShowingDetail && !isWideLayout) ||
@@ -3988,10 +3932,6 @@ internal fun LinDoApp(
                 }
                 showAboutSheet -> {
                     showAboutSheet = false
-                    true
-                }
-                showConnectSheet -> {
-                    showConnectSheet = false
                     true
                 }
                 mobileShowingDetail && !isWideLayout -> {
@@ -4762,13 +4702,6 @@ internal fun LinDoApp(
                                             badgesCenterUsername = fullUserProfile?.username ?: currentUser?.username
                                             showBadgesCenterSheet = true
                                         },
-                                        onOpenConnectSheet = {
-                                            if (isAuthorized) {
-                                                showConnectSheet = true
-                                            } else {
-                                                requestGuestLogin(GuestGateScenario.CONNECT)
-                                            }
-                                        },
                                         onOpenAuthSheet = ::openAccountManagement,
                                         onGenerateQrLogin = { qrLoginSheetMode = QrLoginMode.GENERATE },
                                         onScanQrLogin = { qrLoginSheetMode = QrLoginMode.REDEEM },
@@ -5006,13 +4939,6 @@ internal fun LinDoApp(
                                                     badgesCenterUsername = fullUserProfile?.username ?: currentUser?.username
                                                     showBadgesCenterSheet = true
                                                 },
-                                                onOpenConnectSheet = {
-                                                    if (isAuthorized) {
-                                                        showConnectSheet = true
-                                                    } else {
-                                                        requestGuestLogin(GuestGateScenario.CONNECT)
-                                                    }
-                                                },
                                                 onOpenAuthSheet = ::openAccountManagement,
                                                 onGenerateQrLogin = { qrLoginSheetMode = QrLoginMode.GENERATE },
                                                 onScanQrLogin = { qrLoginSheetMode = QrLoginMode.REDEEM },
@@ -5197,23 +5123,6 @@ internal fun LinDoApp(
                             }
                         }
                     )
-                }
-
-                if (showConnectSheet) {
-                    if (isAuthorized) {
-                        ConnectTrustLevelSheet(
-                            onDismiss = { showConnectSheet = false },
-                            onOpenWebConnect = {
-                                showConnectSheet = false
-                                openWebPage("https://connect.linux.do/")
-                            }
-                        )
-                    } else {
-                        LaunchedEffect(Unit) {
-                            showConnectSheet = false
-                            requestGuestLogin(GuestGateScenario.CONNECT)
-                        }
-                    }
                 }
 
                 if (showEditProfileSheet) {
@@ -14063,7 +13972,7 @@ internal fun CommunityDiscoverScreen(
 
     val ecoPortalRows = remember {
         listOf(
-            DiscoverBoardEntry(LinDoFeedCopy.PORTAL_CONNECT_TITLE.text, LinDoFeedCopy.PORTAL_CONNECT_SUB.text, LinDoIcons.ShieldCheck, Color(0xFF3B82F6), "https://connect.linux.do/", requiresAuth = true),
+            DiscoverBoardEntry(LinDoFeedCopy.PORTAL_CONNECT_TITLE.text, LinDoFeedCopy.PORTAL_CONNECT_SUB.text, LinDoIcons.ShieldCheck, Color(0xFF3B82F6), CONNECT_WEB_URL, requiresAuth = true),
             DiscoverBoardEntry(LinDoFeedCopy.PORTAL_BADGES_TITLE.text, LinDoFeedCopy.PORTAL_BADGES_SUB.text, LinDoIcons.AwardBadge, Color(0xFFEAB308), "https://linux.do/badges"),
             DiscoverBoardEntry(LinDoFeedCopy.PORTAL_CREDIT_TITLE.text, LinDoFeedCopy.PORTAL_CREDIT_SUB.text, LinDoIcons.Coins, Color(0xFFF59E0B), "https://credit.linux.do/", requiresAuth = true),
             DiscoverBoardEntry(LinDoFeedCopy.PORTAL_CDK_TITLE.text, LinDoFeedCopy.PORTAL_CDK_SUB.text, LinDoIcons.Gift, Color(0xFFEC4899), "https://cdk.linux.do/", requiresAuth = true),
@@ -15460,7 +15369,6 @@ internal fun CommunityProfileScreen(
     onOpenDebugDiagnostics: () -> Unit = {},
     onInspectBadge: (GrantedBadge) -> Unit,
     onOpenBadgesCenter: () -> Unit = {},
-    onOpenConnectSheet: () -> Unit,
     onOpenAuthSheet: () -> Unit,
     onGenerateQrLogin: () -> Unit = {},
     onScanQrLogin: () -> Unit = {},
@@ -15842,7 +15750,7 @@ internal fun CommunityProfileScreen(
                         icon = LinDoIcons.Sparkles,
                         title = LinDoMessagesCopy.ROW_CONNECT_GROWTH.text,
                         onClick = {
-                            if (isAuthorized) onOpenConnectSheet()
+                            if (isAuthorized) onOpenWebUrl(CONNECT_WEB_URL)
                             else promptGuest(GuestGateScenario.CONNECT)
                         }
                     )
@@ -16867,593 +16775,6 @@ private fun CommunityBadgesSheet(
                     }
                 }
             }
-        }
-    }
-}
-
-/**
- * Connect 信任等级周期活跃度进度抽屉（原生环形图 + 进度条 + 举报配额槽位 + 6 个月合规状态卡 + 网页版逃生舱）
- */
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-internal fun ConnectTrustLevelSheet(
-    onDismiss: () -> Unit,
-    onOpenWebConnect: () -> Unit = {}
-) {
-    val palette = LocalPalette.current
-    val scope = rememberCoroutineScope()
-    val netRestoreVer = LocalLinDoNetworkRestoreVersion.current
-    var lastHandledNetRestoreVer by remember { mutableIntStateOf(netRestoreVer) }
-    val activeUsername = UserApiKeyAuthManager.currentUser?.username.orEmpty()
-    val initialCached = remember(activeUsername) {
-        do_.linux.lindo.core.connect.ConnectReportCache.get(activeUsername)
-    }
-    var report by remember(activeUsername) { mutableStateOf<ConnectTrustLevelReport?>(initialCached) }
-    var isLoading by remember(activeUsername) { mutableStateOf(initialCached == null) }
-    var isRefreshing by remember(activeUsername) { mutableStateOf(false) }
-    var showingCached by remember(activeUsername) { mutableStateOf(initialCached != null) }
-    suspend fun refresh(openWebsite: Boolean = false) {
-        if (isRefreshing) return
-        isRefreshing = true
-        if (report == null) isLoading = true
-        try {
-            val previous = do_.linux.lindo.core.connect.ConnectReportCache.get(activeUsername)
-            val updated = LinuxDoRepository.fetchConnectTrustLevelReport(allowInteractiveEscalation = openWebsite)
-            report = updated
-            showingCached = previous != null && updated === previous
-        } catch (cancelled: kotlinx.coroutines.CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            showingCached = report?.isLiveConnectData == true
-        } finally {
-            isLoading = false
-            isRefreshing = false
-        }
-    }
-    LaunchedEffect(activeUsername) { refresh() }
-    LaunchedEffect(netRestoreVer) {
-        if (netRestoreVer > 0 && netRestoreVer != lastHandledNetRestoreVer) {
-            lastHandledNetRestoreVer = netRestoreVer
-            if (report?.isLiveConnectData != true) refresh()
-        }
-    }
-
-    val metGreen = if (palette.isDark) Color(0xFF34D399) else Color(0xFF16A34A)
-    val unmetAmber = if (palette.isDark) Color(0xFFFBBF24) else Color(0xFFD97706)
-    val dangerRed = Color(0xFFEF4444)
-
-    LinDoFullScreenPage(onBack = onDismiss, containerColor = palette.canvas) {
-        LinDoPageTopBar(
-            title = "Connect",
-            onBack = onDismiss,
-            trailingContent = {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .testTag("connect_open_web_btn")
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(palette.subtleSurface)
-                            .border(0.6.dp, palette.hairline, RoundedCornerShape(999.dp))
-                            .pointerHoverIcon(PointerIcon.Hand)
-                            .clickable(enabled = UserApiKeyAuthManager.webViewConnectHtmlFetcher == null || !isRefreshing) {
-                                if (UserApiKeyAuthManager.webViewConnectHtmlFetcher != null) scope.launch { refresh(openWebsite = true) }
-                                else onOpenWebConnect()
-                            }
-                            .padding(horizontal = 10.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Icon(
-                            imageVector = LinDoIcons.ExternalLink,
-                            contentDescription = null,
-                            modifier = Modifier.size(13.dp),
-                            tint = palette.inkSecondary
-                        )
-                        Text(
-                            text = if (UserApiKeyAuthManager.webViewConnectHtmlFetcher != null) "网页同步" else "网页版 Connect",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = palette.inkPrimary
-                        )
-                    }
-                    IconButton(
-                        enabled = !isLoading && !isRefreshing,
-                        onClick = { scope.launch { refresh() } }
-                    ) {
-                        Icon(
-                            imageVector = LinDoIcons.Refresh,
-                            contentDescription = LinDoCommonCopy.REFRESH.text,
-                            modifier = Modifier.size(18.dp),
-                            tint = palette.inkSecondary
-                        )
-                    }
-                }
-            }
-        )
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
-        ) {
-            val current = report
-            if (isLoading && current == null) {
-                Box(
-                    modifier = Modifier.fillMaxWidth().padding(vertical = 48.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    LinDoLoadingIndicator(label = LinDoMessagesCopy.MASCOT_SYNCING_CONNECT.text)
-                }
-            } else if (!isLoading && current?.metrics.isNullOrEmpty()) {
-                LinDoStatePanel(
-                    LinDoMascotState.NetworkError,
-                    detail = if (UserApiKeyAuthManager.webViewConnectHtmlFetcher != null) "尚未取得 Connect 报告。若需登录或授权，请点右上角「网页同步」。"
-                        else LinDoMessagesCopy.CONNECT_STATS_UNAVAILABLE.text,
-                    onRetry = { scope.launch { refresh() } }
-                )
-            } else if (current != null) {
-                if (showingCached) Text("显示上次同步的 Connect 报告", fontSize = 12.sp, color = palette.inkSecondary)
-                // 顶部摘要头卡
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(palette.cardSurface)
-                        .border(0.6.dp, palette.hairline, RoundedCornerShape(16.dp))
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Text(
-                            text = current.title,
-                            fontSize = 16.5.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = palette.inkPrimary,
-                            modifier = Modifier.weight(1f)
-                        )
-                        val badgeTint = when {
-                            !current.isLiveConnectData -> palette.activeChipText
-                            current.isQualified -> metGreen
-                            else -> unmetAmber
-                        }
-                        Row(
-                            modifier = Modifier
-                                .testTag("connect_status_badge")
-                                .clip(RoundedCornerShape(999.dp))
-                                .background(badgeTint.copy(alpha = if (palette.isDark) 0.18f else 0.11f))
-                                .border(0.6.dp, badgeTint.copy(alpha = 0.35f), RoundedCornerShape(999.dp))
-                                .padding(horizontal = 9.dp, vertical = 3.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            if (current.isLiveConnectData && current.isQualified) {
-                                Icon(
-                                    imageVector = LinDoIcons.Check,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(11.dp),
-                                    tint = badgeTint
-                                )
-                            }
-                            Text(
-                                text = current.statusBadgeText,
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = badgeTint
-                            )
-                        }
-                    }
-                    Text(
-                        text = current.subtitle,
-                        fontSize = 12.2.sp,
-                        lineHeight = 18.sp,
-                        color = palette.inkSecondary
-                    )
-                }
-
-                val rings = remember(current.metrics) { current.metrics.filter { it.kind == ConnectMetricKind.RING } }
-                val bars = remember(current.metrics) { current.metrics.filter { it.kind == ConnectMetricKind.BAR } }
-                val quotas = remember(current.metrics) { current.metrics.filter { it.kind == ConnectMetricKind.QUOTA } }
-                val effectiveStatuses = remember(current.metrics) { current.metrics.filter { it.kind == ConnectMetricKind.STATUS } }
-                val isStructuredLive = current.isLiveConnectData &&
-                    (rings.isNotEmpty() || bars.isNotEmpty() || quotas.isNotEmpty() || effectiveStatuses.isNotEmpty())
-
-                if (isStructuredLive) {
-                    // 1. 活跃程度（环形进度图）
-                    if (rings.isNotEmpty()) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(16.dp))
-                                .background(palette.cardSurface)
-                                .border(0.6.dp, palette.hairline, RoundedCornerShape(16.dp))
-                                .padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            Text(
-                                text = "活跃程度",
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = palette.inkSecondary
-                            )
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                rings.forEach { ring ->
-                                    val arcColor = if (ring.isMet) metGreen else unmetAmber
-                                    val trackColor = palette.subtleSurface
-                                    Column(
-                                        modifier = Modifier.weight(1f),
-                                        horizontalAlignment = Alignment.CenterHorizontally,
-                                        verticalArrangement = Arrangement.spacedBy(7.dp)
-                                    ) {
-                                        Box(
-                                            modifier = Modifier.size(84.dp),
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            Canvas(modifier = Modifier.fillMaxSize()) {
-                                                val strokePx = 6.5.dp.toPx()
-                                                val inset = strokePx / 2f
-                                                val arcSize = Size(size.width - strokePx, size.height - strokePx)
-                                                val topLeft = Offset(inset, inset)
-                                                drawArc(
-                                                    color = trackColor,
-                                                    startAngle = 0f,
-                                                    sweepAngle = 360f,
-                                                    useCenter = false,
-                                                    topLeft = topLeft,
-                                                    size = arcSize,
-                                                    style = Stroke(width = strokePx, cap = StrokeCap.Round)
-                                                )
-                                                drawArc(
-                                                    color = arcColor,
-                                                    startAngle = -90f,
-                                                    sweepAngle = 360f * ring.progress.coerceIn(0f, 1f),
-                                                    useCenter = false,
-                                                    topLeft = topLeft,
-                                                    size = arcSize,
-                                                    style = Stroke(width = strokePx, cap = StrokeCap.Round)
-                                                )
-                                            }
-                                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                                Text(
-                                                    text = ring.displayCurrent,
-                                                    fontSize = 14.5.sp,
-                                                    fontWeight = FontWeight.Bold,
-                                                    color = palette.inkPrimary,
-                                                    maxLines = 1
-                                                )
-                                                Text(
-                                                    text = "/ ${ring.displayTarget}",
-                                                    fontSize = 10.5.sp,
-                                                    color = palette.inkTertiary,
-                                                    maxLines = 1
-                                                )
-                                            }
-                                        }
-                                        Text(
-                                            text = ring.label,
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.Medium,
-                                            color = palette.inkPrimary,
-                                            textAlign = TextAlign.Center,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // 2. 互动参与（水平进度条）
-                    if (bars.isNotEmpty()) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(16.dp))
-                                .background(palette.cardSurface)
-                                .border(0.6.dp, palette.hairline, RoundedCornerShape(16.dp))
-                                .padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            Text(
-                                text = "互动参与",
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = palette.inkSecondary
-                            )
-                            bars.forEach { bar ->
-                                val barTint = if (bar.isMet) metGreen else unmetAmber
-                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Text(
-                                            text = bar.label,
-                                            modifier = Modifier.weight(1f),
-                                            fontSize = 13.sp,
-                                            color = palette.inkPrimary
-                                        )
-                                        Text(
-                                            text = "${bar.displayCurrent} / ${bar.displayTarget}",
-                                            fontSize = 12.2.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = barTint
-                                        )
-                                    }
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .height(6.dp)
-                                            .clip(RoundedCornerShape(999.dp))
-                                            .background(palette.subtleSurface)
-                                    ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .fillMaxWidth(bar.progress.coerceIn(0f, 1f))
-                                                .height(6.dp)
-                                                .clip(RoundedCornerShape(999.dp))
-                                                .background(barTint)
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // 3. 合规记录（举报配额槽位 + 6 个月禁言/封禁状态卡）
-                    if (quotas.isNotEmpty() || effectiveStatuses.isNotEmpty()) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(16.dp))
-                                .background(palette.cardSurface)
-                                .border(0.6.dp, palette.hairline, RoundedCornerShape(16.dp))
-                                .padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            Text(
-                                text = "合规记录",
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = palette.inkSecondary
-                            )
-                            quotas.chunked(2).forEach { rowItems ->
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                                ) {
-                                    rowItems.forEach { q ->
-                                        val quotaTint = if (q.isMet) metGreen else dangerRed
-                                        val totalSlots = q.targetValue.coerceIn(1, 10)
-                                        val filledSlots = q.currentValue.coerceIn(0, totalSlots)
-                                        Column(
-                                            modifier = Modifier
-                                                .weight(1f)
-                                                .clip(RoundedCornerShape(12.dp))
-                                                .background(palette.subtleSurface)
-                                                .border(0.6.dp, palette.hairline, RoundedCornerShape(12.dp))
-                                                .padding(12.dp),
-                                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                                        ) {
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                verticalAlignment = Alignment.CenterVertically
-                                            ) {
-                                                Text(
-                                                    text = q.label,
-                                                    modifier = Modifier.weight(1f),
-                                                    fontSize = 12.2.sp,
-                                                    fontWeight = FontWeight.Medium,
-                                                    color = palette.inkPrimary,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
-                                                )
-                                                Text(
-                                                    text = "${q.displayCurrent} / ${q.displayTarget}",
-                                                    fontSize = 11.8.sp,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                    color = quotaTint
-                                                )
-                                            }
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                            ) {
-                                                repeat(totalSlots) { idx ->
-                                                    val isUsed = idx < filledSlots
-                                                    Box(
-                                                        modifier = Modifier
-                                                            .weight(1f)
-                                                            .height(5.dp)
-                                                            .clip(RoundedCornerShape(999.dp))
-                                                            .background(
-                                                                when {
-                                                                    !isUsed -> palette.hairline
-                                                                    q.isMet -> unmetAmber
-                                                                    else -> dangerRed
-                                                                }
-                                                            )
-                                                    )
-                                                }
-                                            }
-                                        }
-                                    }
-                                    if (rowItems.size == 1) Spacer(Modifier.weight(1f))
-                                }
-                            }
-                            effectiveStatuses.chunked(2).forEach { rowItems ->
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                                ) {
-                                    rowItems.forEach { st ->
-                                        val statusTint = if (st.isMet) metGreen else dangerRed
-                                        Row(
-                                            modifier = Modifier
-                                                .weight(1f)
-                                                .testTag("connect_compliance_card_${st.label}")
-                                                .clip(RoundedCornerShape(12.dp))
-                                                .background(palette.subtleSurface)
-                                                .border(0.6.dp, statusTint.copy(alpha = 0.28f), RoundedCornerShape(12.dp))
-                                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                        ) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(26.dp)
-                                                    .clip(CircleShape)
-                                                    .background(statusTint.copy(alpha = 0.14f)),
-                                                contentAlignment = Alignment.Center
-                                            ) {
-                                                Icon(
-                                                    imageVector = if (st.isMet) LinDoIcons.Check else LinDoIcons.AlertTriangle,
-                                                    contentDescription = null,
-                                                    modifier = Modifier.size(14.dp),
-                                                    tint = statusTint
-                                                )
-                                            }
-                                            Column(Modifier.weight(1f)) {
-                                                Text(
-                                                    text = st.label,
-                                                    fontSize = 12.5.sp,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                    color = palette.inkPrimary,
-                                                    maxLines = 1
-                                                )
-                                                Text(
-                                                    text = st.sublabel ?: "过去 6 个月",
-                                                    fontSize = 10.5.sp,
-                                                    color = palette.inkTertiary,
-                                                    maxLines = 1
-                                                )
-                                            }
-                                            Text(
-                                                text = st.displayCurrent,
-                                                fontSize = 14.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                color = statusTint
-                                            )
-                                        }
-                                    }
-                                    if (rowItems.size == 1) Spacer(Modifier.weight(1f))
-                                }
-                            }
-                        }
-                    }
-
-                    // 页脚说明与结论
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 4.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Text(
-                            text = "以上“话题”指主贴，“帖子”指传统意义的回复。",
-                            fontSize = 11.2.sp,
-                            color = palette.inkTertiary
-                        )
-                        current.footerSummary?.takeIf { it.isNotBlank() }?.let { summaryLine ->
-                            Text(
-                                text = summaryLine,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = if (current.isQualified) metGreen else unmetAmber
-                            )
-                        }
-                        Text(
-                            text = LinDoMessagesCopy.CONNECT_SOURCE_LIVE.format(current.timePeriodDays),
-                            fontSize = 11.sp,
-                            lineHeight = 17.sp,
-                            color = palette.inkTertiary
-                        )
-                    }
-                } else {
-                    // 累计档案统计兜底视图（/summary.json）
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(16.dp))
-                            .background(palette.cardSurface)
-                            .border(0.6.dp, palette.hairline, RoundedCornerShape(16.dp))
-                            .padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        current.metrics.chunked(2).forEach { pair ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                pair.forEach { stat ->
-                                    Column(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .clip(RoundedCornerShape(12.dp))
-                                            .background(palette.subtleSurface)
-                                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                                    ) {
-                                        Text(
-                                            text = stat.label,
-                                            fontSize = 11.5.sp,
-                                            color = palette.inkSecondary,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        Text(
-                                            text = stat.displayCurrent,
-                                            fontSize = 16.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            color = palette.inkPrimary,
-                                            maxLines = 1
-                                        )
-                                    }
-                                }
-                                if (pair.size == 1) Spacer(Modifier.weight(1f))
-                            }
-                        }
-                    }
-                    Text(
-                        text = LinDoMessagesCopy.CONNECT_SOURCE_PROFILE_FALLBACK.text,
-                        fontSize = 11.5.sp,
-                        lineHeight = 18.sp,
-                        color = palette.inkSecondary,
-                        modifier = Modifier.padding(horizontal = 4.dp)
-                    )
-                    OutlinedButton(
-                        onClick = onOpenWebConnect,
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(0.8.dp, palette.hairline)
-                    ) {
-                        Icon(
-                            imageVector = LinDoIcons.ExternalLink,
-                            contentDescription = null,
-                            modifier = Modifier.size(15.dp),
-                            tint = palette.inkPrimary
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            text = "打开网页版 Connect 查看完整 100 天数据",
-                            fontSize = 13.sp,
-                            color = palette.inkPrimary
-                        )
-                    }
-                }
-            }
-            Spacer(Modifier.height(24.dp))
         }
     }
 }

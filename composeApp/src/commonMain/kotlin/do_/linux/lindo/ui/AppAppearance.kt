@@ -47,9 +47,6 @@ object PlatformSessionRecovery {
     var onExpandVerifyPill: (() -> Unit)? = null
     /** Register a waiter on the visible dialog. Its owner detaches on timeout or cancellation. */
     var openEmbeddedVerifyModal: (((VerificationDialogResult) -> Unit) -> (() -> Unit))? = null
-    /** Opens `https://connect.linux.do/` directly in the built-in web modal without touching `linux.do` `cf_clearance`, resolving with extracted HTML or `null` on dismiss. */
-    var openEmbeddedConnectModal: (((String?) -> Unit) -> (() -> Unit))? = null
-    var completeEmbeddedConnectModal: ((String?) -> Unit)? = null
     /** 平台静默过盾成功：UI 自动重试当前因站点验证失败的视图。 */
     var onSilentVerifyPassed: (() -> Unit)? = null
     /** 长时间后台切回前台（>=60s）时，自动收起休眠前遗留的旧网络验证弹窗，避免拿着旧网络状态连续卡盾。 */

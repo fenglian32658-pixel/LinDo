@@ -190,38 +190,6 @@ class Wave1ParityUiRegressionTest {
         }
 
     @Test
-    fun p1_12_connectTrustLevelSheetRendersNativeStructuredLayoutAndWebEscapeHatch() =
-        runDesktopComposeUiTest(width = 430, height = 900) {
-            UserApiKeyAuthManager.requireBrowserTransportOnly = true
-            UserApiKeyAuthManager.recordWebSessionLogin("alice", "Alice", "", trustLevel = 3, userId = 10)
-            val html = javaClass.getResource("/connect-current-layout.html")!!.readText()
-            UserApiKeyAuthManager.webViewHttpExecutor = { url, _, _, _ ->
-                if (url.contains("connect.linux.do")) 200 to html else 404 to "{}"
-            }
-
-            var webEscapeOpened = false
-            setContent {
-                TestTheme {
-                    ConnectTrustLevelSheet(
-                        onDismiss = {},
-                        onOpenWebConnect = { webEscapeOpened = true }
-                    )
-                }
-            }
-
-            waitForText("活跃程度")
-            edt {
-                onNodeWithText("活跃程度").assertIsDisplayed()
-                onNodeWithText("互动参与").assertIsDisplayed()
-                onNodeWithText("合规记录").assertIsDisplayed()
-                onNodeWithTag("connect_compliance_card_被禁言").assertDoesNotExist()
-                onNodeWithTag("connect_compliance_card_被封禁").assertDoesNotExist()
-                onNodeWithTag("connect_open_web_btn").assertIsDisplayed().performClick()
-            }
-            assertTrue(webEscapeOpened, "Clicking 网页版 Connect must trigger Web escape hatch")
-        }
-
-    @Test
     fun p1_14_pmParticipantsInviteRemoveAndArchiveActionsWork() =
         runDesktopComposeUiTest(width = 430, height = 860) {
             val apiCalls = CopyOnWriteArrayList<Triple<String, String, Map<String, String>?>>()

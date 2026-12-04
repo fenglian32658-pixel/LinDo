@@ -399,15 +399,6 @@ async fn open_in_app_forum_panel(
 }
 
 #[tauri::command]
-async fn fetch_connect_page_html(
-    app: AppHandle,
-    engine: State<'_, Arc<BridgeEngine>>,
-    is_dark: Option<bool>,
-) -> Result<String, String> {
-    engine.fetch_connect_html(&app, is_dark.unwrap_or(true)).await
-}
-
-#[tauri::command]
 async fn save_preferences(
     app: AppHandle,
     engine: State<'_, Arc<BridgeEngine>>,
@@ -1688,7 +1679,6 @@ pub fn run() {
             import_manual_credential,
             generate_qr_login,
             open_in_app_forum_panel,
-            fetch_connect_page_html,
             save_preferences,
             record_read_floor,
             clear_read_history,

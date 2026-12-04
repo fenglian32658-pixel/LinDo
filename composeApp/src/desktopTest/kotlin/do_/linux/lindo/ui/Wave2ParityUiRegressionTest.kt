@@ -973,7 +973,8 @@ class Wave2ParityUiRegressionTest {
                         onToggleAnimations = {}, onOpenNotifications = {}, onOpenActivities = { actions += "活动" },
                         onOpenBookmarks = { actions += "收藏" }, onOpenReadHistory = { actions += "历史" },
                         onOpenCloudDrafts = { actions += "草稿" }, onOpenPrivateMessages = {},
-                        onInspectBadge = {}, onOpenConnectSheet = {}, onOpenAuthSheet = {},
+                        onInspectBadge = {}, onOpenAuthSheet = {},
+                        onOpenWebUrl = { actions += it },
                         onOpenDebugDiagnostics = { actions += "日志" }, onOpenAboutSheet = { actions += "关于" },
                         onRequestLogin = {}, onLogout = {}
                     )
@@ -991,6 +992,9 @@ class Wave2ParityUiRegressionTest {
                 shortcuts.forEach { onNodeWithText(it).performClick() }
                 assertEquals(shortcuts, actions)
                 val list = onAllNodes(hasScrollToNodeAction()).onFirst()
+                list.performScrollToNode(hasText("Connect 保级与成长"))
+                onNodeWithText("Connect 保级与成长").performClick()
+                assertEquals("https://connect.linux.do/", actions.last())
                 list.performScrollToNode(hasText("账号管理"))
                 onNodeWithText("账号与偏好设置").assertDoesNotExist()
                 val support = listOf("问题与建议反馈", "诊断与崩溃日志", "检查更新", "关于 Lindo")
@@ -1072,7 +1076,6 @@ class Wave2ParityUiRegressionTest {
                             onOpenBookmarks = {},
                             onOpenPrivateMessages = {},
                             onInspectBadge = {},
-                            onOpenConnectSheet = {},
                             onOpenAuthSheet = {},
                             onOpenWebUrl = { profileOpenedUrls.add(it) },
                             onRequestLogin = {},

@@ -1419,6 +1419,21 @@ __attribute__((visibility("default"))) void lindo_bridge_command(long long reque
             unlockAllAppWebViews();
             installNetworkPathMonitorOnce();
             sendReply(callback, request, @{}, nil);
+        } else if ([method isEqualToString:@"resetAccountBrowser"]) {
+            [gBrowser.web stopLoading];
+            [gBrowser.window close];
+            gBrowser = nil;
+            [store getAllCookies:^(NSArray<NSHTTPCookie *> *cookies) {
+                dispatch_group_t removed = dispatch_group_create();
+                for (NSHTTPCookie *cookie in cookies) {
+                    NSString *domain = cookie.domain.lowercaseString;
+                    if ([domain isEqualToString:@"connect.linux.do"] || [domain isEqualToString:@".connect.linux.do"]) {
+                        dispatch_group_enter(removed);
+                        [store deleteCookie:cookie completionHandler:^{ dispatch_group_leave(removed); }];
+                    }
+                }
+                dispatch_group_notify(removed, dispatch_get_main_queue(), ^{ sendReply(callback, request, @{}, nil); });
+            }];
         } else if ([method isEqualToString:@"openBrowser"]) {
             NSURL *url = [NSURL URLWithString:p[@"url"] ?: @""];
             BOOL valid = [url.scheme isEqualToString:@"https"] && isForumHost(url.host);

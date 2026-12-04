@@ -368,6 +368,12 @@ pub async fn native_call(
             purge_storage_auth_js(&wv);
             Ok(json!({}))
         }
+        "resetAccountBrowser" => {
+            crate::bridge::reset_account_browser(
+                app.get_webview_window(BROWSER_WINDOW_LABEL),
+                ensure_bridge_window(&app)?,
+            ).await
+        }
         "openBrowser" => {
             let raw_url = params.get("url").and_then(|v| v.as_str()).unwrap_or("");
             let parsed: Url = raw_url

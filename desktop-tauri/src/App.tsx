@@ -87,7 +87,6 @@ import {
   AuthModal,
   BadgeDetailModal,
   ConfirmDialog,
-  ConnectTrustLevelModal,
   DesktopUpdateModal,
   DesktopUpdateNotice,
   DiscoverView,
@@ -285,7 +284,6 @@ export const App: React.FC = () => {
   msgTargetFloorRef.current = msgTargetFloor;
   const [inspectedUsername, setInspectedUsername] = useState<string | null>(null);
   const [inspectedBadge, setInspectedBadge] = useState<GrantedBadge | null>(null);
-  const [showConnectModal, setShowConnectModal] = useState(false);
   const [showSiteBadgesModal, setShowSiteBadgesModal] = useState(false);
   const [pmRefreshNonce, setPmRefreshNonce] = useState(0);
   const [lightboxState, setLightboxState] = useState<{
@@ -316,7 +314,7 @@ export const App: React.FC = () => {
     (isAuthorized || isGuestMode) && !composerReq && !showAuthModal && !showQrLoginModal &&
       !guestPrompt && !authCompleting && !switchingBusy && !showLogoutConfirm &&
       !verifyActive && verification.stage !== "panel" && !globalNotice && !showGlobalSearch &&
-      !lightboxState && !inspectedBadge && !inspectedUsername && !showConnectModal && !showSiteBadgesModal,
+      !lightboxState && !inspectedBadge && !inspectedUsername && !showSiteBadgesModal,
     setGlobalNotice
   );
   const updateInfo = update.info;
@@ -1226,13 +1224,15 @@ export const App: React.FC = () => {
         navigateTopicLinkInReader(internalTopic.topicId, internalTopic.postNumber);
         return;
       }
-      if (/^https?:\/\/connect\.linux\.do\/?$/i.test(trimmed) && currentUser) {
-        setShowConnectModal(true);
-      } else {
-        openInAppForumPanel(trimmed, isDark).catch(() => openUrl(trimmed));
-      }
+      openInAppForumPanel(trimmed, isDark).catch(() => {
+        if (/^https?:\/\/connect\.linux\.do(?:[/?#]|$)/i.test(trimmed)) {
+          setGlobalNotice("暂时无法打开 Connect，请稍后再试");
+        } else {
+          void openUrl(trimmed);
+        }
+      });
     },
-    [navigateTopicLinkInReader, currentUser, isDark]
+    [navigateTopicLinkInReader, isDark]
   );
 
   const handleDecrementUnread = useCallback(() => {
@@ -2317,10 +2317,8 @@ export const App: React.FC = () => {
                     requestGuestLogin(gTitle, gSub);
                   } else if (/^https?:\/\/linux\.do\/badges\/?$/i.test(url.trim())) {
                     setShowSiteBadgesModal(true);
-                  } else if (/^https?:\/\/connect\.linux\.do\/?$/i.test(url.trim()) && currentUser) {
-                    setShowConnectModal(true);
                   } else if (url.includes("linux.do")) {
-                    openInAppForumPanel(url, isDark).catch(() => openUrl(url));
+                    handleOpenInAppUrl(url);
                   } else {
                     openUrl(url);
                   }
@@ -2350,13 +2348,7 @@ export const App: React.FC = () => {
                   setShowQrLoginModal(true);
                 }}
                 onRequestGuestLogin={requestGuestLogin}
-                onOpenInAppUrl={(url) => {
-                  if (/^https?:\/\/connect\.linux\.do\/?$/i.test(url.trim()) && currentUser) {
-                    setShowConnectModal(true);
-                  } else {
-                    openInAppForumPanel(url, isDark).catch(() => openUrl(url));
-                  }
-                }}
+                onOpenInAppUrl={handleOpenInAppUrl}
                 onRequestLogout={() => setShowLogoutConfirm(true)}
                 onOpenTopicById={(tid, title, floor) => {
                   openTopicById(tid, title, floor, true);
@@ -3065,20 +3057,6 @@ export const App: React.FC = () => {
           currentUser={currentUser}
           onProfileUpdated={() => syncFromRustState()}
           onClose={() => setInspectedBadge(null)}
-        />
-      )}
-
-      {/* 原生 Connect 保级与成长面板 */}
-      {showConnectModal && currentUser && (
-        <ConnectTrustLevelModal
-          username={currentUser.username}
-          isDark={isDark}
-          onOpenWebConnect={() => {
-            openInAppForumPanel("https://connect.linux.do/", isDark).catch(() =>
-              openUrl("https://connect.linux.do/")
-            );
-          }}
-          onClose={() => setShowConnectModal(false)}
         />
       )}
 
