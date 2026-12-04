@@ -8,6 +8,14 @@ export type Release = {
 export const CHANGELOG: Release[] = [
   {
     date: "2026-12-04",
+    version: "v1.1.34",
+    items: [
+      "Android 打开私信里的 ZIP 后，可点「保存附件」选择保存位置。下载失败时会显示原因，并可在浏览器中打开链接。",
+      "macOS 会将私信里的归档保存到「下载」，完成后在 Finder 中选中文件。之前打开过的 Connect 窗口不会因下载而弹出。",
+    ],
+  },
+  {
+    date: "2026-12-04",
     version: "v1.1.33",
     items: [
       "桌面编辑器输入 @用户名 时，成员候选会在文字旁展开，可点击或用方向键和回车补全。",

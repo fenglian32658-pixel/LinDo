@@ -49,7 +49,7 @@ static void checkAccountBrowserReset(LindoBridgeHost *host, NSString *origin) {
     gBrowser = [LindoBrowseHost new];
     [gBrowser openUrl:[NSURL URLWithString:origin] dark:NO];
     NSWindow *oldWindow = gBrowser.window;
-    require(oldWindow.isVisible, @"Expected a visible browsing window");
+    waitFor(^BOOL{ return oldWindow.isVisible; });
     lindo_bridge_command(1, "{\"method\":\"resetAccountBrowser\"}", afterBrowserReset);
     waitFor(^BOOL{ return resetFinished; });
     require(gBrowser == nil && !oldWindow.isVisible, @"Previous account page survived a switch");

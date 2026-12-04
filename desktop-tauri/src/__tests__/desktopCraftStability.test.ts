@@ -319,6 +319,21 @@ describe("Desktop Native Craft & Zero-Layout-Jitter Stability", () => {
     expect(heartAfter?.className).toContain("w-[26px]");
   });
 
+  it("passes the archive link from a system PM to the signed-in site window", () => {
+    const props = readerProps();
+    const onOpenInAppUrl = vi.fn();
+    const detail = makeDetail(makePost());
+    detail.archetype = "private_message";
+    detail.posts[0] = makePost({
+      id: 2001, postNumber: 1, username: "system",
+      cookedHtml: '<p><a class="attachment" href="/uploads/short-url/example.zip">user_archive-example.zip</a> (208 KB)</p>',
+    });
+    const container = mountElement(React.createElement(TopicReaderPane, { ...props, detail, onOpenInAppUrl }));
+    act(() => container.querySelector<HTMLAnchorElement>('a[href$="example.zip"]')!.click());
+    expect(onOpenInAppUrl.mock.calls).toEqual([["https://linux.do/uploads/short-url/example.zip"]]);
+    expect(openUrlMock).not.toHaveBeenCalled();
+  });
+
   it("shows the toolbar title only after the whole headline scrolls away and resets expansion on return", () => {
     vi.spyOn(HTMLHeadingElement.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 14, 360, 66));
     const detail = makeDetail(makePost());

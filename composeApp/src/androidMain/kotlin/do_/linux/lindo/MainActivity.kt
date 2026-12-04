@@ -4595,12 +4595,13 @@ class MainActivity : ComponentActivity() {
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
-private fun AndroidWebLoginModal(
+internal fun AndroidWebLoginModal(
     initialUrl: String,
     onDismiss: (WebView?) -> Unit,
     onLoginSuccess: (WebView?) -> Unit,
     onLaunchFileChooser: ((ValueCallback<Array<Uri>>?, WebChromeClient.FileChooserParams?) -> Boolean)? = null,
-    verifyTopic: Long? = null
+    verifyTopic: Long? = null,
+    downloadClient: () -> okhttp3.OkHttpClient = { attachmentClient(MainActivity.currentWebViewCookieManager()::getCookie) }
 ) {
     val purpose = remember(initialUrl) { do_.linux.lindo.core.network.webPagePurpose(initialUrl) }
     val verifying = purpose == do_.linux.lindo.core.network.WebPagePurpose.VERIFICATION
@@ -4668,6 +4669,10 @@ private fun AndroidWebLoginModal(
                 loginRetry++
             }) { Text("重新确认登录") }
         }
+        val downloads = if (!verifying && !login) SiteAttachmentDownloadControl(downloadClient) {
+            // A direct attachment navigation leaves no document behind the save controls.
+            if (webViewRef?.copyBackForwardList()?.currentItem == null) closePage()
+        } else null
         AndroidView(modifier = Modifier.fillMaxSize(), factory = { context ->
             WebView(context).also { view ->
                 MainActivity.bindWebViewToActiveProfile(view)
@@ -4675,6 +4680,7 @@ private fun AndroidWebLoginModal(
                 view.settings.domStorageEnabled = true
                 view.settings.allowFileAccess = false
                 view.settings.allowContentAccess = false
+                if (downloads != null) view.setDownloadListener(downloads)
                 view.webChromeClient = object : WebChromeClient() {
                     override fun onShowFileChooser(v: WebView?, callback: ValueCallback<Array<Uri>>?, params: FileChooserParams?) =
                         onLaunchFileChooser?.invoke(callback, params) ?: false

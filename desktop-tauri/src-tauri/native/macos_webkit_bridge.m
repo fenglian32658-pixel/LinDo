@@ -1041,20 +1041,29 @@ static LindoBridgeHost *gHost = nil;
 }
 @end
 
-@interface LindoBrowseHost : NSObject <WKNavigationDelegate, WKUIDelegate, NSWindowDelegate>
+@interface LindoBrowseHost : NSObject <WKNavigationDelegate, WKUIDelegate, NSWindowDelegate, WKDownloadDelegate>
 @property WKWebView *web;
 @property LindoBrowseWindow *window;
 @property NSProgressIndicator *progress;
 @property NSTextField *titleLabel;
 @property NSButton *backBtn;
 @property NSButton *fwdBtn;
+@property WKNavigation *pendingOpen;
+@property NSMapTable<WKDownload *, NSURL *> *downloads API_AVAILABLE(macos(11.3));
+@property BOOL invalidated;
+- (void)invalidate;
 @end
 
 @implementation LindoBrowseHost
 - (instancetype)init {
+    return [self initWithDataStore:WKWebsiteDataStore.defaultDataStore];
+}
+- (instancetype)initWithDataStore:(WKWebsiteDataStore *)store {
     self = [super init];
     if (self) {
-        WKWebsiteDataStore *store = WKWebsiteDataStore.defaultDataStore;
+        if (@available(macOS 11.3, *)) {
+            _downloads = NSMapTable.strongToStrongObjectsMapTable;
+        }
         WKWebViewConfiguration *config = [WKWebViewConfiguration new];
         config.websiteDataStore = store;
         config.applicationNameForUserAgent = lindoSafariAppNameForUserAgent();
@@ -1174,7 +1183,11 @@ static LindoBridgeHost *gHost = nil;
         }
     }
     _titleLabel.stringValue = url.host ?: @"linux.do";
-    [_web loadRequest:[NSURLRequest requestWithURL:url]];
+    // Attachment responses never commit a document. Keep the previous page in the
+    // background until the requested navigation actually has a page to present.
+    _pendingOpen = [_web loadRequest:[NSURLRequest requestWithURL:url]];
+}
+- (void)presentPage {
     if (!_window.isVisible) {
         NSScreen *screen = NSScreen.mainScreen;
         if (screen) {
@@ -1200,7 +1213,14 @@ static LindoBridgeHost *gHost = nil;
     [_progress startAnimation:nil];
     [self syncNavState];
 }
+- (void)windowWillClose:(NSNotification *)notification {
+    _pendingOpen = nil;
+}
 - (void)webView:(WKWebView *)webView didCommitNavigation:(WKNavigation *)nav {
+    if (!_invalidated && nav == _pendingOpen) {
+        _pendingOpen = nil;
+        [self presentPage];
+    }
     [self syncNavState];
 }
 - (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)nav {
@@ -1213,7 +1233,136 @@ static LindoBridgeHost *gHost = nil;
 }
 - (void)webView:(WKWebView *)webView didFailProvisionalNavigation:(WKNavigation *)nav withError:(NSError *)error {
     [_progress stopAnimation:nil];
+    if (nav == _pendingOpen) {
+        _pendingOpen = nil;
+        BOOL cancelled = [error.domain isEqual:NSURLErrorDomain] && error.code == NSURLErrorCancelled;
+        BOOL handledByPolicy = error.code == 102 &&
+            ([error.domain isEqual:@"WebKitErrorDomain"] || [error.domain isEqual:WKErrorDomain]);
+        if (!cancelled && !handledByPolicy) [self reportError:@"链接未能打开" detail:error.localizedDescription];
+    }
     [self syncNavState];
+}
+- (void)reportError:(NSString *)title detail:(NSString *)detail {
+    if (_invalidated) return;
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = title;
+    alert.informativeText = detail ?: @"请稍后重试。";
+    [alert addButtonWithTitle:@"好"];
+    if (NSApp.keyWindow) [alert beginSheetModalForWindow:NSApp.keyWindow completionHandler:nil];
+    else [alert runModal];
+}
+- (NSURL *)downloadsDirectory {
+    return [NSFileManager.defaultManager URLsForDirectory:NSDownloadsDirectory inDomains:NSUserDomainMask].firstObject;
+}
+- (void)revealFile:(NSURL *)url {
+    [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[url]];
+}
+- (void)invalidate {
+    _invalidated = YES;
+    _pendingOpen = nil;
+    [_web stopLoading];
+    if (@available(macOS 11.3, *)) {
+        for (WKDownload *download in _downloads.keyEnumerator.allObjects) {
+            download.delegate = nil;
+            NSURL *stage = [_downloads objectForKey:download];
+            [download cancel:^(__unused NSData *resumeData) {
+                if (stage) [NSFileManager.defaultManager removeItemAtURL:stage.URLByDeletingLastPathComponent error:nil];
+            }];
+        }
+        [_downloads removeAllObjects];
+    }
+    [_window close];
+}
+- (void)webView:(WKWebView *)webView decidePolicyForNavigationResponse:(WKNavigationResponse *)nav
+    decisionHandler:(void (^)(WKNavigationResponsePolicy))decision {
+    NSHTTPURLResponse *http = [nav.response isKindOfClass:NSHTTPURLResponse.class] ? (id)nav.response : nil;
+    NSString *disposition = [[[[http valueForHTTPHeaderField:@"Content-Disposition"] componentsSeparatedByString:@";"] firstObject]
+        stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+    NSString *mime = nav.response.MIMEType.lowercaseString;
+    BOOL attachment = [disposition.lowercaseString isEqual:@"attachment"] || !nav.canShowMIMEType ||
+        [mime isEqual:@"application/zip"] || [mime isEqual:@"application/x-zip-compressed"] ||
+        [mime isEqual:@"application/octet-stream"];
+    if (!nav.isForMainFrame || !http || !attachment) {
+        decision(WKNavigationResponsePolicyAllow);
+        return;
+    }
+    if (_invalidated || http.statusCode < 200 || http.statusCode >= 300) {
+        decision(WKNavigationResponsePolicyCancel);
+        if (!_invalidated) [self reportError:@"文件未能下载" detail:[NSString stringWithFormat:@"站点返回 HTTP %ld。请检查链接是否仍然有效。", (long)http.statusCode]];
+        return;
+    }
+    if (@available(macOS 11.3, *)) {
+        decision(WKNavigationResponsePolicyDownload);
+    } else {
+        decision(WKNavigationResponsePolicyCancel);
+        NSAlert *alert = [NSAlert new];
+        alert.messageText = @"请使用默认浏览器下载文件";
+        alert.informativeText = @"当前 macOS 版本的内置网页窗口不支持附件下载。";
+        [alert addButtonWithTitle:@"在浏览器打开"];
+        [alert addButtonWithTitle:@"取消"];
+        if ([alert runModal] == NSAlertFirstButtonReturn) [NSWorkspace.sharedWorkspace openURL:http.URL];
+    }
+}
+- (void)webView:(WKWebView *)webView navigationResponse:(WKNavigationResponse *)response
+    didBecomeDownload:(WKDownload *)download API_AVAILABLE(macos(11.3)) {
+    if (_invalidated) { [download cancel:nil]; return; }
+    download.delegate = self;
+}
+- (void)download:(WKDownload *)download decideDestinationUsingResponse:(NSURLResponse *)response
+    suggestedFilename:(NSString *)suggestedFilename completionHandler:(void (^)(NSURL *))completion API_AVAILABLE(macos(11.3)) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSURL *dir = [self downloadsDirectory];
+    NSError *error = nil;
+    NSURL *temp = nil;
+    if (!_invalidated && dir && [fm createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:&error]) {
+        temp = [fm URLForDirectory:NSItemReplacementDirectory inDomain:NSUserDomainMask
+                 appropriateForURL:dir create:YES error:&error];
+    }
+    if (!temp) {
+        completion(nil);
+        [self reportError:@"无法准备下载目录" detail:error.localizedDescription];
+        return;
+    }
+    NSString *name = [[suggestedFilename.lastPathComponent componentsSeparatedByCharactersInSet:
+        [NSCharacterSet characterSetWithCharactersInString:@":\\/"]] componentsJoinedByString:@"_"];
+    name = [[name componentsSeparatedByCharactersInSet:NSCharacterSet.controlCharacterSet] componentsJoinedByString:@"_"];
+    if (!name.length || [name hasPrefix:@"."] || [name lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 240) name = @"download";
+    NSURL *stage = [temp URLByAppendingPathComponent:name isDirectory:NO];
+    [_downloads setObject:stage forKey:download];
+    completion(stage);
+}
+- (void)downloadDidFinish:(WKDownload *)download API_AVAILABLE(macos(11.3)) {
+    NSURL *stage = [_downloads objectForKey:download];
+    if (!stage) return;
+    [_downloads removeObjectForKey:download];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *original = stage.lastPathComponent;
+    NSURL *dir = [self downloadsDirectory];
+    NSError *error = nil;
+    for (NSUInteger copy = 0; ; copy++) {
+        NSString *name = original;
+        if (copy) {
+            name = [NSString stringWithFormat:@"%@ (%lu)", original.stringByDeletingPathExtension, (unsigned long)copy];
+            if (original.pathExtension.length) name = [name stringByAppendingPathExtension:original.pathExtension];
+        }
+        NSURL *dest = [dir URLByAppendingPathComponent:name isDirectory:NO];
+        if ([fm moveItemAtURL:stage toURL:dest error:&error]) {
+            [self revealFile:dest];
+            break;
+        }
+        if (![error.domain isEqual:NSCocoaErrorDomain] || error.code != NSFileWriteFileExistsError) {
+            [self reportError:@"文件未能保存" detail:error.localizedDescription];
+            break;
+        }
+    }
+    [fm removeItemAtURL:stage.URLByDeletingLastPathComponent error:nil];
+}
+- (void)download:(WKDownload *)download didFailWithError:(NSError *)error resumeData:(NSData *)resumeData API_AVAILABLE(macos(11.3)) {
+    NSURL *stage = [_downloads objectForKey:download];
+    [_downloads removeObjectForKey:download];
+    if (stage) [NSFileManager.defaultManager removeItemAtURL:stage.URLByDeletingLastPathComponent error:nil];
+    if (![error.domain isEqual:NSURLErrorDomain] || error.code != NSURLErrorCancelled)
+        [self reportError:@"下载未完成" detail:error.localizedDescription];
 }
 - (void)webView:(WKWebView *)webView decidePolicyForNavigationAction:(WKNavigationAction *)action decisionHandler:(void (^)(WKNavigationActionPolicy))decision {
     NSURL *url = action.request.URL;
@@ -1420,8 +1569,7 @@ __attribute__((visibility("default"))) void lindo_bridge_command(long long reque
             installNetworkPathMonitorOnce();
             sendReply(callback, request, @{}, nil);
         } else if ([method isEqualToString:@"resetAccountBrowser"]) {
-            [gBrowser.web stopLoading];
-            [gBrowser.window close];
+            [gBrowser invalidate];
             gBrowser = nil;
             [store getAllCookies:^(NSArray<NSHTTPCookie *> *cookies) {
                 dispatch_group_t removed = dispatch_group_create();
