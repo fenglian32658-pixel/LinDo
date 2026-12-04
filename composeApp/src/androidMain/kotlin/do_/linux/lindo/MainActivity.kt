@@ -62,6 +62,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Text
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -89,6 +90,7 @@ import do_.linux.lindo.core.network.CF_MITIGATED_CHALLENGE_PREFIX
 import do_.linux.lindo.core.network.CfClearanceAuthority
 import do_.linux.lindo.core.network.CookieSentinel
 import do_.linux.lindo.core.network.NetworkPolicyEngine
+import do_.linux.lindo.core.network.VerifyPresentation
 import do_.linux.lindo.core.network.WebPagePurpose
 import do_.linux.lindo.core.network.webPagePurpose
 import do_.linux.lindo.core.network.NetworkRecoveryPolicy
@@ -2671,6 +2673,14 @@ class MainActivity : ComponentActivity() {
         if (!launched) startActivity(Intent(Intent.ACTION_VIEW, targetUri))
     }
 
+    private fun canPresentSiteVerification(isReply: Boolean): Boolean {
+        if (!UserPresenceService.isForeground || !lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) return false
+        if (SavedAccounts.adding || UserApiKeyAuthManager.pendingOtpToken != null || PlatformSessionRecovery.forumConnection.stage != ForumConnectionStage.Idle) return false
+        if (!isReply && NetworkPolicyEngine.isUserActivelyTyping()) return false
+        val coordinator = NetworkPolicyEngine.verifyCoordinator
+        return !coordinator.isActive() && coordinator.recentPassRoundForReply() == null && !NetworkPolicyEngine.isProactiveVerifySnoozed()
+    }
+
     private suspend fun awaitEmbeddedVerificationModal(): VerificationDialogResult = withContext(Dispatchers.Main) {
         if (isFinishing || isDestroyed) return@withContext VerificationDialogResult.Unavailable
         val opener = do_.linux.lindo.ui.PlatformSessionRecovery.openEmbeddedVerifyModal
@@ -2684,28 +2694,30 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /**
-     * Android 统一前台交互过盾入口（`PlatformSessionRecovery.verifySession`）：
-     * - 若静默轮次已在跑，把该轮升舱并合流等待结果，杜绝重复开窗；
-     * - 否则以 `MANUAL` 绕过冷却单飞弹出内置验证窗并等待结果。
-     */
-    private suspend fun verifyInteractiveChallengeSession(allowFollowerRetry: Boolean = true): Boolean {
+    /** An explicit tap may reopen the site. A server-triggered prompt respects dismissal and cooldown. */
+    private suspend fun verifyInteractiveChallengeSession(
+        allowFollowerRetry: Boolean = true,
+        presentation: VerifyPresentation = VerifyPresentation.MANUAL
+    ): Boolean {
         if (isFinishing || isDestroyed) return false
         if (PlatformSessionRecovery.forumConnection.stage == ForumConnectionStage.Checking) return false
-        PlatformSessionRecovery.forumConnection.clearIfNotChecking()
-        do_.linux.lindo.core.network.NetworkPolicyEngine.clearUserDismissedVerify()
+        val manual = presentation == VerifyPresentation.MANUAL
+        if (manual) {
+            PlatformSessionRecovery.forumConnection.clearIfNotChecking()
+            NetworkPolicyEngine.clearUserDismissedVerify()
+        }
         val callerDeadline = kotlin.coroutines.coroutineContext[do_.linux.lindo.core.network.ActiveCallDeadlineContext]?.deadline
         val coordinator = do_.linux.lindo.core.network.NetworkPolicyEngine.verifyCoordinator
         val modalBeforeJoin = MainActivity.currentModalSessionNonceForTest()
-        coordinator.clearCooldownForManualVerify()
-        if (coordinator.isActive()) {
+        if (manual) coordinator.clearCooldownForManualVerify()
+        if (manual && coordinator.isActive()) {
             silentPanelRequested = true
         }
         callerDeadline?.pause()
         try {
             return when (
                 val decision = coordinator.joinOrStart(
-                    requested = do_.linux.lindo.core.network.VerifyPresentation.MANUAL,
+                    requested = presentation,
                     nowMs = System.currentTimeMillis()
                 )
             ) {
@@ -2714,7 +2726,7 @@ class MainActivity : ComponentActivity() {
                     if (followerPassed) {
                         awaitVerifyCompletionCookieSync()
                         true
-                    } else if (allowFollowerRetry && MainActivity.currentModalSessionNonceForTest() == modalBeforeJoin) {
+                    } else if (manual && allowFollowerRetry && MainActivity.currentModalSessionNonceForTest() == modalBeforeJoin) {
                         // 刚合流的后台静默轮次在升舱前已退出/失败且未曾打开交互面板：立即重新作为 MANUAL Leader 弹出面板，杜绝点击无反应！
                         verifyInteractiveChallengeSession(allowFollowerRetry = false)
                     } else {
@@ -2729,7 +2741,8 @@ class MainActivity : ComponentActivity() {
                     try {
                         val result = awaitEmbeddedVerificationModal()
                         passed = result == VerificationDialogResult.Passed
-                        abandoned = result == VerificationDialogResult.Expired || result == VerificationDialogResult.Dismissed ||
+                        abandoned = result == VerificationDialogResult.Unavailable || result == VerificationDialogResult.Expired ||
+                            result == VerificationDialogResult.Dismissed ||
                             PlatformSessionRecovery.forumConnection.stage != ForumConnectionStage.Idle
                     } catch (ce: CancellationException) {
                         abandoned = true
@@ -2749,7 +2762,7 @@ class MainActivity : ComponentActivity() {
                         coordinator.finishFlight(
                             round = decision.round,
                             passed = passed,
-                            finalPresentation = do_.linux.lindo.core.network.VerifyPresentation.MANUAL,
+                            finalPresentation = presentation,
                             abandoned = abandoned && !passed
                         )
                     }
@@ -3173,6 +3186,13 @@ class MainActivity : ComponentActivity() {
                 NetworkPolicyEngine.updateVerifyAttentionNeeded(true)
                 LinDoDiagnosticLogger.info(DiagnosticCategory.NETWORK, "SiteVerify",
                     "Site requested verification (method=$method, status=${bridgeResult?.first}, replay=false)")
+                if (page != null && bridgeResult?.first == 403 && bridgeResult.second.startsWith(CF_MITIGATED_CHALLENGE_PREFIX) &&
+                    canPresentSiteVerification(isReply)
+                ) {
+                    activityScope.launch(Dispatchers.Main.immediate) {
+                        verifyInteractiveChallengeSession(presentation = VerifyPresentation.BLOCKING)
+                    }
+                }
             }
         }
         return bridgeResult
@@ -4622,6 +4642,12 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+private enum class VerificationDocumentResult { Loaded, MissingEntry, Rejected }
+
+private const val SITE_VERIFICATION_ENTRY = "https://linux.do/challenge"
+private const val VERIFICATION_HELP_DELAY_MS = 12_000L
+private const val SHOW_HELP_AFTER_CHALLENGES = 3
+
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 internal fun AndroidWebLoginModal(
@@ -4635,15 +4661,25 @@ internal fun AndroidWebLoginModal(
     val purpose = remember(initialUrl) { webPagePurpose(initialUrl) }
     val verifying = purpose == WebPagePurpose.VERIFICATION
     val login = purpose == WebPagePurpose.LOGIN
-    val startUrl = remember(initialUrl) {
-        if (verifying) verifyPageUrl ?: "https://linux.do/" else initialUrl
-    }
-    var expanded by remember(initialUrl) { mutableStateOf(false) }
+    val startUrl = if (verifying) SITE_VERIFICATION_ENTRY else initialUrl
+    val forumUrl = remember(initialUrl) { verifyPageUrl ?: "https://linux.do/" }
+    var expanded by remember(initialUrl) { mutableStateOf(verifying) }
+    val context = LocalContext.current
+    var challengeResponses by remember(initialUrl) { androidx.compose.runtime.mutableIntStateOf(0) }
+    var attempt by remember(initialUrl) { androidx.compose.runtime.mutableIntStateOf(0) }
+    var slow by remember(initialUrl) { mutableStateOf(false) }
+    var widgetVisible by remember(initialUrl) { mutableStateOf(false) }
+    val showRecovery = slow || challengeResponses >= SHOW_HELP_AFTER_CHALLENGES
+    var browserUnavailable by remember(initialUrl) { mutableStateOf(false) }
     var sawChallenge by remember(initialUrl) { mutableStateOf(false) }
     var navigation by remember(initialUrl) { androidx.compose.runtime.mutableIntStateOf(0) }
-    var forumReady by remember(initialUrl) { mutableStateOf(false) }
+    // Pair the committed main document with its HTTP error, if any. Subresources never decide completion.
+    var finishedUrl by remember(initialUrl) { mutableStateOf<String?>(null) }
+    var documentResult by remember(initialUrl) { mutableStateOf(VerificationDocumentResult.Loaded) }
+    var openedForum by remember(initialUrl) { mutableStateOf(false) }
     var webViewRef by remember(initialUrl) { mutableStateOf<WebView?>(null) }
     var completed by remember(initialUrl) { mutableStateOf(false) }
+    var dismissed by remember(initialUrl) { mutableStateOf(false) }
     var host by remember(initialUrl) { mutableStateOf(Uri.parse(startUrl).host.orEmpty()) }
     var loginRetry by remember(initialUrl) { androidx.compose.runtime.mutableIntStateOf(0) }
     var canRetryLookup by remember(initialUrl) { mutableStateOf(false) }
@@ -4651,7 +4687,7 @@ internal fun AndroidWebLoginModal(
     val onClose by androidx.compose.runtime.rememberUpdatedState(onDismiss)
     val onSuccess by androidx.compose.runtime.rememberUpdatedState(onLoginSuccess)
     fun completeWithUserObject(u: JSONObject) {
-        if (completed) return
+        if (completed || dismissed) return
         val username = u.optString("username").trim()
         if (username.isBlank() || username == "linuxdo_user") return
         val userId = u.optInt("id", 0)
@@ -4686,23 +4722,32 @@ internal fun AndroidWebLoginModal(
 
 
     fun finishVerification() {
-        if (completed) return
+        if (completed || dismissed) return
         completed = true
         NetworkRecoveryPolicy.androidVerifying = false
         onSuccess(webViewRef)
     }
     fun closePage() {
+        if (completed || dismissed) return
+        dismissed = true
         if (verifying) NetworkRecoveryPolicy.androidVerifying = false
         onClose(webViewRef)
     }
     BackHandler { closePage() }
     if (verifying) DisposableEffect(initialUrl) {
         NetworkRecoveryPolicy.androidVerifying = true
-        LinDoDiagnosticLogger.info(DiagnosticCategory.NETWORK, "SiteVerify", "Visible verification page opened")
+        val webViewVersion = androidx.webkit.WebViewCompat.getCurrentWebViewPackage(context)?.versionName
+        LinDoDiagnosticLogger.info(DiagnosticCategory.NETWORK, "SiteVerify", "Visible verification page opened (webView=$webViewVersion)")
         onDispose {
             NetworkRecoveryPolicy.androidVerifying = false
             LinDoDiagnosticLogger.info(DiagnosticCategory.NETWORK, "SiteVerify",
                 "Visible verification page closed (forumReached=$completed, challengeObserved=$sawChallenge)")
+        }
+    }
+    LaunchedEffect(verifying, attempt) {
+        if (verifying) {
+            delay(VERIFICATION_HELP_DELAY_MS)
+            slow = true
         }
     }
     val page: @Composable () -> Unit = {
@@ -4713,10 +4758,38 @@ internal fun AndroidWebLoginModal(
                 if (verifying) androidx.compose.material3.TextButton(onClick = { expanded = !expanded }) {
                     Text(if (expanded) "收起" else "展开")
                 }
-                if (verifying && forumReady) androidx.compose.material3.TextButton(onClick = ::finishVerification) {
-                    Text("完成并返回")
+            }
+            if (verifying) {
+                val status = when {
+                    widgetVisible -> "请按页面提示完成验证"
+                    showRecovery -> "站点验证仍未完成"
+                    else -> "正在等待站点验证"
+                }
+                Text(status, Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
+                if (showRecovery) Row {
+                    androidx.compose.material3.TextButton(onClick = {
+                        slow = false
+                        attempt++
+                        challengeResponses = 0
+                        widgetVisible = false
+                        browserUnavailable = false
+                        finishedUrl = null
+                        openedForum = false
+                        LinDoDiagnosticLogger.info(DiagnosticCategory.NETWORK, "SiteVerify", "User reloaded the verification entry")
+                        webViewRef?.loadUrl(SITE_VERIFICATION_ENTRY)
+                    }) { Text("重新加载") }
+                    androidx.compose.material3.TextButton(onClick = {
+                        val opened = runCatching {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(forumUrl)).addCategory(Intent.CATEGORY_BROWSABLE))
+                        }.isSuccess
+                        if (opened) {
+                            LinDoDiagnosticLogger.info(DiagnosticCategory.NETWORK, "SiteVerify", "User continued on forum in external browser")
+                            closePage()
+                        } else browserUnavailable = true
+                    }) { Text("用浏览器打开") }
                 }
             }
+            if (browserUnavailable) Text("无法打开浏览器，可以在此页继续验证。", Modifier.padding(horizontal = 16.dp))
             loginHint?.let {
                 Text(it, Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
                 if (canRetryLookup) androidx.compose.material3.TextButton(onClick = {
@@ -4736,7 +4809,12 @@ internal fun AndroidWebLoginModal(
                     view.settings.domStorageEnabled = true
                     view.settings.allowFileAccess = false
                     view.settings.allowContentAccess = false
+                    fun configureVerificationCookies(url: Uri) {
+                        val forum = url.scheme == "https" && url.encodedAuthority == "linux.do"
+                        MainActivity.currentWebViewCookieManager().setAcceptThirdPartyCookies(view, forum)
+                    }
                     if (verifying) {
+                        configureVerificationCookies(Uri.parse(startUrl))
                         // WebView treats wrap_content height as a content-sized document. Give
                         // the page the actual viewport so viewport-height CSS can center its UI.
                         view.layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
@@ -4751,25 +4829,48 @@ internal fun AndroidWebLoginModal(
                             onLaunchFileChooser?.invoke(callback, params) ?: false
                     }
                     view.webViewClient = object : WebViewClient() {
-                        override fun shouldOverrideUrlLoading(v: WebView?, request: WebResourceRequest?): Boolean =
-                            request?.url?.scheme != "https"
+                        private var pendingMainError: Pair<String, VerificationDocumentResult>? = null
+                        override fun shouldOverrideUrlLoading(v: WebView?, request: WebResourceRequest?): Boolean {
+                            if (request?.url?.scheme != "https") return true
+                            if (verifying && request.isForMainFrame) configureVerificationCookies(request.url)
+                            return false
+                        }
                         override fun onPageStarted(v: WebView?, url: String?, icon: Bitmap?) {
-                            host = url?.let { Uri.parse(it).host }.orEmpty()
+                            val uri = url?.let(Uri::parse)
+                            host = uri?.host.orEmpty()
                             if (verifying) {
+                                uri?.let(::configureVerificationCookies)
                                 navigation++
-                                forumReady = false
+                                finishedUrl = null
+                                widgetVisible = false
                                 LinDoDiagnosticLogger.info(DiagnosticCategory.NETWORK, "SiteVerify",
                                     "Visible page navigation (page=$navigation, forumHost=${host == "linux.do"})")
                             }
                         }
+                        override fun onPageFinished(v: WebView, url: String) {
+                            if (!verifying || webViewRef !== v || v.url != url || finishedUrl == url) return
+                            documentResult = pendingMainError?.takeIf { it.first == url }?.second ?: VerificationDocumentResult.Loaded
+                            pendingMainError = null
+                            finishedUrl = url
+                        }
                         override fun onReceivedHttpError(v: WebView, request: WebResourceRequest, response: android.webkit.WebResourceResponse) {
-                            if (!verifying || !request.isForMainFrame || request.url.scheme != "https" || request.url.host != "linux.do") return
+                            if (!verifying || webViewRef !== v || !request.isForMainFrame || request.url.scheme != "https" || request.url.host != "linux.do") return
                             val challenged = response.responseHeaders.orEmpty().any { (name, value) ->
                                 name.equals("cf-mitigated", true) && value.equals("challenge", true)
                             }
+                            val url = request.url.toString()
+                            val result = if (!challenged && url == SITE_VERIFICATION_ENTRY && response.statusCode == 404)
+                                VerificationDocumentResult.MissingEntry else VerificationDocumentResult.Rejected
+                            pendingMainError = url to result
+                            if (url == finishedUrl) documentResult = result
+                            val ray = response.responseHeaders.orEmpty().entries.firstOrNull { it.key.equals("cf-ray", true) }?.value
+                                ?.takeIf { it.matches(Regex("[a-fA-F0-9]{12,24}(?:-[A-Za-z0-9]{2,8})?")) }
                             if (challenged) sawChallenge = true
+                            if (challenged && response.statusCode == 403) {
+                                challengeResponses++
+                            }
                             LinDoDiagnosticLogger.info(DiagnosticCategory.NETWORK, "SiteVerify",
-                                "Visible page HTTP error (status=${response.statusCode}, challenge=$challenged)")
+                                "Visible page HTTP error (status=${response.statusCode}, challenge=$challenged, responses=$challengeResponses, ray=${ray ?: "none"})")
                         }
                         override fun shouldInterceptRequest(v: WebView?, req: WebResourceRequest?): android.webkit.WebResourceResponse? =
                             req?.let { MainActivity.webViewTestInterceptor?.intercept(MainActivity.WebViewHostRole.INTERACTIVE_MODAL, it) }
@@ -4778,7 +4879,10 @@ internal fun AndroidWebLoginModal(
                     webViewRef = view
                     view.loadUrl(startUrl)
                 }
-            }, onRelease = { releaseNativeWebView(it) }, update = {})
+            }, onRelease = { view ->
+                if (webViewRef === view) webViewRef = null
+                releaseNativeWebView(view)
+            }, update = {})
         }
     }
     if (verifying) {
@@ -4791,12 +4895,12 @@ internal fun AndroidWebLoginModal(
         val forumDocument = asset("visible-forum-page.js")
         val loginProbe = if (login) asset("visible-login-session.js") else ""
         fun probeScript() = if (login) "($loginProbe)(" + JSONObject.quote(UUID.randomUUID().toString()) + ", $forumDocument)"
-            else "JSON.stringify(($forumDocument)(document, true))"
+            else "JSON.stringify({ ...($forumDocument)(document, true, true), href: location.href })"
         var script = probeScript()
         var handledRetry = loginRetry
         var identityReadySince = 0L
         var lastPageState = ""
-        while (!completed) {
+        while (!completed && !dismissed) {
             val result = CompletableDeferred<String?>()
             if (handledRetry != loginRetry) {
                 handledRetry = loginRetry
@@ -4805,6 +4909,7 @@ internal fun AndroidWebLoginModal(
             val observedNavigation = navigation
             view.evaluateJavascript(script) { result.complete(it) }
             val raw = withTimeoutOrNull(1500L) { result.await() }
+            if (dismissed || (verifying && view !== webViewRef)) return@LaunchedEffect
             if (verifying && observedNavigation != navigation) continue
             val obj = decodeJsStringResult(raw)?.let { runCatching { JSONObject(it) }.getOrNull() }
             if (login && obj != null) {
@@ -4830,20 +4935,33 @@ internal fun AndroidWebLoginModal(
                 } else identityReadySince = 0L
             }
             if (verifying) {
-                forumReady = obj?.optBoolean("forum") == true
+                widgetVisible = obj?.optBoolean("widgetVisible") == true
                 val pageState = when {
                     obj?.optBoolean("challenge") == true -> "challenge"
-                    forumReady -> "forum"
+                    obj?.optBoolean("forum") == true -> "forum"
                     else -> "waiting"
                 }
                 if (pageState == "challenge") sawChallenge = true
-                if (pageState != lastPageState) {
-                    lastPageState = pageState
+                val displayState = "$pageState, widgetVisible=$widgetVisible"
+                if (displayState != lastPageState) {
+                    lastPageState = displayState
                     LinDoDiagnosticLogger.info(DiagnosticCategory.NETWORK, "SiteVerify",
-                        "Visible page state (state=$pageState, viewportPx=${view.width}x${view.height})")
+                        "Visible page state (state=$displayState, viewportPx=${view.width}x${view.height})")
+                }
+                val href = obj?.optString("href")
+                if (href != null && href == finishedUrl && href == view.url && pageState != "challenge") {
+                    if (pageState == "forum" && documentResult == VerificationDocumentResult.Loaded) {
+                        finishVerification()
+                    } else if (href == SITE_VERIFICATION_ENTRY && documentResult == VerificationDocumentResult.MissingEntry && !openedForum) {
+                        // The entry can be absent at the origin. Show the original forum page in this window
+                        // and let that document confirm recovery. A 404 alone cannot confirm anything.
+                        openedForum = true
+                        finishedUrl = null
+                        LinDoDiagnosticLogger.info(DiagnosticCategory.NETWORK, "SiteVerify", "Entry returned 404; opening the forum page")
+                        view.loadUrl(forumUrl)
+                    }
                 }
             }
-            if (verifying && sawChallenge && forumReady) finishVerification()
             delay(250)
         }
     }

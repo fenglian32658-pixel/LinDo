@@ -1,13 +1,22 @@
-(function inspectForumDocument(doc, verificationPage = false) {
+(function inspectForumDocument(doc, verificationPage = false, measureWidget = false) {
     if (location.origin !== 'https://linux.do') return {};
-    if (doc.querySelector('#challenge-running, #challenge-stage, #challenge-form') ||
-        /^(Just a moment|请稍候|Attention Required!?|Security Check)(?:\.{3}|…|\s*\|\s*Cloudflare)?$/i.test((doc.title || '').trim()))
-        return {challenge:true};
-    if (doc === document && doc.readyState === 'loading') return {};
+    const interstitial = Boolean(doc.querySelector('#challenge-running, #challenge-stage, #challenge-form')) ||
+        /^(Just a moment|请稍候|Attention Required!?|Security Check)(?:\.{3}|…|\s*\|\s*Cloudflare)?$/i.test((doc.title || '').trim());
+    if (!interstitial && doc === document && doc.readyState === 'loading') return {};
     const el = doc.getElementById('data-preloaded');
     const forum = Boolean(el || doc.querySelector('[data-discourse-setup]'));
-    if (verificationPage && !forum && doc.querySelector('.cf-turnstile, iframe[src^="https://challenges.cloudflare.com/"]'))
-        return {challenge:true};
+    const widgetSelector = '.cf-turnstile, iframe[src^="https://challenges.cloudflare.com/"]';
+    if (interstitial || (verificationPage && !forum && doc.querySelector(widgetSelector))) {
+        if (!measureWidget) return {challenge:true};
+        const widgetVisible = Array.from(doc.querySelectorAll(widgetSelector)).some(node => {
+            const rect = node.getBoundingClientRect();
+            const css = getComputedStyle(node);
+            return rect.width > 0 && rect.height > 0 && css.visibility === 'visible' && css.opacity !== '0' &&
+                rect.right > 0 && rect.bottom > 0 && rect.left < innerWidth && rect.top < innerHeight;
+        });
+        return {challenge:true, widgetVisible};
+    }
+    if (measureWidget) return {forum};
     const csrf = doc.querySelector('meta[name="csrf-token"]')?.content || '';
     let user = null, guest = false;
     if (el) {
