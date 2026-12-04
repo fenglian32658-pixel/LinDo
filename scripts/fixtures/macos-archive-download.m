@@ -4,14 +4,23 @@
 int lindo_ech_verify_leaf_der(const uint8_t *bytes, size_t length, const char *host) { return 0; }
 
 @interface ArchiveFixtureHost : LindoBrowseHost
-@property NSURL *directory;
+@property NSSavePanel *presentedPanel;
+@property (copy) void (^choose)(NSURL *);
+@property BOOL useNativePanel;
 @property NSURL *saved;
 @property NSString *failure;
 @property NSUInteger presentations;
 @end
 
 @implementation ArchiveFixtureHost
-- (NSURL *)downloadsDirectory { return _directory; }
+- (void)presentSavePanel:(NSSavePanel *)panel completion:(void (^)(NSURL *))completion {
+    _presentedPanel = panel;
+    if (_useNativePanel) {
+        [super presentSavePanel:panel completion:completion];
+    } else {
+        _choose = completion;
+    }
+}
 - (void)revealFile:(NSURL *)url { _saved = url; }
 - (void)reportError:(NSString *)title detail:(NSString *)detail {
     _failure = [NSString stringWithFormat:@"%@ %@", title, detail];
@@ -38,7 +47,17 @@ int main(int argc, const char **argv) {
         NSURL *origin = [NSURL URLWithString:@(argv[1])];
         require([origin.host isEqual:@"127.0.0.1"], @"Expected a local fixture");
         ArchiveFixtureHost *host = [[ArchiveFixtureHost alloc] initWithDataStore:WKWebsiteDataStore.nonPersistentDataStore];
-        host.directory = [NSURL fileURLWithPath:@(argv[2]) isDirectory:YES];
+        NSURL *folder = [NSURL fileURLWithPath:@(argv[2]) isDirectory:YES];
+        NSURL *renamed = [folder URLByAppendingPathComponent:@"my archive.zip"];
+        NSURL *existing = [folder URLByAppendingPathComponent:@"replace.zip"];
+        NSData *original = [@"existing file" dataUsingEncoding:NSUTF8StringEncoding];
+        void (^selectFile)(NSURL *, NSString *) = ^(NSURL *file, NSString *expectedName) {
+            waitFor(^BOOL{ return host.choose != nil; }, @"No save dialog requested");
+            require([host.presentedPanel.nameFieldStringValue isEqual:expectedName], @"Incorrect suggested name");
+            void (^choose)(NSURL *) = host.choose;
+            host.choose = nil;
+            choose(file);
+        };
 
         void (^open)(NSString *) = ^(NSString *path) {
             [host openUrl:[origin URLByAppendingPathComponent:path] dark:NO];
@@ -47,16 +66,34 @@ int main(int argc, const char **argv) {
         waitFor(^BOOL{ return host.presentations == 1 && [host.web.title isEqual:@"Connect fixture"]; }, @"Connect did not load");
         [host.window close];
         open(@"archive");
+        selectFile(renamed, @"user_archive-fixture.zip");
         waitFor(^BOOL{ return host.saved || host.failure; }, @"No download result");
         require(!host.failure, host.failure);
-        require([host.saved.lastPathComponent isEqual:@"user_archive-fixture (1).zip"], @"Unexpected download name");
+        require([host.saved isEqual:renamed], @"Did not save at selected path");
         require(host.presentations == 1 && !host.window.isVisible, @"Download presented the previous Connect page");
 
         host.saved = nil;
+        host.useNativePanel = YES;
+        host.presentedPanel = nil;
+        open(@"archive");
+        waitFor(^BOOL{ return host.presentedPanel.isVisible; }, @"Native Save panel did not open");
+        require(!host.window.isVisible, @"Save panel reopened Connect");
+        [host.presentedPanel cancel:nil];
+        waitFor(^BOOL{ return host.downloads.count == 0; }, @"Cancelled dialog still has a download");
+        require(!host.saved && !host.failure, @"Cancel was treated as a download or an error");
+        host.useNativePanel = NO;
+
         open(@"interrupted");
+        selectFile(existing, @"partial.zip");
         waitFor(^BOOL{ return host.failure != nil; }, @"Missing error for interrupted download");
         require(!host.saved && host.downloads.count == 0, @"Incomplete archive was kept");
+        require([[NSData dataWithContentsOfURL:existing] isEqual:original], @"Interrupted transfer overwrote existing file");
         host.failure = nil;
+        open(@"archive");
+        selectFile(existing, @"user_archive-fixture.zip");
+        waitFor(^BOOL{ return host.saved || host.failure; }, @"No replacement result");
+        require([host.saved isEqual:existing] && !host.failure, @"Confirmed replacement did not save");
+        host.saved = nil;
         open(@"expired");
         waitFor(^BOOL{ return host.failure != nil; }, @"Missing download error");
         require([host.failure containsString:@"410"], host.failure);
@@ -68,11 +105,20 @@ int main(int argc, const char **argv) {
         require(!host.failure, host.failure);
         [host.window close];
         open(@"slow");
-        waitFor(^BOOL{ return host.downloads.count == 1; }, @"Download did not begin");
-        NSURL *stagingDir = [[host.downloads.objectEnumerator nextObject] URLByDeletingLastPathComponent];
+        selectFile(renamed, @"partial.zip");
+        NSURL *stagingDir = host.downloads.objectEnumerator.nextObject.stagedFile.URLByDeletingLastPathComponent;
+        require(stagingDir != nil, @"Missing staged download");
         [host invalidate];
         waitFor(^BOOL{ return ![NSFileManager.defaultManager fileExistsAtPath:stagingDir.path]; }, @"Account switch left a partial file");
         require(!host.saved && !host.failure && !host.window.isVisible, @"Cancelled download affected the new account");
+
+        ArchiveFixtureHost *pending = [[ArchiveFixtureHost alloc] initWithDataStore:WKWebsiteDataStore.nonPersistentDataStore];
+        pending.useNativePanel = YES;
+        [pending openUrl:[origin URLByAppendingPathComponent:@"slow"] dark:NO];
+        waitFor(^BOOL{ return pending.presentedPanel.isVisible; }, @"No save panel before account switch");
+        [pending invalidate];
+        waitFor(^BOOL{ return !pending.presentedPanel.isVisible && pending.downloads.count == 0; }, @"Old account's save panel stayed open");
+        require(!pending.saved && !pending.failure, @"Cancelled save panel affected the new account");
     }
     return 0;
 }

@@ -17,15 +17,8 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.unit.dp
 
 internal fun computeVerificationCardHeightDp(maxHeightDp: Float, expanded: Boolean): Float {
-    val safeCeiling = (maxHeightDp - 32f).coerceAtLeast(240f)
-    // 原生 Cloudflare /challenge 页包含站点 Logo、Turnstile 复选框及隐私条款尾栏，
-    // 380dp（扣除 44dp 顶栏后正文 336dp，对齐桌面端 480×380 卡片）可零裁剪完整呈现且无需篡改页面 DOM。
-    val compactHeight = 380f.coerceAtMost(safeCeiling)
-    return if (expanded) {
-        (maxHeightDp * 0.78f).coerceAtLeast(compactHeight).coerceAtMost((maxHeightDp - 24f).coerceAtLeast(compactHeight))
-    } else {
-        compactHeight
-    }
+    val available = maxHeightDp.coerceAtLeast(0f)
+    return if (expanded) available else (available - 32f).coerceIn(0f, 380f)
 }
 
 /** Shared presentation; verification uses a compact centered card matching desktop, while general web pages stay full-screen. */
@@ -59,8 +52,7 @@ internal fun VerificationPageSurface(
         Modifier
             .fillMaxSize()
             .background(Color.Black.copy(alpha = 0.50f))
-            .windowInsetsPadding(WindowInsets.statusBars)
-            .windowInsetsPadding(WindowInsets.navigationBars)
+            .windowInsetsPadding(WindowInsets.safeDrawing)
             .imePadding()
     ) {
         Box(
@@ -72,12 +64,14 @@ internal fun VerificationPageSurface(
                     onClick = onDismiss
                 )
         )
+        // Keep the mobile document wide enough on narrow phones and in split screen.
+        val horizontalInset = if (expanded) 0.dp else ((maxWidth - 340.dp) / 2f).coerceIn(0.dp, 16.dp)
         val cardHeight = computeVerificationCardHeightDp(maxHeight.value, expanded).dp
         Box(
             Modifier
                 .align(Alignment.Center)
-                .padding(horizontal = 16.dp)
-                .widthIn(max = 388.dp)
+                .padding(horizontal = horizontalInset)
+                .then(if (expanded) Modifier else Modifier.widthIn(max = 420.dp))
                 .fillMaxWidth()
                 .height(cardHeight)
                 .shadow(

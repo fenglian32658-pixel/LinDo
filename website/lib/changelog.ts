@@ -8,6 +8,14 @@ export type Release = {
 export const CHANGELOG: Release[] = [
   {
     date: "2026-12-04",
+    version: "v1.1.35",
+    items: [
+      "Android 站点验证窗口居中显示，可原地展开。验证期间暂停应用请求，完成后可继续回复或手动重发草稿。",
+      "macOS 保存私信附件时可选择文件夹、修改文件名，下载完成后可在 Finder 中查看。",
+    ],
+  },
+  {
+    date: "2026-12-04",
     version: "v1.1.34",
     items: [
       "Android 打开私信里的 ZIP 后，可点「保存附件」选择保存位置。下载失败时会显示原因，并可在浏览器中打开链接。",

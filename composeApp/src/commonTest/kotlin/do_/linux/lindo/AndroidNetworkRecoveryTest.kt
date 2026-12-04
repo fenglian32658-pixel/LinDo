@@ -179,6 +179,17 @@ class AndroidNetworkRecoveryTest {
         assertEquals(1, calls.get())
     }
 
+    @Test fun activeVerificationLeavesTheReplyUnsentAndDoesNotRetry(): Unit = runBlocking {
+        val calls = AtomicInteger()
+        UserApiKeyAuthManager.webViewHttpExecutor = { _, _, _, _ ->
+            calls.incrementAndGet()
+            0 to "[BRIDGE_DIAG:silent_blocked_during_verify]"
+        }
+        val failure = assertFailsWith<ApiMutationException> { LinuxDoRepository.createPost(1003, "测试回复") }
+        assertEquals("正在进行站点验证，内容尚未发送，草稿已保留", failure.message)
+        assertEquals(1, calls.get())
+    }
+
     @Test fun androidAppPausedDiagnosticDoesNotAutoRetry() = runBlocking {
         val calls = AtomicInteger()
         UserApiKeyAuthManager.webViewHttpExecutor = { _, _, _, _ ->

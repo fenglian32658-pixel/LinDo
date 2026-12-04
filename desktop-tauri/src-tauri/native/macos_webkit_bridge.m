@@ -1041,6 +1041,16 @@ static LindoBridgeHost *gHost = nil;
 }
 @end
 
+@interface LindoAttachmentSave : NSObject
+@property NSSavePanel *panel;
+@property NSURL *destination;
+@property NSURL *stagedFile;
+@property BOOL replacingFile;
+@end
+
+@implementation LindoAttachmentSave
+@end
+
 @interface LindoBrowseHost : NSObject <WKNavigationDelegate, WKUIDelegate, NSWindowDelegate, WKDownloadDelegate>
 @property WKWebView *web;
 @property LindoBrowseWindow *window;
@@ -1049,7 +1059,7 @@ static LindoBridgeHost *gHost = nil;
 @property NSButton *backBtn;
 @property NSButton *fwdBtn;
 @property WKNavigation *pendingOpen;
-@property NSMapTable<WKDownload *, NSURL *> *downloads API_AVAILABLE(macos(11.3));
+@property NSMapTable<WKDownload *, LindoAttachmentSave *> *downloads API_AVAILABLE(macos(11.3));
 @property BOOL invalidated;
 - (void)invalidate;
 @end
@@ -1251,8 +1261,13 @@ static LindoBridgeHost *gHost = nil;
     if (NSApp.keyWindow) [alert beginSheetModalForWindow:NSApp.keyWindow completionHandler:nil];
     else [alert runModal];
 }
-- (NSURL *)downloadsDirectory {
-    return [NSFileManager.defaultManager URLsForDirectory:NSDownloadsDirectory inDomains:NSUserDomainMask].firstObject;
+- (void)presentSavePanel:(NSSavePanel *)panel completion:(void (^)(NSURL *))completion {
+    void (^finish)(NSModalResponse) = ^(NSModalResponse result) {
+        completion(result == NSModalResponseOK ? panel.URL : nil);
+    };
+    NSWindow *parent = NSApp.mainWindow;
+    if (parent.isVisible) [panel beginSheetModalForWindow:parent completionHandler:finish];
+    else [panel beginWithCompletionHandler:finish];
 }
 - (void)revealFile:(NSURL *)url {
     [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[url]];
@@ -1264,10 +1279,15 @@ static LindoBridgeHost *gHost = nil;
     if (@available(macOS 11.3, *)) {
         for (WKDownload *download in _downloads.keyEnumerator.allObjects) {
             download.delegate = nil;
-            NSURL *stage = [_downloads objectForKey:download];
-            [download cancel:^(__unused NSData *resumeData) {
-                if (stage) [NSFileManager.defaultManager removeItemAtURL:stage.URLByDeletingLastPathComponent error:nil];
-            }];
+            LindoAttachmentSave *save = [_downloads objectForKey:download];
+            if (save.panel) {
+                [save.panel cancel:nil];
+            } else {
+                NSURL *stage = save.stagedFile;
+                [download cancel:^(__unused NSData *resumeData) {
+                    if (stage) [NSFileManager.defaultManager removeItemAtURL:stage.URLByDeletingLastPathComponent error:nil];
+                }];
+            }
         }
         [_downloads removeAllObjects];
     }
@@ -1310,57 +1330,66 @@ static LindoBridgeHost *gHost = nil;
 }
 - (void)download:(WKDownload *)download decideDestinationUsingResponse:(NSURLResponse *)response
     suggestedFilename:(NSString *)suggestedFilename completionHandler:(void (^)(NSURL *))completion API_AVAILABLE(macos(11.3)) {
-    NSFileManager *fm = NSFileManager.defaultManager;
-    NSURL *dir = [self downloadsDirectory];
-    NSError *error = nil;
-    NSURL *temp = nil;
-    if (!_invalidated && dir && [fm createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:&error]) {
-        temp = [fm URLForDirectory:NSItemReplacementDirectory inDomain:NSUserDomainMask
-                 appropriateForURL:dir create:YES error:&error];
-    }
-    if (!temp) {
-        completion(nil);
-        [self reportError:@"无法准备下载目录" detail:error.localizedDescription];
-        return;
-    }
+    if (_invalidated) { completion(nil); return; }
     NSString *name = [[suggestedFilename.lastPathComponent componentsSeparatedByCharactersInSet:
         [NSCharacterSet characterSetWithCharactersInString:@":\\/"]] componentsJoinedByString:@"_"];
     name = [[name componentsSeparatedByCharactersInSet:NSCharacterSet.controlCharacterSet] componentsJoinedByString:@"_"];
     if (!name.length || [name hasPrefix:@"."] || [name lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 240) name = @"download";
-    NSURL *stage = [temp URLByAppendingPathComponent:name isDirectory:NO];
-    [_downloads setObject:stage forKey:download];
-    completion(stage);
+    LindoAttachmentSave *save = [LindoAttachmentSave new];
+    save.panel = [NSSavePanel savePanel];
+    save.panel.nameFieldStringValue = name;
+    save.panel.canCreateDirectories = YES;
+    [_downloads setObject:save forKey:download];
+    [self presentSavePanel:save.panel completion:^(NSURL *destination) {
+        save.panel = nil;
+        if (!destination || self.invalidated || [self.downloads objectForKey:download] != save) {
+            [self.downloads removeObjectForKey:download];
+            completion(nil);
+            return;
+        }
+        NSFileManager *fm = NSFileManager.defaultManager;
+        save.destination = destination;
+        // The save panel handles the user's overwrite confirmation. Keep the existing
+        // file intact until WebKit has finished downloading on the same volume.
+        BOOL isDirectory = NO;
+        save.replacingFile = [fm fileExistsAtPath:destination.path isDirectory:&isDirectory] && !isDirectory;
+        NSError *error = nil;
+        NSURL *temp = [fm URLForDirectory:NSItemReplacementDirectory inDomain:NSUserDomainMask
+                        appropriateForURL:destination.URLByDeletingLastPathComponent create:YES error:&error];
+        if (!temp) {
+            [self.downloads removeObjectForKey:download];
+            completion(nil);
+            [self reportError:@"无法准备保存位置" detail:error.localizedDescription];
+            return;
+        }
+        save.stagedFile = [temp URLByAppendingPathComponent:name isDirectory:NO];
+        completion(save.stagedFile);
+    }];
 }
 - (void)downloadDidFinish:(WKDownload *)download API_AVAILABLE(macos(11.3)) {
-    NSURL *stage = [_downloads objectForKey:download];
-    if (!stage) return;
+    LindoAttachmentSave *save = [_downloads objectForKey:download];
+    if (!save.stagedFile) return;
     [_downloads removeObjectForKey:download];
     NSFileManager *fm = NSFileManager.defaultManager;
-    NSString *original = stage.lastPathComponent;
-    NSURL *dir = [self downloadsDirectory];
     NSError *error = nil;
-    for (NSUInteger copy = 0; ; copy++) {
-        NSString *name = original;
-        if (copy) {
-            name = [NSString stringWithFormat:@"%@ (%lu)", original.stringByDeletingPathExtension, (unsigned long)copy];
-            if (original.pathExtension.length) name = [name stringByAppendingPathExtension:original.pathExtension];
-        }
-        NSURL *dest = [dir URLByAppendingPathComponent:name isDirectory:NO];
-        if ([fm moveItemAtURL:stage toURL:dest error:&error]) {
-            [self revealFile:dest];
-            break;
-        }
-        if (![error.domain isEqual:NSCocoaErrorDomain] || error.code != NSFileWriteFileExistsError) {
-            [self reportError:@"文件未能保存" detail:error.localizedDescription];
-            break;
-        }
+    BOOL saved;
+    BOOL isDirectory = NO;
+    if (save.replacingFile && [fm fileExistsAtPath:save.destination.path isDirectory:&isDirectory] && !isDirectory) {
+        saved = [fm replaceItemAtURL:save.destination withItemAtURL:save.stagedFile backupItemName:nil
+                             options:NSFileManagerItemReplacementUsingNewMetadataOnly resultingItemURL:NULL error:&error];
+    } else {
+        saved = [fm moveItemAtURL:save.stagedFile toURL:save.destination error:&error];
     }
-    [fm removeItemAtURL:stage.URLByDeletingLastPathComponent error:nil];
+    [fm removeItemAtURL:save.stagedFile.URLByDeletingLastPathComponent error:nil];
+    if (saved) [self revealFile:save.destination];
+    else [self reportError:@"文件未能保存" detail:error.localizedDescription];
 }
 - (void)download:(WKDownload *)download didFailWithError:(NSError *)error resumeData:(NSData *)resumeData API_AVAILABLE(macos(11.3)) {
-    NSURL *stage = [_downloads objectForKey:download];
+    LindoAttachmentSave *save = [_downloads objectForKey:download];
+    if (!save) return;
     [_downloads removeObjectForKey:download];
-    if (stage) [NSFileManager.defaultManager removeItemAtURL:stage.URLByDeletingLastPathComponent error:nil];
+    [save.panel cancel:nil];
+    if (save.stagedFile) [NSFileManager.defaultManager removeItemAtURL:save.stagedFile.URLByDeletingLastPathComponent error:nil];
     if (![error.domain isEqual:NSURLErrorDomain] || error.code != NSURLErrorCancelled)
         [self reportError:@"下载未完成" detail:error.localizedDescription];
 }

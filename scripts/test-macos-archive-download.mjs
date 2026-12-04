@@ -13,10 +13,13 @@ const run = promisify(execFile);
 test('macOS downloads the authenticated archive without reopening Connect', {skip: process.platform !== 'darwin'}, async () => {
   const tmp = await mkdtemp(join(tmpdir(), 'lindo-archive-'));
   const downloads = join(tmp, 'Downloads');
+  const chosen = join(tmp, 'Chosen folder');
   const filename = 'user_archive-fixture.zip';
   let server;
   try {
     await mkdir(downloads);
+    await mkdir(chosen);
+    await writeFile(join(chosen, 'replace.zip'), 'existing file');
     await writeFile(join(downloads, filename), 'existing file');
     await writeFile(join(tmp, 'example.csv'), 'id,example\n1,local\n');
     await run('/usr/bin/zip', ['-q', filename, 'example.csv'], {cwd: tmp});
@@ -50,10 +53,12 @@ test('macOS downloads the authenticated archive without reopening Connect', {ski
     const binary = join(tmp, 'archive-test');
     await run('xcrun', ['clang', '-fobjc-arc', '-Wno-deprecated-declarations', source,
       '-framework', 'Cocoa', '-framework', 'WebKit', '-framework', 'Security', '-framework', 'Network', '-framework', 'CFNetwork', '-o', binary]);
-    await run(binary, ['http://127.0.0.1:' + server.address().port, downloads], {timeout: 60000});
-    assert.equal(transfers, 1);
-    assert.deepEqual((await readdir(downloads)).sort(), ['user_archive-fixture (1).zip', filename]);
-    assert.deepEqual(await readFile(join(downloads, 'user_archive-fixture (1).zip')), zip);
+    await run(binary, ['http://127.0.0.1:' + server.address().port, chosen], {timeout: 60000});
+    assert.equal(transfers, 3);
+    assert.deepEqual(await readdir(downloads), [filename]);
+    assert.deepEqual((await readdir(chosen)).sort(), ['my archive.zip', 'replace.zip']);
+    assert.deepEqual(await readFile(join(chosen, 'my archive.zip')), zip);
+    assert.deepEqual(await readFile(join(chosen, 'replace.zip')), zip);
     assert.equal(await readFile(join(downloads, filename), 'utf8'), 'existing file');
   } finally {
     server?.closeAllConnections();

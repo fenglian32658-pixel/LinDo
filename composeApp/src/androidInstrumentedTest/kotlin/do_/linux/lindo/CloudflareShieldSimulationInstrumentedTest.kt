@@ -571,6 +571,109 @@ class CloudflareShieldSimulationInstrumentedTest {
     }
 
     @Test
+    fun directVerificationKeepsOneVisiblePageAndPausesAppRequests() {
+        seedLoggedInPrefsAndCookies()
+        val modalLoads = java.util.concurrent.atomic.AtomicInteger()
+        val apiReads = java.util.concurrent.atomic.AtomicInteger()
+        val challengedReads = java.util.concurrent.atomic.AtomicInteger()
+        val result = AtomicReference<do_.linux.lindo.ui.VerificationDialogResult?>()
+        MainActivity.webViewTestInterceptor = MainActivity.WebViewTestInterceptor { role, req ->
+            when {
+                req.url.host != "linux.do" -> empty204()
+                role == MainActivity.WebViewHostRole.INTERACTIVE_MODAL && req.isForMainFrame -> {
+                    if (req.url.path == "/confirmed") htmlResp(200, "OK", "<body data-discourse-setup></body>")
+                    else {
+                        modalLoads.incrementAndGet()
+                        htmlResp(200, "OK", """<meta name="viewport" content="width=device-width,initial-scale=1">
+                            <style>body { margin: 0; min-height: 100vh; display: grid; place-content: center; justify-items: center }</style>
+                            <div id="logo" style="width:72px;height:72px">Site</div>
+                            <div class="cf-turnstile" style="width:300px;height:65px">Manual confirmation</div>
+                            <a id="done" href="/confirmed">Done</a>""")
+                    }
+                }
+                req.url.path == "/fixture-read" -> { apiReads.incrementAndGet(); jsonResp(200, "OK", "{}") }
+                req.url.path == "/fixture-challenged" -> {
+                    challengedReads.incrementAndGet()
+                    htmlResp(403, "Forbidden", "Verification required", mapOf("cf-mitigated" to "challenge"))
+                }
+                req.isForMainFrame -> bridgeBootstrap200Resp()
+                else -> jsonResp(200, "OK", "{}")
+            }
+        }
+        launchAndWaitReady()
+        val sender = AtomicReference<WebView>()
+        val installed = CountDownLatch(1)
+        scenario!!.onActivity { activity ->
+            val view = (activity.window.decorView as android.view.ViewGroup).descendants
+                .filterIsInstance<WebView>().single { it.url == "https://linux.do/__lindo_bridge__" }
+            sender.set(view)
+            view.evaluateJavascript("""(() => {
+                const fetch = window.fetch.bind(window);
+                const hold = new Promise(resolve => { window.releaseFixtureResponse = resolve; });
+                window.fetch = async (url, options) => {
+                    const response = await fetch(url, options);
+                    if (new URL(url, location.href).pathname === "/fixture-challenged") await hold;
+                    return response;
+                };
+                return true;
+            })()""") { if (it == "true") installed.countDown() }
+        }
+        assertTrue(installed.await(5, TimeUnit.SECONDS))
+        val lateStatus = java.util.concurrent.atomic.AtomicInteger()
+        val challengedUrl = "https://linux.do/fixture-challenged"
+        CoroutineScope(Dispatchers.IO).launch {
+            lateStatus.set(UserApiKeyAuthManager.webViewHttpExecutor!!.invoke(challengedUrl, "GET", null, emptyMap())?.first ?: -1)
+        }
+        composeRule.waitUntil(5_000) { challengedReads.get() == 1 }
+        scenario!!.onActivity { PlatformSessionRecovery.openEmbeddedVerifyModal!!.invoke(result::set) }
+        composeRule.waitUntil(10_000) {
+            LinDoDiagnosticLogger.snapshotEntries().any { "Visible page state (state=challenge," in it.summary }
+        }
+        val page = AtomicReference<WebView>()
+        val measured = CountDownLatch(1)
+        val dimensions = AtomicReference<String>()
+        scenario!!.onActivity { activity ->
+            val root = activity.window.decorView as android.view.ViewGroup
+            val view = root.descendants.filterIsInstance<WebView>().single { it.url == "https://linux.do/" }
+            page.set(view)
+            val origin = IntArray(2)
+            view.getLocationOnScreen(origin)
+            assertTrue("Compact page must be centered within the screen", origin[1] > root.height / 8)
+            assertTrue("Page bottom must be visible", origin[1] + view.height <= root.height)
+            view.evaluateJavascript("""(() => {
+                const rects = ['#logo','.cf-turnstile','#done'].map(s => document.querySelector(s).getBoundingClientRect());
+                const visible = rects.every(r => r.width > 0 && r.height > 0 && r.top >= 0 && r.left >= 0 &&
+                    r.bottom <= innerHeight && r.right <= innerWidth);
+                return {visible, width:innerWidth, height:innerHeight, x:scrollX, y:scrollY, rects: rects.map(r => [r.left,r.top,r.right,r.bottom])};
+            })()""") { dimensions.set(it); measured.countDown() }
+        }
+        assertTrue(measured.await(5, TimeUnit.SECONDS))
+        assertTrue("Page contents exceed WebView bounds: ${dimensions.get()}", org.json.JSONObject(dimensions.get()).getBoolean("visible"))
+        for (headers in listOf(emptyMap(), mapOf("Discourse-Background" to "true"))) {
+            assertEquals(0, executeViaBridgeSync("https://linux.do/fixture-read", headers = headers)?.first)
+        }
+        assertEquals(0, apiReads.get())
+        composeRule.onNodeWithText("展开").performClick()
+        composeRule.onNodeWithText("收起").assertExists()
+        assertEquals(1, modalLoads.get())
+        scenario!!.onActivity {
+            assertTrue(page.get().isAttachedToWindow)
+            page.get().evaluateJavascript("document.getElementById('done').click()", null)
+        }
+        composeRule.waitUntil(10_000) { result.get() != null && !NetworkRecoveryPolicy.androidVerifying }
+        assertEquals(do_.linux.lindo.ui.VerificationDialogResult.Passed, result.get())
+        assertEquals(1, modalLoads.get())
+        assertEquals(200, executeViaBridgeSync("https://linux.do/fixture-read")?.first)
+        assertEquals(1, apiReads.get())
+        scenario!!.onActivity { sender.get().evaluateJavascript("window.releaseFixtureResponse()", null) }
+        composeRule.waitUntil(5_000) { lateStatus.get() != 0 }
+        assertEquals(403, lateStatus.get())
+        assertFalse(NetworkPolicyEngine.verifyAttentionNeeded)
+        assertEquals(403, executeViaBridgeSync(challengedUrl)?.first)
+        assertTrue(NetworkPolicyEngine.verifyAttentionNeeded)
+    }
+
+    @Test
     fun rejectedReplyWaitsForExplicitResendAfterVisibleSiteVerification() {
         seedLoggedInPrefsAndCookies()
         val posts = java.util.concurrent.atomic.AtomicInteger()

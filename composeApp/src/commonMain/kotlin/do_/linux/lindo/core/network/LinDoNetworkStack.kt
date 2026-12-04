@@ -3292,6 +3292,7 @@ object LinuxDoRepository {
                             "webview_not_ready_pre",
                             "webview_null",
                             "webview_null_pre",
+                            "silent_blocked_during_verify",
                             "reply_session_sync_timeout",
                             "rebuild_aborted",
                             "app_paused"
@@ -4958,7 +4959,7 @@ object LinuxDoRepository {
         var response = attemptSubmit()
         if (response == null &&
             preSendFailureTag != null &&
-            preSendFailureTag !in setOf("app_paused", "reply_session_sync_timeout") &&
+            preSendFailureTag !in setOf("app_paused", "reply_session_sync_timeout", "silent_blocked_during_verify") &&
             !isRateLimitedNow() &&
             !shouldPauseForSiteVerification("https://linux.do/posts.json")
         ) {
@@ -4978,6 +4979,8 @@ object LinuxDoRepository {
             "Submission returned (id=$submissionId, status=${response?.first ?: 0}, preSendFailure=${preSendFailureTag ?: "none"}, elapsedMs=${(System.nanoTime() - started) / 1_000_000L})")
         val finalResponse = response ?: if (preSendFailureTag == "reply_session_sync_timeout") {
             throw ApiMutationException("本地登录会话仍在同步，回复尚未发送，草稿已保留")
+        } else if (preSendFailureTag == "silent_blocked_during_verify") {
+            throw ApiMutationException("正在进行站点验证，内容尚未发送，草稿已保留")
         } else if (preSendFailureTag != null) {
             throw ApiMutationException("网络超时，内容尚未发送（草稿已保留），请直接重试")
         } else {
