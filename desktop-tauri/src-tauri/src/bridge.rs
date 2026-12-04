@@ -6,7 +6,7 @@ use crate::legacy::{
 use crate::net_policy::{
     compute_bridge_timeouts, is_logout_exempt_from_session_recovery, is_transient_retryable_status, parse_retry_after_secs,
     transient_backoff_ms, AdaptiveTokenBucket, AttemptBudget, BackgroundChallengeTracker,
-    BridgeTimeoutSpec, CallDeadline, Cf429AdaptiveClassifier, CfClearanceAuthority,
+    BridgeTimeoutSpec, CallDeadline, Cf429AdaptiveClassifier, Cf429Decision, CfClearanceAuthority,
     PriorityGate, RequestPriority, SlidingWindowPacer, VerificationTimeline,
     VerifyCoordinator, VerifyPresentation, VERIFY_TYPING_QUIET_GUARD_MS,
 };
@@ -1847,6 +1847,50 @@ impl BridgeEngine {
         }
     }
 
+    fn reset_challenge_429_state(&self) {
+        self.cf_429_classifier.lock().unwrap().reset();
+        self.inner.lock().unwrap().challenge_429_streak = 0;
+    }
+
+    /// Evaluates a foreground HTTP 429 response for passive `lindo://cf-attention-needed` escalation:
+    /// - ONLY foreground Cloudflare HTML challenge-429 responses WITHOUT an explicit server wait
+    ///   (`is_challenge_429 && server_wait_ms.is_none()`) are eligible.
+    /// - Genuine Discourse JSON 429s or any 429 carrying `Retry-After` / `wait_seconds` NEVER escalate.
+    /// - Preserves any healthy incumbent `cf_clearance` (never marks it challenged on 429 and NEVER
+    ///   auto-opens a verification modal).
+    /// - 1st hit with a healthy incumbent -> `ShortCooldown` (stays silent; protects healthy ticket).
+    /// - 2nd consecutive hit within 12s (or no healthy incumbent) -> `EscalateVerify`: marks
+    ///   `cf_attention_notified = true` and returns `true` so passive shield/banner indicators appear.
+    fn record_fg_challenge_429_for_passive_attention(
+        &self,
+        is_challenge_429: bool,
+        server_wait_ms: Option<u64>,
+        in_verification: bool,
+        now: Instant,
+    ) -> bool {
+        if in_verification || !is_challenge_429 || server_wait_ms.is_some() {
+            return false;
+        }
+        if self.verify_coord.lock().unwrap().pending_connection().is_some() {
+            return false;
+        }
+        let had_healthy_cf = self.cf_authority.lock().unwrap().has_healthy_incumbent();
+        let decision = self
+            .cf_429_classifier
+            .lock()
+            .unwrap()
+            .classify(had_healthy_cf, now);
+        let mut rt = self.inner.lock().unwrap();
+        rt.challenge_429_streak = rt.challenge_429_streak.saturating_add(1);
+        match decision {
+            Cf429Decision::ShortCooldown { .. } => false,
+            Cf429Decision::EscalateVerify => {
+                rt.cf_attention_notified = true;
+                true
+            }
+        }
+    }
+
     fn announce_ready_connection(app: &AppHandle, round: u64, refresh_blocked: bool) {
         let _ = app.emit(
             "lindo://verify-pill",
@@ -3061,6 +3105,17 @@ impl BridgeEngine {
         let is_unauth = Self::is_unauthenticated_response(status, &body);
 
         let mut rate_limited_ms = None;
+        if status == 429 && !is_timings_req {
+            let now = Instant::now();
+            self.api_pacer.lock().unwrap().on_rate_limit(now);
+            rate_limited_ms = server_wait_ms(&eval_res, (now_epoch_ms() / 1000) as i64);
+            if let Some(ms) = rate_limited_ms {
+                self.inner
+                    .lock()
+                    .unwrap()
+                    .extend_rate_limit(now, Duration::from_millis(ms));
+            }
+        }
         if is_challenge {
             if is_write && !is_challenge_429 {
                 self.verify_coord.lock().unwrap().note_write_challenge();
@@ -3097,11 +3152,22 @@ impl BridgeEngine {
                         .unwrap()
                         .note_challenged(carried_cf.as_deref());
                 }
-                if !in_verification
-                    && !is_challenge_429
+                let emit_cf_attention = if is_challenge_429 {
+                    self.record_fg_challenge_429_for_passive_attention(
+                        true,
+                        rate_limited_ms,
+                        in_verification,
+                        Instant::now(),
+                    )
+                } else if !in_verification
                     && self.verify_coord.lock().unwrap().pending_connection().is_none()
                 {
                     self.inner.lock().unwrap().cf_attention_notified = true;
+                    true
+                } else {
+                    false
+                };
+                if emit_cf_attention {
                     let _ = app.emit("lindo://cf-attention-needed", true);
                 }
             }
@@ -3177,13 +3243,6 @@ impl BridgeEngine {
                     let ts = now_epoch_ms();
                     self.cf_authority.lock().unwrap().confirm_healthy(&cf_val, ts);
                 }
-            }
-        }
-        if status == 429 && !is_timings_req {
-            self.api_pacer.lock().unwrap().on_rate_limit(Instant::now());
-            rate_limited_ms = server_wait_ms(&eval_res, (now_epoch_ms() / 1000) as i64);
-            if let Some(ms) = rate_limited_ms {
-                self.inner.lock().unwrap().extend_rate_limit(Instant::now(), Duration::from_millis(ms));
             }
         }
 
@@ -3586,10 +3645,26 @@ impl BridgeEngine {
         let cf_hdr = res.get("challenge").and_then(|v| v.as_str()).unwrap_or("");
         let ct_hdr = res.get("contentType").and_then(|v| v.as_str()).unwrap_or("");
         let is_challenge = Self::is_cf_challenge_response(status, cf_hdr, ct_hdr, &body);
+        let is_challenge_429 = status == 429 && is_challenge;
         let is_unauthenticated = Self::is_unauthenticated_response(status, &body);
-        if is_challenge && status != 429 && self.verify_coord.lock().unwrap().pending_connection().is_none() {
-            self.inner.lock().unwrap().cf_attention_notified = true;
-            let _ = app.emit("lindo://cf-attention-needed", true);
+        let rate_limited_ms = server_wait_ms(&res, (now_epoch_ms() / 1000) as i64);
+        if is_challenge {
+            let emit_cf_attention = if is_challenge_429 {
+                self.record_fg_challenge_429_for_passive_attention(
+                    true,
+                    rate_limited_ms,
+                    false,
+                    Instant::now(),
+                )
+            } else if self.verify_coord.lock().unwrap().pending_connection().is_none() {
+                self.inner.lock().unwrap().cf_attention_notified = true;
+                true
+            } else {
+                false
+            };
+            if emit_cf_attention {
+                let _ = app.emit("lindo://cf-attention-needed", true);
+            }
         } else if (200..300).contains(&status) && !is_challenge {
             self.api_pacer.lock().unwrap().on_success(Instant::now());
             self.cf_429_classifier.lock().unwrap().note_healthy_2xx();
@@ -3603,22 +3678,20 @@ impl BridgeEngine {
                 coord.note_healthy_response(true, has_bg_writes);
                 has_bg_writes || coord.has_unresolved_write_challenge()
             };
-            if !any_unresolved {
-                let clear_banner = {
-                    let mut rt = self.inner.lock().unwrap();
-                    if rt.cf_attention_notified {
-                        rt.cf_attention_notified = false;
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if clear_banner {
-                    let _ = app.emit("lindo://cf-attention-needed", false);
+            let clear_banner = {
+                let mut rt = self.inner.lock().unwrap();
+                rt.challenge_429_streak = 0;
+                if !any_unresolved && rt.cf_attention_notified {
+                    rt.cf_attention_notified = false;
+                    true
+                } else {
+                    false
                 }
+            };
+            if clear_banner {
+                let _ = app.emit("lindo://cf-attention-needed", false);
             }
         }
-        let rate_limited_ms = server_wait_ms(&res, (now_epoch_ms() / 1000) as i64);
         let body_bytes = body.len();
         Ok(SiteHttpResponse {
             status,
@@ -4250,6 +4323,7 @@ impl BridgeEngine {
                 snapshot
             };
             let cookies = reply_cookie_digests(&cookies_val);
+            self.reset_challenge_429_state();
             {
                 let mut rt = self.inner.lock().unwrap();
                 rt.origin_ready = true;
@@ -5953,5 +6027,116 @@ mod tests {
         auth.note_challenged(Some("new_rotated_ticket"));
         let only_challenged = vec![("new_rotated_ticket".to_string(), false)];
         assert_eq!(auth.select_winner(&only_challenged, true, t0 + 2_000), None);
+    }
+
+    #[test]
+    fn fg_challenge_429_passive_attention_protects_incumbent_then_escalates_without_auto_verify() {
+        let eng = BridgeEngine::new(PersistedState::default());
+        let now_ms = now_epoch_ms();
+        eng.cf_authority
+            .lock()
+            .unwrap()
+            .confirm_healthy("healthy_incumbent_ticket", now_ms);
+        let t0 = Instant::now();
+
+        // 1. First transient HTML challenge-429 without Retry-After stays silent & protects healthy incumbent.
+        assert!(!eng.record_fg_challenge_429_for_passive_attention(true, None, false, t0));
+        assert!(eng.cf_authority.lock().unwrap().has_healthy_incumbent());
+        {
+            let rt = eng.inner.lock().unwrap();
+            assert!(!rt.cf_attention_notified);
+            assert!(!rt.verifying);
+            assert_eq!(rt.challenge_429_streak, 1);
+        }
+
+        // 2. Second consecutive HTML challenge-429 within 12s raises passive cf-attention-needed ONLY
+        //    (still preserves incumbent and NEVER auto-opens verification modal).
+        assert!(eng.record_fg_challenge_429_for_passive_attention(
+            true,
+            None,
+            false,
+            t0 + Duration::from_secs(3),
+        ));
+        assert!(eng.cf_authority.lock().unwrap().has_healthy_incumbent());
+        {
+            let rt = eng.inner.lock().unwrap();
+            assert!(rt.cf_attention_notified);
+            assert!(!rt.verifying);
+            assert_eq!(rt.challenge_429_streak, 2);
+        }
+
+        // 3. Reset on verification pass / healthy 2xx clears streak & classifier cleanly.
+        eng.reset_challenge_429_state();
+        eng.inner.lock().unwrap().cf_attention_notified = false;
+        assert_eq!(eng.inner.lock().unwrap().challenge_429_streak, 0);
+        assert!(!eng.record_fg_challenge_429_for_passive_attention(
+            true,
+            None,
+            false,
+            t0 + Duration::from_secs(4),
+        ));
+
+        // 4. Without a healthy incumbent, 1st HTML challenge-429 without Retry-After raises passive attention immediately.
+        eng.reset_challenge_429_state();
+        eng.cf_authority.lock().unwrap().reset();
+        assert!(eng.record_fg_challenge_429_for_passive_attention(
+            true,
+            None,
+            false,
+            t0 + Duration::from_secs(5),
+        ));
+        assert!(eng.inner.lock().unwrap().cf_attention_notified);
+        assert!(!eng.inner.lock().unwrap().verifying);
+    }
+
+    #[test]
+    fn discourse_json_429_and_retry_after_429_never_escalate_to_verification() {
+        let eng = BridgeEngine::new(PersistedState::default());
+        let t0 = Instant::now();
+
+        // Discourse JSON 429 (with or without Retry-After) is never a CF challenge.
+        let json_429_challenge = BridgeEngine::is_cf_challenge_response(
+            429,
+            "",
+            "application/json; charset=utf-8",
+            r#"{"errors":["操作过于频繁，请稍后再试"],"extras":{"wait_seconds":29}}"#,
+        );
+        assert!(!json_429_challenge);
+        for i in 0..3 {
+            assert!(!eng.record_fg_challenge_429_for_passive_attention(
+                json_429_challenge,
+                Some(29_000),
+                false,
+                t0 + Duration::from_secs(i),
+            ));
+            assert!(!eng.record_fg_challenge_429_for_passive_attention(
+                json_429_challenge,
+                None,
+                false,
+                t0 + Duration::from_secs(i),
+            ));
+        }
+
+        // Even an HTML challenge-429 carrying an explicit server Retry-After must NOT escalate to verification.
+        let html_429_challenge = BridgeEngine::is_cf_challenge_response(
+            429,
+            "challenge",
+            "text/html; charset=UTF-8",
+            "<html><title>Just a moment...</title></html>",
+        );
+        assert!(html_429_challenge);
+        for i in 0..3 {
+            assert!(!eng.record_fg_challenge_429_for_passive_attention(
+                html_429_challenge,
+                Some(60_000),
+                false,
+                t0 + Duration::from_secs(i),
+            ));
+        }
+
+        let rt = eng.inner.lock().unwrap();
+        assert!(!rt.cf_attention_notified);
+        assert!(!rt.verifying);
+        assert_eq!(rt.challenge_429_streak, 0);
     }
 }

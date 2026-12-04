@@ -39,6 +39,9 @@ import do_.linux.lindo.core.copy.LinDoMessagesCopy
 import do_.linux.lindo.core.copy.UiErrorKind
 import do_.linux.lindo.core.copy.isAuthOrPermissionError
 import do_.linux.lindo.core.copy.isSiteVerificationError
+import do_.linux.lindo.core.copy.shouldOfferChallenge429ManualVerifyAction
+import do_.linux.lindo.core.network.LinuxDoRepository
+import do_.linux.lindo.core.network.NetworkPolicyEngine
 import do_.linux.lindo.core.network.UserApiKeyAuthManager
 import do_.linux.lindo.ui.components.LinDoIcons
 import do_.linux.lindo.ui.components.LocalOpenInAppWebUrl
@@ -298,6 +301,20 @@ fun LinDoLoadingIndicator(
     }
 }
 
+@Composable
+internal fun rememberHasActiveRateLimitCountdown(): Boolean {
+    val serverRateLimitUntil by LinuxDoRepository.serverRateLimitUntilMs.collectAsState()
+    var nowMs by remember(serverRateLimitUntil) { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(serverRateLimitUntil) {
+        val remain = serverRateLimitUntil - System.currentTimeMillis()
+        if (remain > 0L) {
+            kotlinx.coroutines.delay(remain.coerceAtMost(604_800_000L) + 50L)
+            nowMs = System.currentTimeMillis()
+        }
+    }
+    return serverRateLimitUntil > nowMs
+}
+
 /**
  * 全局统一极简状态提示组件（无权限 / 需登录 / 空状态 / 异常）：
  * 仅保留「单个无背景矢量图标 + 一行灰色小字 + 可选无背景简洁文字动作」，全站视觉严丝合缝统一。
@@ -311,9 +328,15 @@ fun LinDoStatusNotice(
     actionIcon: ImageVector? = null,
     emphasizeAction: Boolean = false,
     onAction: (() -> Unit)? = null,
+    secondaryActionLabel: String? = null,
+    secondaryActionIcon: ImageVector? = null,
+    emphasizeSecondaryAction: Boolean = false,
+    onSecondaryAction: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val palette = LocalPalette.current
+    val hasPrimary = onAction != null && !actionLabel.isNullOrBlank()
+    val hasSecondary = onSecondaryAction != null && !secondaryActionLabel.isNullOrBlank()
     Column(
         modifier = modifier
             .fillMaxWidth()
@@ -335,28 +358,58 @@ fun LinDoStatusNotice(
             lineHeight = 18.sp,
             textAlign = TextAlign.Center
         )
-        if (onAction != null && !actionLabel.isNullOrBlank()) {
+        if (hasPrimary || hasSecondary) {
             Spacer(Modifier.height(4.dp))
-            val actionTint = if (emphasizeAction) palette.activeChipText else palette.inkSecondary
-            TextButton(
-                onClick = onAction,
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                if (actionIcon != null) {
-                    Icon(
-                        imageVector = actionIcon,
-                        contentDescription = null,
-                        modifier = Modifier.size(13.dp),
-                        tint = actionTint
-                    )
-                    Spacer(Modifier.width(4.dp))
+                if (hasPrimary) {
+                    val actionTint = if (emphasizeAction) palette.activeChipText else palette.inkSecondary
+                    TextButton(
+                        onClick = onAction!!,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+                    ) {
+                        if (actionIcon != null) {
+                            Icon(
+                                imageVector = actionIcon,
+                                contentDescription = null,
+                                modifier = Modifier.size(13.dp),
+                                tint = actionTint
+                            )
+                            Spacer(Modifier.width(4.dp))
+                        }
+                        Text(
+                            text = actionLabel!!,
+                            color = actionTint,
+                            fontSize = 12.5.sp,
+                            fontWeight = if (emphasizeAction) FontWeight.SemiBold else FontWeight.Medium
+                        )
+                    }
                 }
-                Text(
-                    text = actionLabel,
-                    color = actionTint,
-                    fontSize = 12.5.sp,
-                    fontWeight = if (emphasizeAction) FontWeight.SemiBold else FontWeight.Medium
-                )
+                if (hasSecondary) {
+                    val secondaryTint = if (emphasizeSecondaryAction) palette.activeChipText else palette.inkSecondary
+                    TextButton(
+                        onClick = onSecondaryAction!!,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+                    ) {
+                        if (secondaryActionIcon != null) {
+                            Icon(
+                                imageVector = secondaryActionIcon,
+                                contentDescription = null,
+                                modifier = Modifier.size(13.dp),
+                                tint = secondaryTint
+                            )
+                            Spacer(Modifier.width(4.dp))
+                        }
+                        Text(
+                            text = secondaryActionLabel!!,
+                            color = secondaryTint,
+                            fontSize = 12.5.sp,
+                            fontWeight = if (emphasizeSecondaryAction) FontWeight.SemiBold else FontWeight.Medium
+                        )
+                    }
+                }
             }
         }
     }
@@ -373,7 +426,9 @@ fun LinDoStatePanel(
     useIconArtwork: Boolean = false,
     iconOverride: ImageVector? = null,
     showActionIcon: Boolean = true,
-    emphasizeAction: Boolean = false
+    emphasizeAction: Boolean = false,
+    isChallenge429: Boolean = false,
+    onVerify: (() -> Unit)? = null
 ) {
     if (state in setOf(LinDoMascotState.Loading, LinDoMascotState.Refreshing) && onRetry == null) {
         LinDoLoadingIndicator(
@@ -393,42 +448,70 @@ fun LinDoStatePanel(
     val requestGuestLogin = LocalRequestGuestLogin.current
     val isAuthorized = UserApiKeyAuthManager.isAuthorized()
     val errorKind = UiErrorKind.classify(displayMessage, isAuthorized)
+    val hasActiveCountdown = rememberHasActiveRateLimitCountdown()
+    val verifyAttentionNeeded = NetworkPolicyEngine.verifyAttentionNeeded
+    val verifyCallback: (() -> Unit)? = onVerify ?: openWeb?.let { open ->
+        { open("https://linux.do/challenge#lindo-verify") }
+    }
     val isSiteVerify = state == LinDoMascotState.NetworkError &&
         (errorKind == UiErrorKind.SITE_VERIFICATION || displayMessage.isSiteVerificationError()) &&
-        openWeb != null
+        verifyCallback != null
+    val offerDualVerifyAndRetry = state == LinDoMascotState.NetworkError &&
+        !isSiteVerify &&
+        verifyCallback != null &&
+        shouldOfferChallenge429ManualVerifyAction(
+            message = displayMessage,
+            isChallenge429 = isChallenge429,
+            verifyAttentionNeeded = verifyAttentionNeeded,
+            hasActiveRateLimitCountdown = hasActiveCountdown
+        )
     val isPermissionOrAuth = errorKind == UiErrorKind.GUEST_LOGIN_REQUIRED ||
         errorKind == UiErrorKind.AUTH_OR_PERMISSION ||
         displayMessage.isAuthOrPermissionError()
     val isGuestLoginNeeded = !isSiteVerify &&
+        !offerDualVerifyAndRetry &&
         !isAuthorized &&
         isPermissionOrAuth &&
         requestGuestLogin != null
     val resolvedIcon = iconOverride ?: when {
         isPermissionOrAuth -> LinDoIcons.FaLock
+        offerDualVerifyAndRetry -> LinDoIcons.ShieldCheck
         state == LinDoMascotState.NetworkError -> LinDoIcons.InfoCircle
         state == LinDoMascotState.Success -> LinDoIcons.Check
         else -> LinDoIcons.Inbox
     }
     val resolvedIconSize = if (resolvedIcon == LinDoIcons.FaLock) 19.dp else 21.dp
     val resolvedAction: (() -> Unit)? = when {
-        isSiteVerify -> ({ openWeb?.invoke("https://linux.do/") })
+        isSiteVerify -> verifyCallback
+        offerDualVerifyAndRetry -> verifyCallback
         isGuestLoginNeeded -> ({ requestGuestLogin?.invoke(LinDoAuthCopy.GUEST_VIEW_CONTENT_TITLE.text, displayMessage) })
         else -> onRetry
     }
     val resolvedActionLabel = when {
         resolvedAction == null -> null
+        offerDualVerifyAndRetry -> LinDoCommonCopy.GO_VERIFY.text
         isSiteVerify && actionLabel == LinDoCommonCopy.RETRY.text -> LinDoCommonCopy.OPEN_WEB_VERIFY.text
         isGuestLoginNeeded && actionLabel == LinDoCommonCopy.RETRY.text -> LinDoCommonCopy.GO_LOGIN.text
         else -> actionLabel
+    }
+    val resolvedActionIcon = when {
+        resolvedAction == null -> null
+        offerDualVerifyAndRetry -> LinDoIcons.ShieldCheck
+        showActionIcon && !isPermissionOrAuth && !isSiteVerify -> LinDoIcons.Refresh
+        else -> null
     }
     LinDoStatusNotice(
         message = displayMessage,
         icon = resolvedIcon,
         iconSize = resolvedIconSize,
         actionLabel = resolvedActionLabel,
-        actionIcon = if (resolvedAction != null && showActionIcon && !isPermissionOrAuth && !isSiteVerify) LinDoIcons.Refresh else null,
-        emphasizeAction = emphasizeAction || isPermissionOrAuth || isSiteVerify,
+        actionIcon = resolvedActionIcon,
+        emphasizeAction = emphasizeAction || isPermissionOrAuth || isSiteVerify || offerDualVerifyAndRetry,
         onAction = resolvedAction,
+        secondaryActionLabel = if (offerDualVerifyAndRetry && onRetry != null) actionLabel else null,
+        secondaryActionIcon = if (offerDualVerifyAndRetry && onRetry != null && showActionIcon) LinDoIcons.Refresh else null,
+        emphasizeSecondaryAction = false,
+        onSecondaryAction = if (offerDualVerifyAndRetry) onRetry else null,
         modifier = modifier
     )
 }
@@ -469,9 +552,14 @@ fun LinDoFeedbackRow(message: String, state: LinDoMascotState, modifier: Modifie
     val palette = LocalPalette.current
     val secondaryText = palette.inkSecondary
     val openWeb = LocalOpenInAppWebUrl.current
+    val hasActiveCountdown = rememberHasActiveRateLimitCountdown()
     val showSiteVerifyAction = state == LinDoMascotState.NetworkError &&
-        message.isSiteVerificationError() &&
-        openWeb != null
+        openWeb != null &&
+        (message.isSiteVerificationError() || shouldOfferChallenge429ManualVerifyAction(
+            message = message,
+            verifyAttentionNeeded = NetworkPolicyEngine.verifyAttentionNeeded,
+            hasActiveRateLimitCountdown = hasActiveCountdown
+        ))
     Row(
         modifier = modifier
             .then(if (showSiteVerifyAction) Modifier.fillMaxWidth() else Modifier)
@@ -580,14 +668,37 @@ fun LinDoMascotGallery(onClose: () -> Unit, onThemeChanged: (Boolean) -> Unit = 
 /** Inline failure is never represented by the successful-empty illustration. */
 @Composable
 fun LinDoLoadFailure(message: String, onRetry: () -> Unit) {
+    LinDoLoadFailure(message = message, isChallenge429 = false, onVerify = null, onRetry = onRetry)
+}
+
+@Composable
+fun LinDoLoadFailure(
+    message: String,
+    isChallenge429: Boolean,
+    onVerify: (() -> Unit)? = null,
+    onRetry: () -> Unit
+) {
     val palette = LocalPalette.current
     val secondaryText = palette.inkSecondary
     val openWeb = LocalOpenInAppWebUrl.current
     val requestGuestLogin = LocalRequestGuestLogin.current
     val isAuthorized = UserApiKeyAuthManager.isAuthorized()
     val errorKind = UiErrorKind.classify(message, isAuthorized)
-    val isSiteVerify = (errorKind == UiErrorKind.SITE_VERIFICATION || message.isSiteVerificationError()) && openWeb != null
+    val hasActiveCountdown = rememberHasActiveRateLimitCountdown()
+    val verifyCallback: (() -> Unit)? = onVerify ?: openWeb?.let { open ->
+        { open("https://linux.do/challenge#lindo-verify") }
+    }
+    val isSiteVerify = (errorKind == UiErrorKind.SITE_VERIFICATION || message.isSiteVerificationError()) && verifyCallback != null
+    val offerDualVerifyAndRetry = !isSiteVerify &&
+        verifyCallback != null &&
+        shouldOfferChallenge429ManualVerifyAction(
+            message = message,
+            isChallenge429 = isChallenge429,
+            verifyAttentionNeeded = NetworkPolicyEngine.verifyAttentionNeeded,
+            hasActiveRateLimitCountdown = hasActiveCountdown
+        )
     val isGuestLogin = !isSiteVerify &&
+        !offerDualVerifyAndRetry &&
         !isAuthorized &&
         requestGuestLogin != null &&
         (errorKind == UiErrorKind.GUEST_LOGIN_REQUIRED || message.isAuthOrPermissionError())
@@ -615,10 +726,25 @@ fun LinDoLoadFailure(message: String, onRetry: () -> Unit) {
             lineHeight = 18.sp,
             color = secondaryText
         )
+        if (offerDualVerifyAndRetry) {
+            TextButton(
+                onClick = verifyCallback!!,
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+            ) {
+                Text(
+                    text = LinDoCommonCopy.GO_VERIFY.text,
+                    fontSize = 11.8.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.activeChipText,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+        }
         TextButton(
             onClick = {
                 when {
-                    isSiteVerify -> openWeb?.invoke("https://linux.do/")
+                    isSiteVerify -> verifyCallback?.invoke()
                     isGuestLogin -> requestGuestLogin?.invoke(LinDoAuthCopy.GUEST_VIEW_CONTENT_TITLE.text, message)
                     else -> onRetry()
                 }
@@ -642,7 +768,9 @@ fun LinDoLoadFailure(message: String, onRetry: () -> Unit) {
                 },
                 fontSize = 11.8.sp,
                 fontWeight = if (highlightAction) FontWeight.SemiBold else FontWeight.Normal,
-                color = actionColor
+                color = actionColor,
+                maxLines = 1,
+                softWrap = false
             )
         }
     }

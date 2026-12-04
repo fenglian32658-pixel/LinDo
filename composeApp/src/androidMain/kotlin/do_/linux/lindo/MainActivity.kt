@@ -90,6 +90,7 @@ import do_.linux.lindo.core.network.AuthenticatedUserProfile
 import do_.linux.lindo.core.network.CF_MITIGATED_CHALLENGE_PREFIX
 import do_.linux.lindo.core.network.CfClearanceAuthority
 import do_.linux.lindo.core.network.CookieSentinel
+import do_.linux.lindo.core.network.ForegroundChallenge429Action
 import do_.linux.lindo.core.network.NetworkPolicyEngine
 import do_.linux.lindo.core.network.VerifyPresentation
 import do_.linux.lindo.core.network.WebPagePurpose
@@ -2845,6 +2846,7 @@ class MainActivity : ComponentActivity() {
                                 do_.linux.lindo.core.network.NetworkPolicyEngine.cf429Classifier.reset()
                                 do_.linux.lindo.core.network.NetworkPolicyEngine.backgroundChallengeTracker.reset()
                                 LinuxDoRepository.clearChallengeCooldown()
+                                LinuxDoRepository.clearLocalChallengeRateLimitCooldown()
                                 PlatformSessionRecovery.forumConnection.reset()
                                 refreshApiWebViewOriginAfterVerify(forceReload = false)
                             }
@@ -3262,29 +3264,64 @@ class MainActivity : ComponentActivity() {
             return 0 to enriched
         }
 
-        if (isChallengeResponse(bridgeResult) && !isBackground && bridgeResult?.first != 429) {
-            withContext(Dispatchers.Main.immediate) {
-                if (requestAccount != UserApiKeyAuthManager.sessionGeneration || NetworkRecoveryPolicy.androidVerifying) return@withContext
-                if (verificationWindowAtDispatch != lastCompletedVerificationWindow) {
+        if (isChallengeResponse(bridgeResult) && !isBackground) {
+            if (bridgeResult?.first == 429) {
+                withContext(Dispatchers.Main.immediate) {
+                    if (requestAccount != UserApiKeyAuthManager.sessionGeneration || NetworkRecoveryPolicy.androidVerifying) return@withContext
+                    if (verificationWindowAtDispatch != lastCompletedVerificationWindow) {
+                        LinDoDiagnosticLogger.info(DiagnosticCategory.NETWORK, "SiteVerify",
+                            "Challenge-429 response arrived after verification completed (method=$method, status=429)")
+                        return@withContext
+                    }
+                    when (
+                        val action = NetworkPolicyEngine.handleForegroundChallenge429(
+                            status = 429,
+                            rawBody = bridgeResult.second,
+                            retryAfterHeader = rawRetryAfter,
+                            hasHealthyIncumbent = CfClearanceAuthority.hasHealthyIncumbent()
+                        )
+                    ) {
+                        ForegroundChallenge429Action.Ignore -> Unit
+                        is ForegroundChallenge429Action.ShortCooldown -> {
+                            LinuxDoRepository.noteForegroundChallenge429ShortCooldown(action.cooldownMs)
+                            LinDoDiagnosticLogger.info(DiagnosticCategory.NETWORK, "SiteVerify",
+                                "Foreground challenge-429 protected healthy incumbent with short cooldown (${action.cooldownMs}ms, method=$method, streak=${NetworkPolicyEngine.cf429Classifier.currentConsecutiveHits()})")
+                        }
+                        ForegroundChallenge429Action.EscalatePassiveAttention -> {
+                            val topic = if (isReply) formParams?.get("topic_id")?.toLongOrNull()?.takeIf { it > 0 } else null
+                            val page = topic?.let { "https://linux.do/t/$it" } ?: AndroidForumRead.fromRequest(url, method, headers)?.pageUrl()
+                            if (topic != null || verificationPage?.first != requestAccount) {
+                                verificationPage = page?.let { requestAccount to it }
+                            }
+                            LinDoDiagnosticLogger.info(DiagnosticCategory.NETWORK, "SiteVerify",
+                                "Foreground challenge-429 escalated to passive verify attention (method=$method, streak=${NetworkPolicyEngine.cf429Classifier.currentConsecutiveHits()}, autoPopup=false)")
+                        }
+                    }
+                }
+            } else {
+                withContext(Dispatchers.Main.immediate) {
+                    if (requestAccount != UserApiKeyAuthManager.sessionGeneration || NetworkRecoveryPolicy.androidVerifying) return@withContext
+                    if (verificationWindowAtDispatch != lastCompletedVerificationWindow) {
+                        LinDoDiagnosticLogger.info(DiagnosticCategory.NETWORK, "SiteVerify",
+                            "Challenge response arrived after verification completed (method=$method, status=${bridgeResult?.first})")
+                        return@withContext
+                    }
+                    dispatchedClearances.forEach { CfClearanceAuthority.noteChallenged(it) }
+                    ScreenTrackEngine.pauseAndDropForSiteVerification()
+                    val topic = if (isReply) formParams?.get("topic_id")?.toLongOrNull()?.takeIf { it > 0 } else null
+                    val page = topic?.let { "https://linux.do/t/$it" } ?: AndroidForumRead.fromRequest(url, method, headers)?.pageUrl()
+                    if (topic != null || verificationPage?.first != requestAccount) {
+                        verificationPage = page?.let { requestAccount to it }
+                    }
+                    NetworkPolicyEngine.updateVerifyAttentionNeeded(true)
                     LinDoDiagnosticLogger.info(DiagnosticCategory.NETWORK, "SiteVerify",
-                        "Challenge response arrived after verification completed (method=$method, status=${bridgeResult?.first})")
-                    return@withContext
-                }
-                dispatchedClearances.forEach { CfClearanceAuthority.noteChallenged(it) }
-                ScreenTrackEngine.pauseAndDropForSiteVerification()
-                val topic = if (isReply) formParams?.get("topic_id")?.toLongOrNull()?.takeIf { it > 0 } else null
-                val page = topic?.let { "https://linux.do/t/$it" } ?: AndroidForumRead.fromRequest(url, method, headers)?.pageUrl()
-                if (topic != null || verificationPage?.first != requestAccount) {
-                    verificationPage = page?.let { requestAccount to it }
-                }
-                NetworkPolicyEngine.updateVerifyAttentionNeeded(true)
-                LinDoDiagnosticLogger.info(DiagnosticCategory.NETWORK, "SiteVerify",
-                    "Site requested verification (method=$method, status=${bridgeResult?.first}, replay=false)")
-                if (page != null && bridgeResult?.first == 403 && bridgeResult.second.startsWith(CF_MITIGATED_CHALLENGE_PREFIX) &&
-                    canPresentSiteVerification(isReply)
-                ) {
-                    activityScope.launch(Dispatchers.Main.immediate) {
-                        verifyInteractiveChallengeSession(presentation = VerifyPresentation.BLOCKING)
+                        "Site requested verification (method=$method, status=${bridgeResult?.first}, replay=false)")
+                    if (page != null && bridgeResult?.first == 403 && bridgeResult.second.startsWith(CF_MITIGATED_CHALLENGE_PREFIX) &&
+                        canPresentSiteVerification(isReply)
+                    ) {
+                        activityScope.launch(Dispatchers.Main.immediate) {
+                            verifyInteractiveChallengeSession(presentation = VerifyPresentation.BLOCKING)
+                        }
                     }
                 }
             }
@@ -5067,7 +5104,7 @@ internal fun AndroidWebLoginModal(
                                 val ray = response.responseHeaders.orEmpty().entries.firstOrNull { it.key.equals("cf-ray", true) }?.value
                                     ?.takeIf { it.matches(Regex("[a-fA-F0-9]{12,24}(?:-[A-Za-z0-9]{2,8})?")) }
                                 if (challenged) sawChallenge = true
-                                if (challenged && response.statusCode == 403) {
+                                if (challenged && (response.statusCode == 403 || response.statusCode == 429)) {
                                     challengeResponses++
                                 }
                                 LinDoDiagnosticLogger.info(

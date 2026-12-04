@@ -880,6 +880,7 @@ private fun LinearPulseLoadingFooter(
     loadingText: String = LinDoCommonCopy.LOADING.text,
     moreText: String = LinDoCommonCopy.LOAD_MORE.text,
     errorText: String = LinDoCommonCopy.NETWORK_ERROR.text,
+    errorIsChallenge429: Boolean = false,
     doneText: String = LinDoCommonCopy.NO_MORE.text,
     useIconArtwork: Boolean = false,
     onRefreshAtEnd: (() -> Unit)? = null,
@@ -889,7 +890,17 @@ private fun LinearPulseLoadingFooter(
 ) {
     val palette = LocalPalette.current
     val openWebUrl = LocalOpenInAppWebUrl.current
+    val hasActiveCountdown = rememberHasActiveRateLimitCountdown()
     val needsVerify = isError && errorText.isSiteVerificationError() && openWebUrl != null
+    val offerDualVerify = isError &&
+        !needsVerify &&
+        openWebUrl != null &&
+        shouldOfferChallenge429ManualVerifyAction(
+            message = errorText,
+            isChallenge429 = errorIsChallenge429,
+            verifyAttentionNeeded = do_.linux.lindo.core.network.NetworkPolicyEngine.verifyAttentionNeeded,
+            hasActiveRateLimitCountdown = hasActiveCountdown
+        )
     val currentOnLoadMore by androidx.compose.runtime.rememberUpdatedState(onLoadMore)
     LaunchedEffect(autoLoadWhenVisible, hasMore, isLoadingMore, isError, loadedCount) {
         if (autoLoadWhenVisible && hasMore && !isLoadingMore && !isError && loadedCount > 0) {
@@ -958,6 +969,7 @@ private fun LinearPulseLoadingFooter(
                 !hasMore -> endStatusText?.takeIf { it.isNotBlank() } ?: doneText
                 else -> moreText
             },
+            modifier = if (isError) Modifier.weight(1f, fill = false) else Modifier,
             color = palette.inkSecondary,
             fontSize = 12.sp,
             fontWeight = FontWeight.Normal,
@@ -1001,9 +1013,25 @@ private fun LinearPulseLoadingFooter(
                     text = LinDoCommonCopy.GO_VERIFY.text,
                     color = palette.activeChipText,
                     fontSize = 11.8.sp,
-                    fontWeight = FontWeight.SemiBold
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    softWrap = false
                 )
             } else {
+                if (offerDualVerify) {
+                    Text(
+                        text = LinDoCommonCopy.GO_VERIFY.text,
+                        color = palette.activeChipText,
+                        fontSize = 11.8.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier
+                            .clickable { openWebUrl?.invoke("https://linux.do/challenge#lindo-verify") }
+                            .padding(horizontal = 4.dp, vertical = 2.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                }
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(3.dp)
@@ -1018,7 +1046,9 @@ private fun LinearPulseLoadingFooter(
                         text = LinDoCommonCopy.RETRY.text,
                         color = palette.inkSecondary,
                         fontSize = 11.8.sp,
-                        fontWeight = FontWeight.Medium
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        softWrap = false
                     )
                 }
             }
@@ -1966,7 +1996,9 @@ internal fun LinDoApp(
     var isLoadingMoreTopics by remember { mutableStateOf(false) }
     var loadMoreError by remember { mutableStateOf(false) }
     var loadMoreErrorMessage by remember { mutableStateOf(LinDoCommonCopy.NETWORK_ERROR.text) }
+    var loadMoreErrorIsChallenge429 by remember { mutableStateOf(false) }
     var feedError by remember { mutableStateOf<String?>(null) }
+    var feedErrorIsChallenge429 by remember { mutableStateOf(false) }
     var refreshUpToDateNotice by remember { mutableStateOf(false) }
     var loadTopicsJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     var loadMoreJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
@@ -2116,6 +2148,7 @@ internal fun LinDoApp(
                     do_.linux.lindo.core.network.NetworkPolicyEngine.cf429Classifier.reset()
                     do_.linux.lindo.core.network.NetworkPolicyEngine.backgroundChallengeTracker.reset()
                     LinuxDoRepository.clearChallengeCooldown()
+                    LinuxDoRepository.clearLocalChallengeRateLimitCooldown()
                     PlatformSessionRecovery.verifyPillVisible = false
                     verificationFeedbackNotice = "论坛连接已恢复"
                     siteVerificationRestoreVersion++
@@ -2379,7 +2412,9 @@ internal fun LinDoApp(
         isLoadingMoreTopics = false
         isLoadingDetail = false
         feedError = null
+        feedErrorIsChallenge429 = false
         loadMoreError = false
+        loadMoreErrorIsChallenge429 = false
         currentPage = 0
         hasMoreTopics = true
         pendingFeedSnapshot = PendingFeedSnapshot()
@@ -2474,7 +2509,9 @@ internal fun LinDoApp(
             isLoadingMoreTopics = false
             loadMoreError = false
             loadMoreErrorMessage = LinDoCommonCopy.NETWORK_ERROR.text
+            loadMoreErrorIsChallenge429 = false
             feedError = null
+            feedErrorIsChallenge429 = false
             if (!isManualRefresh) {
                 refreshUpToDateNotice = false
             }
@@ -2526,7 +2563,9 @@ internal fun LinDoApp(
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (error: Exception) {
-                val errMsg = (error as? ApiReadException)?.message ?: LinDoCommonCopy.LOAD_FAILED.text
+                val apiErr = error as? ApiReadException
+                val errMsg = apiErr?.message ?: LinDoCommonCopy.LOAD_FAILED.text
+                feedErrorIsChallenge429 = apiErr?.isChallenge429 == true
                 if (!isManualRefresh || topics.isEmpty()) {
                     topics = emptyList()
                     currentPage = 0
@@ -2579,6 +2618,7 @@ internal fun LinDoApp(
         loadMoreJob = scope.launch {
             isLoadingMoreTopics = true
             loadMoreError = false
+            loadMoreErrorIsChallenge429 = false
             try {
                 if (retryingAfterError) {
                     LinuxDoRepository.prepareForManualRecovery()
@@ -2598,8 +2638,10 @@ internal fun LinDoApp(
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (err: Throwable) {
-                loadMoreErrorMessage = (err as? ApiReadException)?.message?.takeIf { it.isNotBlank() }
+                val apiErr = err as? ApiReadException
+                loadMoreErrorMessage = apiErr?.message?.takeIf { it.isNotBlank() }
                     ?: LinDoCommonCopy.NETWORK_ERROR.text
+                loadMoreErrorIsChallenge429 = apiErr?.isChallenge429 == true
                 loadMoreError = true
             } finally {
                 isLoadingMoreTopics = false
@@ -3025,15 +3067,28 @@ internal fun LinDoApp(
 
     LaunchedEffect(siteVerificationRestoreVersion) {
         if (siteVerificationRestoreVersion == 0) return@LaunchedEffect
-        if ((!isAuthorized && !isGuestMode) || LinuxDoRepository.isRateLimitedNow() || currentTab != MainTab.HOME) return@LaunchedEffect
+        if ((!isAuthorized && !isGuestMode) || LinuxDoRepository.hasActiveServerRateLimitWait() || currentTab != MainTab.HOME) return@LaunchedEffect
         val summary = activeTopicSummary
-        if ((mobileShowingDetail || isWideLayout) && summary != null && !isLoadingDetail &&
-            activeTopicDetail?.loadError.isSiteVerificationError()) {
-            openTopic(summary, activeTargetPostNumber, isManualRetry = true)
-        } else if ((isWideLayout || !mobileShowingDetail) && !isLoadingTopics && feedError.isSiteVerificationError()) {
-            loadTopics(currentSort, selectedCategoryId, selectedTag, currentTopPeriod, isManualRefresh = true)
-        } else if ((isWideLayout || !mobileShowingDetail) && loadMoreError && !isLoadingMoreTopics && loadMoreErrorMessage.isSiteVerificationError()) {
-            loadNextPageTopics(forcePrepareRecovery = true)
+        val detailNeedsReload = activeTopicDetail?.let { detail ->
+            detail.loadError.isVerificationRecoverableError(detail.loadErrorIsChallenge429)
+        } == true
+        val feedNeedsReload = feedError.isVerificationRecoverableError(feedErrorIsChallenge429)
+        val loadMoreNeedsReload = loadMoreErrorMessage.isVerificationRecoverableError(loadMoreErrorIsChallenge429)
+        val reloadDetail = (mobileShowingDetail || isWideLayout) && summary != null && !isLoadingDetail && detailNeedsReload
+        val reloadFeed = (isWideLayout || !mobileShowingDetail) && !isLoadingTopics && feedNeedsReload
+        val reloadLoadMore = !reloadFeed && (isWideLayout || !mobileShowingDetail) && loadMoreError && !isLoadingMoreTopics && loadMoreNeedsReload
+        if (reloadDetail) {
+            openTopic(summary!!, activeTargetPostNumber, isManualRetry = true)
+        }
+        if (reloadFeed || reloadLoadMore) {
+            if (reloadDetail) {
+                kotlinx.coroutines.delay(250L)
+            }
+            if (reloadFeed) {
+                loadTopics(currentSort, selectedCategoryId, selectedTag, currentTopPeriod, isManualRefresh = true)
+            } else if (reloadLoadMore) {
+                loadNextPageTopics(forcePrepareRecovery = true)
+            }
         }
     }
 
@@ -3760,7 +3815,7 @@ internal fun LinDoApp(
         if (currentTab != MainTab.HOME || (mobileShowingDetail && !isWideLayout)) return
         if (currentSort == FeedSortFilter.TOP || currentSort == FeedSortFilter.FOLLOW) return
         if (activeWebLoginUrl != null ||
-            feedError.isSiteVerificationError() ||
+            feedError.isVerificationRecoverableError(feedErrorIsChallenge429) ||
             LinuxDoRepository.isChallengeCooldownActive() ||
             LinuxDoRepository.isRateLimitedNow()
         ) return
@@ -4470,9 +4525,11 @@ internal fun LinDoApp(
                                                             hasMoreTopics = hasMoreTopics,
                                                             loadMoreError = loadMoreError,
                                                             loadMoreErrorMessage = loadMoreErrorMessage,
+                                                            loadMoreErrorIsChallenge429 = loadMoreErrorIsChallenge429,
                                                             navigationDockHeight = navigationDockHeight,
                                                             useWideFeedSurface = true,
                                                             errorMessage = feedError,
+                                                            errorIsChallenge429 = feedErrorIsChallenge429,
                                                             refreshUpToDateNotice = refreshUpToDateNotice,
                                                             pendingNewCount = pendingNewCount,
                                                             enableAnimations = enableAnimations,
@@ -4795,7 +4852,9 @@ internal fun LinDoApp(
                                                 hasMoreTopics = hasMoreTopics,
                                                 loadMoreError = loadMoreError,
                                                 loadMoreErrorMessage = loadMoreErrorMessage,
+                                                loadMoreErrorIsChallenge429 = loadMoreErrorIsChallenge429,
                                                 errorMessage = feedError,
+                                                errorIsChallenge429 = feedErrorIsChallenge429,
                                                 refreshUpToDateNotice = refreshUpToDateNotice,
                                                 pendingNewCount = pendingNewCount,
                                                 enableAnimations = enableAnimations,
@@ -5483,6 +5542,9 @@ internal fun LinDoApp(
                             PlatformSessionRecovery.verifying = false
                             PlatformSessionRecovery.verifyPillVisible = false
                             do_.linux.lindo.core.network.NetworkPolicyEngine.clearVerifyAttentionAndSnooze()
+                            do_.linux.lindo.core.network.NetworkPolicyEngine.cf429Classifier.reset()
+                            LinuxDoRepository.clearChallengeCooldown()
+                            LinuxDoRepository.clearLocalChallengeRateLimitCooldown()
                             lastSiteVerifiedAtMs = System.currentTimeMillis()
                             verificationFeedbackNotice = "安全验证已刷新"
                             if (!hasEmbeddedWebLogin) {
@@ -5583,6 +5645,9 @@ internal fun LinDoApp(
                                             verificationFeedbackNotice = null
                                             checkPassedConnection(explicitRetry = false)
                                         } else {
+                                            do_.linux.lindo.core.network.NetworkPolicyEngine.cf429Classifier.reset()
+                                            LinuxDoRepository.clearChallengeCooldown()
+                                            LinuxDoRepository.clearLocalChallengeRateLimitCooldown()
                                             verificationFeedbackNotice = "安全验证已刷新"
                                             finishVerifyWaiters(VerificationDialogResult.Passed)
                                             siteVerificationRestoreVersion++
@@ -6650,9 +6715,11 @@ internal fun CommunityHomeFeedPane(
     hasMoreTopics: Boolean = true,
     loadMoreError: Boolean = false,
     loadMoreErrorMessage: String = LinDoCommonCopy.NETWORK_ERROR.text,
+    loadMoreErrorIsChallenge429: Boolean = false,
     navigationDockHeight: Dp = 0.dp,
     useWideFeedSurface: Boolean = false,
     errorMessage: String?,
+    errorIsChallenge429: Boolean = false,
     refreshUpToDateNotice: Boolean = false,
     pendingNewCount: Int = 0,
     enableAnimations: Boolean,
@@ -7512,7 +7579,9 @@ internal fun CommunityHomeFeedPane(
                                 },
                                 showActionIcon = !needsLogin && !needsSiteVerify,
                                 emphasizeAction = needsLogin || needsSiteVerify,
-                                useIconArtwork = true
+                                useIconArtwork = true,
+                                isChallenge429 = errorIsChallenge429,
+                                onVerify = { onOpenWebUrl("https://linux.do/challenge#lindo-verify") }
                             )
                         } else {
                             LinDoEmptyState(
@@ -7554,6 +7623,8 @@ internal fun CommunityHomeFeedPane(
                                     ) {
                                         LinDoLoadFailure(
                                             message = errorMessage,
+                                            isChallenge429 = errorIsChallenge429,
+                                            onVerify = { onOpenWebUrl("https://linux.do/challenge#lindo-verify") },
                                             onRetry = onRefresh
                                         )
                                     }
@@ -7739,6 +7810,7 @@ internal fun CommunityHomeFeedPane(
                                     isError = loadMoreError,
                                     autoLoadWhenVisible = false,
                                     errorText = loadMoreErrorMessage,
+                                    errorIsChallenge429 = loadMoreErrorIsChallenge429,
                                     useIconArtwork = true,
                                     onLoadMore = onLoadMore
                                 )
@@ -9463,23 +9535,6 @@ internal fun CommunityTopicReaderPane(
         }
     }
 
-    LaunchedEffect(netRestoreVer, siteVerifyVer) {
-        val activeVerify = siteVerifyVer > 0 && siteVerifyVer != lastHandledSiteVerifyVer
-        val activeNet = netRestoreVer > 0 && netRestoreVer != lastHandledNetRestoreVer
-        if (activeVerify) lastHandledSiteVerifyVer = siteVerifyVer
-        if (activeNet) lastHandledNetRestoreVer = netRestoreVer
-        if (!activeVerify && !activeNet) return@LaunchedEffect
-        if (activeVerify) {
-            if (loadMorePostsError || floorLoadError != null) {
-                loadMoreFloorBatch(20, earlier = loadingEarlierPosts, isManualRetry = true)
-            }
-            val jumpTarget = pendingJumpFloor
-            if (navigationError != null && jumpTarget != null) {
-                jumpToFloor(jumpTarget, returnTo = pendingReturnFloor, exact = pendingJumpRequiresExact, isManualRetry = true)
-            }
-        }
-    }
-
     fun loadMiddleGapBatch(gapIds: List<Int>, fromBelow: Boolean, retry: Boolean) {
         val current = detail ?: return
         if (changingReaderFilter || filterMode != TopicRepliesFilterMode.ALL ||
@@ -9773,8 +9828,14 @@ internal fun CommunityTopicReaderPane(
             lastHandledSiteVerifyVer = siteVerifyVer
             lastHandledNetRestoreVer = netRestoreVer
             if (activeVerify) {
-                if (bookmarkError.isSiteVerificationError()) bookmarkError = null
-                if (deletePostError.isSiteVerificationError()) deletePostError = null
+                if (inlineReplyCache.values.any { it.error != null }) {
+                    inlineReplyCache.entries.removeAll { it.value.error != null }
+                }
+                if (failedGaps.isNotEmpty()) {
+                    failedGaps.clear()
+                }
+                if (bookmarkError.isVerificationRecoverableError()) bookmarkError = null
+                if (deletePostError.isVerificationRecoverableError()) deletePostError = null
             }
             val currentFloorErr = floorLoadError ?: LinDoReaderCopy.FLOOR_LOAD_FAILED.text.takeIf { loadMorePostsError }
             if (currentFloorErr != null && (activeVerify || isTransientRecoverableLoadError(currentFloorErr))) {
@@ -10779,7 +10840,9 @@ internal fun CommunityTopicReaderPane(
                                 else -> LinDoCommonCopy.RETRY.text
                             },
                             showActionIcon = !needsLogin && !detail.unavailable && !needsSiteVerify,
-                            emphasizeAction = needsLogin || needsSiteVerify
+                            emphasizeAction = needsLogin || needsSiteVerify,
+                            isChallenge429 = detail.loadErrorIsChallenge429,
+                            onVerify = { onOpenWebUrl("https://linux.do/t/topic/${summary.id}#lindo-verify") }
                         )
                     }
                 }
@@ -14860,7 +14923,7 @@ internal fun CommunityMessagesScreen(
         if (activeVerify || passiveRestore) {
             lastHandledSiteVerifyVer = siteVerifyVer
             lastHandledNetRestoreVer = netRestoreVer
-            if (activeVerify && markAllError.isSiteVerificationError()) {
+            if (activeVerify && markAllError.isVerificationRecoverableError()) {
                 markAllError = null
             }
             if (isAuthorized) {
@@ -20555,7 +20618,7 @@ private fun UserNotificationsSheet(
         if (activeVerify || passiveRestore) {
             lastHandledSiteVerifyVer = siteVerifyVer
             lastHandledNetRestoreVer = netRestoreVer
-            if (activeVerify && markAllError.isSiteVerificationError()) {
+            if (activeVerify && markAllError.isVerificationRecoverableError()) {
                 markAllError = null
             }
             if (!isLoading && loadError != null && (activeVerify || isTransientRecoverableLoadError(loadError))) {
@@ -23064,7 +23127,7 @@ private fun EditProfileModalSheet(
         if (activeVerify || passiveRestore) {
             lastHandledSiteVerifyVer = siteVerifyVer
             lastHandledNetRestoreVer = netRestoreVer
-            if (activeVerify && statusMessage.isSiteVerificationError()) {
+            if (activeVerify && statusMessage.isVerificationRecoverableError()) {
                 statusMessage = null
             }
             if (!isLoading && loadError != null && (activeVerify || isTransientRecoverableLoadError(loadError))) {
@@ -23547,7 +23610,7 @@ private fun UserFollowNetworkSheet(
         if (activeVerify || passiveRestore) {
             lastHandledSiteVerifyVer = siteVerifyVer
             lastHandledNetRestoreVer = netRestoreVer
-            if (activeVerify && followActionError.isSiteVerificationError()) {
+            if (activeVerify && followActionError.isVerificationRecoverableError()) {
                 followActionError = null
             }
             if (!isLoading && loadError != null && (activeVerify || isTransientRecoverableLoadError(loadError))) {
@@ -23835,7 +23898,7 @@ private fun UserAccountPreferencesSheet(
         if (activeVerify || passiveRestore) {
             lastHandledSiteVerifyVer = siteVerifyVer
             lastHandledNetRestoreVer = netRestoreVer
-            if (activeVerify && toggleError.isSiteVerificationError()) {
+            if (activeVerify && toggleError.isVerificationRecoverableError()) {
                 toggleError = null
             }
             if (!isLoading && (activeVerify || (snapshot == null && loadError != null && isTransientRecoverableLoadError(loadError)))) {

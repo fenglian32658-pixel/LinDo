@@ -71,6 +71,40 @@ fun String?.isSiteVerificationError(): Boolean {
         this.contains("站点验证")
 }
 
+/**
+ * 识别 Cloudflare 托管挑战型 HTTP 429 错误文案（独立于 `isSiteVerificationError()`，避免污染既有抗循环不变量）。
+ */
+fun String?.isChallenge429Error(): Boolean {
+    if (this.isNullOrBlank()) return false
+    return this.contains(LinDoNetworkCopy.SITE_CHECK_RATE_LIMITED.text)
+}
+
+/**
+ * 判定加载失败视图在手动站点验证完成后是否应自动重载（覆盖 403 站点验证与挑战型 429 错误）。
+ */
+fun String?.isVerificationRecoverableError(isChallenge429: Boolean = false): Boolean =
+    isChallenge429 || this.isSiteVerificationError() || this.isChallenge429Error()
+
+/**
+ * 判定当前失败面板是否应提供非阻塞双按钮「去验证」+「重试」逃生舱：
+ * - Cloudflare 挑战型 HTTP 429（无服务端限流倒计时）；
+ * - 或全局 `verifyAttentionNeeded == true` 且当前为无倒计时的限流错误；
+ * - 真实 Discourse JSON 429（存在倒计时，或非挑战型限流且无 `verifyAttentionNeeded`）返回 `false`。
+ */
+fun shouldOfferChallenge429ManualVerifyAction(
+    message: String?,
+    isChallenge429: Boolean = false,
+    verifyAttentionNeeded: Boolean = false,
+    hasActiveRateLimitCountdown: Boolean = false
+): Boolean {
+    if (hasActiveRateLimitCountdown) return false
+    if (isChallenge429 || message.isChallenge429Error()) return true
+    if (!verifyAttentionNeeded) return false
+    val clean = message?.trim().orEmpty()
+    if (clean.isEmpty()) return false
+    return clean.contains("频繁") || clean.contains("429") || clean.contains("限流")
+}
+
 fun String?.isAuthOrPermissionError(): Boolean {
     if (this.isNullOrBlank()) return false
     return this.contains("权限") ||

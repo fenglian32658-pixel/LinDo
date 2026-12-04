@@ -471,6 +471,7 @@ data class TopicDetailModel(
     val posts: List<PostItemModel> = emptyList(),
     val streamIds: List<Int> = emptyList(),
     val loadError: String? = null,
+    val loadErrorIsChallenge429: Boolean = false,
     val originalPosterUsername: String? = null,
     val originalPosterDisplayName: String? = null,
     val originalPosterAvatarTemplate: String? = null,

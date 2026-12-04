@@ -6,7 +6,7 @@ import {
   useRateLimitAutoRecovery,
 } from "../lib/api";
 import { usePaneHeader } from "../lib/usePaneHeader";
-import { forumRecoveryAction } from "../lib/verificationStatus";
+import { forumRecoveryAction, shouldOfferManualVerifyEscape } from "../lib/verificationStatus";
 import {
   formatCompactCount,
   formatRelativeTime,
@@ -39,8 +39,12 @@ interface HomeFeedPaneProps {
   isLoadingMore: boolean;
   hasMore: boolean;
   errorMessage: string | null;
+  errorIsChallenge429?: boolean;
   retryAt?: number;
   loadMoreError: string | null;
+  loadMoreErrorIsChallenge429?: boolean;
+  loadMoreRetryAt?: number;
+  cfAttentionNeeded?: boolean;
   isCompact: boolean;
   defaultSearchExpanded?: boolean;
   readFloors: Record<string, number>;
@@ -58,6 +62,8 @@ interface HomeFeedPaneProps {
   onOpenAuth: () => void;
   onTriggerVerify: () => void;
 }
+
+const NOOP_RETRY_CALLBACK = () => {};
 
 const SORT_TABS: Array<{ key: FeedSort; label: string; authOnly?: boolean }> = [
   { key: "latest", label: "最新" },
@@ -335,8 +341,12 @@ export const HomeFeedPane: React.FC<HomeFeedPaneProps> = ({
   isLoadingMore,
   hasMore,
   errorMessage,
+  errorIsChallenge429 = false,
   retryAt = 0,
   loadMoreError,
+  loadMoreErrorIsChallenge429 = false,
+  loadMoreRetryAt = 0,
+  cfAttentionNeeded = false,
   isCompact,
   readFloors,
   onSelectSort,
@@ -510,6 +520,28 @@ export const HomeFeedPane: React.FC<HomeFeedPaneProps> = ({
     errorMessage && (topics.length === 0) ? retryAt : 0,
     onRefresh
   );
+  const inlineFeedRetrySecs = useRateLimitAutoRecovery(
+    errorMessage && topics.length > 0 ? retryAt : 0,
+    NOOP_RETRY_CALLBACK
+  );
+  const moreRetrySecs = useRateLimitAutoRecovery(
+    loadMoreError ? loadMoreRetryAt : 0,
+    NOOP_RETRY_CALLBACK
+  );
+  const showFeedVerifyEscape = shouldOfferManualVerifyEscape({
+    message: errorMessage,
+    isChallenge429: errorIsChallenge429,
+    cfAttentionNeeded,
+    retrySecs: topics.length === 0 ? feedRetrySecs : inlineFeedRetrySecs,
+    retryAt,
+  });
+  const showMoreVerifyEscape = shouldOfferManualVerifyEscape({
+    message: loadMoreError,
+    isChallenge429: loadMoreErrorIsChallenge429,
+    cfAttentionNeeded,
+    retrySecs: moreRetrySecs,
+    retryAt: loadMoreRetryAt,
+  });
 
   const topBar = (
     <div ref={header.ref} className="pointer-events-none sticky top-0 z-20 flex shrink-0 flex-col">
@@ -926,26 +958,57 @@ export const HomeFeedPane: React.FC<HomeFeedPaneProps> = ({
                   ? `请求较频繁，${feedRetrySecs} 秒后自动恢复…`
                   : errorMessage}
               </p>
-              <button
-                type="button"
-                onClick={() => {
-                  if (feedRecoveryAction) {
-                    onTriggerVerify();
-                  } else if (!isAuthorized && errorMessage.includes("登录")) {
-                    onOpenAuth();
-                  } else {
-                    markManualRetryIntent();
-                    onRefresh();
-                  }
-                }}
-                className="mt-3.5 rounded-full px-4 py-1.5 text-[12.5px] font-semibold cursor-pointer transition-opacity hover:opacity-90"
-                style={{
-                  backgroundColor: "var(--publish-btn-bg)",
-                  color: "var(--publish-btn-fg)",
-                }}
-              >
-                {feedRecoveryAction ?? (!isAuthorized && errorMessage.includes("登录") ? "去登录" : "重试")}
-              </button>
+              {showFeedVerifyEscape ? (
+                <div className="mt-3.5 flex items-center justify-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={onTriggerVerify}
+                    className="rounded-full px-4 py-1.5 text-[12.5px] font-semibold cursor-pointer transition-opacity hover:opacity-90"
+                    style={{
+                      backgroundColor: "var(--publish-btn-bg)",
+                      color: "var(--publish-btn-fg)",
+                    }}
+                  >
+                    去验证
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      markManualRetryIntent();
+                      onRefresh();
+                    }}
+                    className="rounded-full px-4 py-1.5 text-[12.5px] font-semibold cursor-pointer transition-opacity hover:opacity-90"
+                    style={{
+                      backgroundColor: "var(--subtle-surface)",
+                      color: "var(--ink-primary)",
+                      border: "0.5px solid var(--hairline)",
+                    }}
+                  >
+                    重试
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (feedRecoveryAction) {
+                      onTriggerVerify();
+                    } else if (!isAuthorized && errorMessage.includes("登录")) {
+                      onOpenAuth();
+                    } else {
+                      markManualRetryIntent();
+                      onRefresh();
+                    }
+                  }}
+                  className="mt-3.5 rounded-full px-4 py-1.5 text-[12.5px] font-semibold cursor-pointer transition-opacity hover:opacity-90"
+                  style={{
+                    backgroundColor: "var(--publish-btn-bg)",
+                    color: "var(--publish-btn-fg)",
+                  }}
+                >
+                  {feedRecoveryAction ?? (!isAuthorized && errorMessage.includes("登录") ? "去登录" : "重试")}
+                </button>
+              )}
             </div>
           ) : (
             <div className="shrink-0 py-1">
@@ -965,26 +1028,57 @@ export const HomeFeedPane: React.FC<HomeFeedPaneProps> = ({
                       ? `刷新较频繁，${feedRetrySecs} 秒后自动恢复…`
                       : errorMessage}
                   </span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (feedRecoveryAction) {
-                        onTriggerVerify();
-                      } else if (!isAuthorized && errorMessage.includes("登录")) {
-                        onOpenAuth();
-                      } else {
-                        markManualRetryIntent();
-                        onRefresh();
-                      }
-                    }}
-                    className="shrink-0 rounded-full px-2.5 py-0.5 text-[11.5px] font-semibold cursor-pointer"
-                    style={{
-                      backgroundColor: "var(--publish-btn-bg)",
-                      color: "var(--publish-btn-fg)",
-                    }}
-                  >
-                    {feedRecoveryAction ?? (!isAuthorized && errorMessage.includes("登录") ? "去登录" : "重试")}
-                  </button>
+                  {showFeedVerifyEscape ? (
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={onTriggerVerify}
+                        className="shrink-0 rounded-full px-2.5 py-0.5 text-[11.5px] font-semibold cursor-pointer"
+                        style={{
+                          backgroundColor: "var(--publish-btn-bg)",
+                          color: "var(--publish-btn-fg)",
+                        }}
+                      >
+                        去验证
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          markManualRetryIntent();
+                          onRefresh();
+                        }}
+                        className="shrink-0 rounded-full px-2.5 py-0.5 text-[11.5px] font-semibold cursor-pointer"
+                        style={{
+                          backgroundColor: "var(--subtle-surface)",
+                          color: "var(--ink-primary)",
+                          border: "0.5px solid var(--hairline)",
+                        }}
+                      >
+                        重试
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (feedRecoveryAction) {
+                          onTriggerVerify();
+                        } else if (!isAuthorized && errorMessage.includes("登录")) {
+                          onOpenAuth();
+                        } else {
+                          markManualRetryIntent();
+                          onRefresh();
+                        }
+                      }}
+                      className="shrink-0 rounded-full px-2.5 py-0.5 text-[11.5px] font-semibold cursor-pointer"
+                      style={{
+                        backgroundColor: "var(--publish-btn-bg)",
+                        color: "var(--publish-btn-fg)",
+                      }}
+                    >
+                      {feedRecoveryAction ?? (!isAuthorized && errorMessage.includes("登录") ? "去登录" : "重试")}
+                    </button>
+                  )}
                 </div>
               )}
 
@@ -1175,17 +1269,47 @@ export const HomeFeedPane: React.FC<HomeFeedPaneProps> = ({
               {/* 底部触底加载栏 / 错误与站点验证恢复栏 */}
               <div ref={sentinelRef} className="flex min-h-[52px] items-center justify-center px-4 py-3">
                 {loadMoreError ? (
-                  <button
-                    type="button"
-                    onClick={moreRecoveryAction ? onTriggerVerify : onLoadMore}
-                    className="lindo-interactive flex items-center gap-2 rounded-full px-3.5 py-1.5 text-[12px]"
-                  >
-                    <MascotExpression expression="surprised" sizePx={22} />
-                    <span style={{ color: "var(--ink-secondary)" }}>{loadMoreError}</span>
-                    <span className="font-semibold" style={{ color: "var(--active-chip-text)" }}>
-                      {moreRecoveryAction ?? "重试"}
-                    </span>
-                  </button>
+                  showMoreVerifyEscape ? (
+                    <div className="flex flex-wrap items-center justify-center gap-2 rounded-full px-3 py-1.5 text-[12px]">
+                      <MascotExpression expression="surprised" sizePx={22} />
+                      <span style={{ color: "var(--ink-secondary)" }}>{loadMoreError}</span>
+                      <button
+                        type="button"
+                        onClick={onTriggerVerify}
+                        className="rounded-full px-2.5 py-0.5 font-semibold cursor-pointer"
+                        style={{
+                          backgroundColor: "var(--publish-btn-bg)",
+                          color: "var(--publish-btn-fg)",
+                        }}
+                      >
+                        去验证
+                      </button>
+                      <button
+                        type="button"
+                        onClick={onLoadMore}
+                        className="rounded-full px-2.5 py-0.5 font-semibold cursor-pointer"
+                        style={{
+                          backgroundColor: "var(--subtle-surface)",
+                          color: "var(--ink-primary)",
+                          border: "0.5px solid var(--hairline)",
+                        }}
+                      >
+                        重试
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={moreRecoveryAction ? onTriggerVerify : onLoadMore}
+                      className="lindo-interactive flex items-center gap-2 rounded-full px-3.5 py-1.5 text-[12px]"
+                    >
+                      <MascotExpression expression="surprised" sizePx={22} />
+                      <span style={{ color: "var(--ink-secondary)" }}>{loadMoreError}</span>
+                      <span className="font-semibold" style={{ color: "var(--active-chip-text)" }}>
+                        {moreRecoveryAction ?? "重试"}
+                      </span>
+                    </button>
+                  )
                 ) : isLoadingMore ? (
                   <span className="flex items-center gap-2 text-[12px]" style={{ color: "var(--ink-secondary)" }}>
                     <MascotExpression expression="wink" sizePx={22} className="animate-bounce" />

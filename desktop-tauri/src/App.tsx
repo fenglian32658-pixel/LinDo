@@ -197,8 +197,11 @@ export const App: React.FC = () => {
   const manualVerifyInFlight = useRef(false);
   const verificationBlocked = useRef({ feed: false, more: false, reader: false, message: false });
   const [feedError, setFeedError] = useState<string | null>(null);
+  const [feedErrorIsChallenge429, setFeedErrorIsChallenge429] = useState(false);
   const [feedRetryAt, setFeedRetryAt] = useState(0);
   const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
+  const [loadMoreErrorIsChallenge429, setLoadMoreErrorIsChallenge429] = useState(false);
+  const [loadMoreRetryAt, setLoadMoreRetryAt] = useState(0);
   const [pendingFeed, setPendingFeed] = useState<PendingFeedSnapshot<TopicSummary>>(() =>
     createEmptyPendingFeedSnapshot()
   );
@@ -218,6 +221,7 @@ export const App: React.FC = () => {
   const [readerLoading, setReaderLoading] = useState(false);
   const [readerFilterLoading, setReaderFilterLoading] = useState(false);
   const [readerError, setReaderError] = useState<string | null>(null);
+  const [readerErrorIsChallenge429, setReaderErrorIsChallenge429] = useState(false);
   const [readerRetryAt, setReaderRetryAt] = useState(0);
   const [targetFloor, setTargetFloor] = useState<number | null>(null);
   const [targetFloorHighlight, setTargetFloorHighlight] = useState(false);
@@ -237,6 +241,7 @@ export const App: React.FC = () => {
   const [msgReaderLoading, setMsgReaderLoading] = useState(false);
   const [msgFilterLoading, setMsgFilterLoading] = useState(false);
   const [msgReaderError, setMsgReaderError] = useState<string | null>(null);
+  const [msgReaderErrorIsChallenge429, setMsgReaderErrorIsChallenge429] = useState(false);
   const [msgReaderRetryAt, setMsgReaderRetryAt] = useState(0);
   const [msgTargetFloor, setMsgTargetFloor] = useState<number | null>(null);
   const [msgTargetFloorHighlight, setMsgTargetFloorHighlight] = useState(false);
@@ -375,10 +380,19 @@ export const App: React.FC = () => {
       ++topicReqSeqRef.current;
       ++msgReqSeqRef.current;
       setTopics([]);
+      setFeedError(null);
+      setFeedErrorIsChallenge429(false);
+      setLoadMoreError(null);
+      setLoadMoreErrorIsChallenge429(false);
+      setLoadMoreRetryAt(0);
       setActiveSummary(null);
       setActiveDetail(null);
+      setReaderError(null);
+      setReaderErrorIsChallenge429(false);
       setMsgSummary(null);
       setMsgDetail(null);
+      setMsgReaderError(null);
+      setMsgReaderErrorIsChallenge429(false);
       setPendingFeed(createEmptyPendingFeedSnapshot());
       setComposerReq(null);
       dispatchVerification({ type: "verified" });
@@ -429,8 +443,11 @@ export const App: React.FC = () => {
         setFeedLoading(true);
       }
       setFeedError(null);
+      setFeedErrorIsChallenge429(false);
       setFeedRetryAt(0);
       setLoadMoreError(null);
+      setLoadMoreErrorIsChallenge429(false);
+      setLoadMoreRetryAt(0);
       setPendingFeed(createEmptyPendingFeedSnapshot());
 
       const trace = `request=${reqGen} sort=${sort} source=${opts?.reason ?? "view"}`;
@@ -458,6 +475,7 @@ export const App: React.FC = () => {
             `${trace} status=${err instanceof SiteError ? err.status : "unknown"} waitingForVerification=${verificationBlocked.current.feed}`);
         }
         setFeedRetryAt(serverRetryDeadline(err));
+        setFeedErrorIsChallenge429(err instanceof SiteError && err.isChallenge429);
         setFeedError(err?.message || "加载动态失败，请重试");
       } finally {
         if (reqGen === feedGenerationRef.current) {
@@ -629,6 +647,7 @@ export const App: React.FC = () => {
         setOnlyOpFilter(nextOnlyOp);
         setSummaryFilter(nextSummary);
         setReaderError(null);
+        setReaderErrorIsChallenge429(false);
         if (instantCached) {
           setReaderFilterLoading(false);
           setActiveDetail((prev) => applyTopicFilterResult(prev, instantCached));
@@ -644,6 +663,8 @@ export const App: React.FC = () => {
         setTargetFloorHighlight(Boolean(opts?.highlightFloor && desiredFloor && desiredFloor > 1));
         setNarrowShowingReader(true);
         setReaderError(null);
+        setReaderErrorIsChallenge429(false);
+        setReaderRetryAt(0);
         setReaderFilterLoading(false);
         if (shouldTrack) {
           recordLocalTopicVisit({
@@ -736,12 +757,14 @@ export const App: React.FC = () => {
         }
         if (isFilterSwitch) {
           setReaderError(null);
+          setReaderErrorIsChallenge429(false);
           setActiveDetail((prev) => applyTopicFilterResult(prev, detail));
           setFilterSettledNonce((n) => n + 1);
           return;
         }
         if (isInPlace) {
           setReaderError(null);
+          setReaderErrorIsChallenge429(false);
           setActiveDetail((prev) => mergeTopicDetailInPlace(prev, detail, nextOnlyOp));
           setTopics((prev) =>
             prev.map((t) =>
@@ -810,6 +833,7 @@ export const App: React.FC = () => {
         }
         verificationBlocked.current.reader = err instanceof SiteError && err.retryReadAfterVerification;
         setReaderRetryAt(serverRetryDeadline(err));
+        setReaderErrorIsChallenge429(err instanceof SiteError && err.isChallenge429);
         setReaderError(msg);
       } finally {
         if (seq === topicReqSeqRef.current) {
@@ -906,6 +930,7 @@ export const App: React.FC = () => {
         setMsgOnlyOp(nextOnlyOp);
         setMsgSummaryFilter(nextSummary);
         setMsgReaderError(null);
+        setMsgReaderErrorIsChallenge429(false);
         const instantCached =
           !nextOnlyOp && !nextSummary ? getCachedTopicDetail(topic.id) : null;
         if (instantCached) {
@@ -923,6 +948,8 @@ export const App: React.FC = () => {
         setMsgTargetFloorHighlight(Boolean(opts?.highlightFloor && desiredFloor && desiredFloor > 1));
         setNarrowShowingReader(true);
         setMsgReaderError(null);
+        setMsgReaderErrorIsChallenge429(false);
+        setMsgReaderRetryAt(0);
         setMsgFilterLoading(false);
         recordLocalTopicVisit({
           topicId: topic.id,
@@ -982,12 +1009,14 @@ export const App: React.FC = () => {
         }
         if (isFilterSwitch) {
           setMsgReaderError(null);
+          setMsgReaderErrorIsChallenge429(false);
           setMsgDetail((prev) => applyTopicFilterResult(prev, detail));
           setMsgFilterSettledNonce((n) => n + 1);
           return;
         }
         if (isInPlace) {
           setMsgReaderError(null);
+          setMsgReaderErrorIsChallenge429(false);
           setMsgDetail((prev) => mergeTopicDetailInPlace(prev, detail, nextOnlyOp));
           return { addedReplies: Math.max(0, detail.postsCount - prevPostsCount) };
         }
@@ -1007,6 +1036,7 @@ export const App: React.FC = () => {
         }
         verificationBlocked.current.message = err instanceof SiteError && err.retryReadAfterVerification;
         setMsgReaderRetryAt(serverRetryDeadline(err));
+        setMsgReaderErrorIsChallenge429(err instanceof SiteError && err.isChallenge429);
         setMsgReaderError(msg);
       } finally {
         if (seq === msgReqSeqRef.current) {
@@ -1946,6 +1976,8 @@ export const App: React.FC = () => {
     verificationBlocked.current.more = false;
     setLoadingMoreTopics(true);
     setLoadMoreError(null);
+    setLoadMoreErrorIsChallenge429(false);
+    setLoadMoreRetryAt(0);
     const generation = feedGenerationRef.current;
     const nextPage = feedPage + 1;
     try {
@@ -1968,6 +2000,8 @@ export const App: React.FC = () => {
     } catch (err: any) {
       if (generation !== feedGenerationRef.current) return;
       verificationBlocked.current.more = err instanceof SiteError && err.retryReadAfterVerification;
+      setLoadMoreRetryAt(serverRetryDeadline(err));
+      setLoadMoreErrorIsChallenge429(err instanceof SiteError && err.isChallenge429);
       setLoadMoreError(err?.message || "加载更多失败");
     } finally {
       if (generation === feedGenerationRef.current) setLoadingMoreTopics(false);
@@ -2441,6 +2475,8 @@ export const App: React.FC = () => {
                         );
                       }}
                       onTriggerVerify={handleReactiveVerify}
+                      cfAttentionNeeded={cfAttentionNeeded && !cfAttentionDismissed}
+                      lastVerifiedAtMs={lastVerifiedAtMs}
                     />
                   ) : (
                     <HomeFeedPane
@@ -2459,8 +2495,12 @@ export const App: React.FC = () => {
                       isLoadingMore={loadingMoreTopics}
                       hasMore={hasMoreTopics}
                       errorMessage={feedError}
+                      errorIsChallenge429={feedErrorIsChallenge429}
                       retryAt={feedRetryAt}
                       loadMoreError={loadMoreError}
+                      loadMoreErrorIsChallenge429={loadMoreErrorIsChallenge429}
+                      loadMoreRetryAt={loadMoreRetryAt}
+                      cfAttentionNeeded={cfAttentionNeeded && !cfAttentionDismissed}
                       isCompact={preferences.compactFeed}
                       defaultSearchExpanded={preferences.defaultSearchExpanded}
                       readFloors={readFloors}
@@ -2568,6 +2608,11 @@ export const App: React.FC = () => {
                         currentTab === "MESSAGES" ? msgFilterSettledNonce : filterSettledNonce
                       }
                       errorMessage={activeRightError}
+                      errorIsChallenge429={
+                        currentTab === "MESSAGES"
+                          ? msgReaderErrorIsChallenge429
+                          : readerErrorIsChallenge429
+                      }
                       retryAt={currentTab === "MESSAGES" ? msgReaderRetryAt : readerRetryAt}
                       targetFloor={activeRightFloor}
                       highlightTargetFloor={activeRightFloorHighlight}
@@ -2711,6 +2756,8 @@ export const App: React.FC = () => {
                   );
                 }}
                 onTriggerVerify={handleReactiveVerify}
+                cfAttentionNeeded={cfAttentionNeeded && !cfAttentionDismissed}
+                lastVerifiedAtMs={lastVerifiedAtMs}
               />
             ) : narrowShowingReader && activeSummary ? (
               <TopicReaderPane
@@ -2720,6 +2767,7 @@ export const App: React.FC = () => {
                 isFilterSwitching={readerFilterLoading}
                 filterSettledNonce={filterSettledNonce}
                 errorMessage={readerError}
+                errorIsChallenge429={readerErrorIsChallenge429}
                 retryAt={readerRetryAt}
                 targetFloor={targetFloor}
                 highlightTargetFloor={targetFloorHighlight}
@@ -2831,8 +2879,12 @@ export const App: React.FC = () => {
                 isLoadingMore={loadingMoreTopics}
                 hasMore={hasMoreTopics}
                 errorMessage={feedError}
+                errorIsChallenge429={feedErrorIsChallenge429}
                 retryAt={feedRetryAt}
                 loadMoreError={loadMoreError}
+                loadMoreErrorIsChallenge429={loadMoreErrorIsChallenge429}
+                loadMoreRetryAt={loadMoreRetryAt}
+                cfAttentionNeeded={cfAttentionNeeded && !cfAttentionDismissed}
                 isCompact={preferences.compactFeed}
                 defaultSearchExpanded={preferences.defaultSearchExpanded}
                 readFloors={readFloors}

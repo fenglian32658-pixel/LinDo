@@ -5,6 +5,34 @@ export function forumRecoveryAction(message: string | null) {
   return message && /验证|challenge/.test(message) ? "去验证" : null;
 }
 
+export function isChallenge429ErrorMessage(message: string | null): boolean {
+  return Boolean(
+    message &&
+      message.includes("站点安全检查返回 HTTP 429") &&
+      !/请在\s*\d+\s*秒后再试/.test(message)
+  );
+}
+
+export function shouldOfferManualVerifyEscape(params: {
+  message: string | null;
+  isChallenge429?: boolean;
+  cfAttentionNeeded?: boolean;
+  retrySecs?: number;
+  retryAt?: number;
+}): boolean {
+  if (!params.message) return false;
+  const hasActiveRetryCountdown =
+    (params.retrySecs ?? 0) > 0 || Boolean(params.retryAt && params.retryAt > Date.now());
+  if (hasActiveRetryCountdown) return false;
+  if (forumRecoveryAction(params.message)) return false;
+  if (params.isChallenge429 === true) return true;
+  if (params.isChallenge429 === undefined && isChallenge429ErrorMessage(params.message)) {
+    return true;
+  }
+  if (/请在\s*\d+\s*秒后再试|请等待\s*\d+\s*秒/.test(params.message)) return false;
+  return Boolean(params.cfAttentionNeeded && /429|频繁|限流/.test(params.message));
+}
+
 export type VerifyPillEvent = {
   round: number;
   visible: boolean;

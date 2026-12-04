@@ -57,9 +57,10 @@ import {
 
 export class SiteError extends Error {
   get retryReadAfterVerification(): boolean {
-    return this.isVerification || this.message === FORUM_CONNECTION_PENDING;
+    return this.isVerification || this.isChallenge429 || this.message === FORUM_CONNECTION_PENDING;
   }
   readonly isVerification: boolean;
+  readonly isChallenge429: boolean;
   readonly isAuthRequired: boolean;
   readonly status: number;
   readonly retryAfterMs: number;
@@ -68,6 +69,7 @@ export class SiteError extends Error {
     message: string,
     opts: {
       isVerification?: boolean;
+      isChallenge429?: boolean;
       isAuthRequired?: boolean;
       status?: number;
       retryAfterMs?: number;
@@ -76,6 +78,7 @@ export class SiteError extends Error {
     super(message);
     this.name = "SiteError";
     this.isVerification = Boolean(opts.isVerification);
+    this.isChallenge429 = Boolean(opts.isChallenge429);
     this.isAuthRequired = Boolean(opts.isAuthRequired);
     this.status = opts.status ?? 0;
     this.retryAfterMs = opts.retryAfterMs ?? 0;
@@ -694,10 +697,12 @@ function extractDiscourseError(obj: any): string | null {
 
 function siteRateLimitError(res: SiteHttpResponse): SiteError {
   const wait = res.diag?.localCooldown ? 0 : res.rateLimitedMs ?? 0;
+  const serverErr = extractDiscourseError(safeJson(res.body));
+  const isChallenge429 = Boolean(res.isChallenge && wait === 0 && !res.diag?.localCooldown && !serverErr);
   const reason = res.isChallenge ? "站点安全检查返回 HTTP 429" : "请求过于频繁";
   const fallback = wait > 0 ? `${reason}，请在 ${Math.ceil(wait / 1000)} 秒后再试` : `${reason}，请稍后再试`;
-  const message = extractDiscourseError(safeJson(res.body)) || fallback;
-  return new SiteError(message, { status: 429, retryAfterMs: wait });
+  const message = serverErr || fallback;
+  return new SiteError(message, { status: 429, retryAfterMs: wait, isChallenge429 });
 }
 
 async function getJsonOrThrow(
@@ -2367,8 +2372,15 @@ export async function fetchPostByNumber(
   return parsePostModel(data, topicId, fallbackAuthorBadges);
 }
 
-export async function fetchPostReplies(postId: number, fallbackTopicId: number): Promise<PostItemModel[]> {
-  const data = await getJsonOrThrow(`https://linux.do/posts/${postId}/replies.json`);
+export async function fetchPostReplies(
+  postId: number,
+  fallbackTopicId: number,
+  opts?: { background?: boolean }
+): Promise<PostItemModel[]> {
+  const data = await getJsonOrThrow(
+    `https://linux.do/posts/${postId}/replies.json`,
+    opts?.background ?? true
+  );
   const arr = Array.isArray(data) ? data : data?.replies;
   if (!Array.isArray(arr)) throw new SiteError("回复数据格式异常");
   return arr.map((r) => parsePostModel(r, fallbackTopicId));

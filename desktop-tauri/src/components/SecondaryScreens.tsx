@@ -104,11 +104,12 @@ import {
   searchCommunity,
   searchTopicsForLinkPicker,
   sendPrivateMessage,
+  SiteError,
   toggleFollowUser,
   updateUserProfileInfo,
   uploadMediaToSite,
 } from "../lib/api";
-import { forumRecoveryAction } from "../lib/verificationStatus";
+import { forumRecoveryAction, shouldOfferManualVerifyEscape } from "../lib/verificationStatus";
 import {
   buildUploadPlaceholder,
   extractSyncClipboardFiles,
@@ -1509,6 +1510,8 @@ export const MessagesView: React.FC<{
   onOpenAuth: () => void;
   onOpenChat: () => void;
   onTriggerVerify?: () => void;
+  cfAttentionNeeded?: boolean;
+  lastVerifiedAtMs?: number | null;
 }> = ({
   isAuthorized,
   isDark = true,
@@ -1526,6 +1529,8 @@ export const MessagesView: React.FC<{
   onOpenAuth,
   onOpenChat,
   onTriggerVerify,
+  cfAttentionNeeded = false,
+  lastVerifiedAtMs = null,
 }) => {
   const [subTab, setSubTab] = useState<"NOTIFICATIONS" | "PM" | "COMPOSE_PM">("NOTIFICATIONS");
   const [catFilter, setCatFilter] = useState<
@@ -1544,7 +1549,10 @@ export const MessagesView: React.FC<{
   const [pmLoadMoreErr, setPmLoadMoreErr] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadErrorChallenge429, setLoadErrorChallenge429] = useState(false);
   const [retryAt, setRetryAt] = useState(0);
+  const loadErrorWaitingVerifyRef = useRef(false);
+  const lastHandledVerifyAtRef = useRef<number | null>(lastVerifiedAtMs);
 
   const [pmRecipient, setPmRecipient] = useState("");
   const [pmTitle, setPmTitle] = useState("");
@@ -1676,6 +1684,9 @@ export const MessagesView: React.FC<{
     setLoadingMoreNotifs(false);
     setLoading(true);
     setLoadError(null);
+    setLoadErrorChallenge429(false);
+    setRetryAt(0);
+    loadErrorWaitingVerifyRef.current = false;
     try {
       const list = await fetchNotifications(0, forceRefresh);
       if (generation !== messageListRequest.current) return;
@@ -1687,6 +1698,8 @@ export const MessagesView: React.FC<{
       }
     } catch (err: any) {
       if (generation !== messageListRequest.current) return;
+      loadErrorWaitingVerifyRef.current = err instanceof SiteError && err.retryReadAfterVerification;
+      setLoadErrorChallenge429(err instanceof SiteError && err.isChallenge429);
       setRetryAt(serverRetryDeadline(err));
       setLoadError(err?.message || "通知加载失败，请重试");
     } finally {
@@ -1722,7 +1735,10 @@ export const MessagesView: React.FC<{
     setLoadingMoreNotifs(false);
     setLoading(true);
     setLoadError(null);
+    setLoadErrorChallenge429(false);
+    setRetryAt(0);
     setPmLoadMoreErr(null);
+    loadErrorWaitingVerifyRef.current = false;
     try {
       const list = await fetchPrivateMessages(currentUser.username, box, 0);
       if (generation !== messageListRequest.current) return;
@@ -1731,6 +1747,8 @@ export const MessagesView: React.FC<{
       setPmHasMore(list.length >= 25);
     } catch (err: any) {
       if (generation !== messageListRequest.current) return;
+      loadErrorWaitingVerifyRef.current = err instanceof SiteError && err.retryReadAfterVerification;
+      setLoadErrorChallenge429(err instanceof SiteError && err.isChallenge429);
       setRetryAt(serverRetryDeadline(err));
       setLoadError(err?.message || "私信加载失败，请重试");
     } finally {
@@ -1867,6 +1885,24 @@ export const MessagesView: React.FC<{
     if (subTab === "PM") void loadPms(pmBox);
     else if (subTab === "NOTIFICATIONS") void loadNotifications(true);
   });
+  const showMessageVerifyEscape =
+    Boolean(onTriggerVerify) &&
+    shouldOfferManualVerifyEscape({
+      message: loadError,
+      isChallenge429: loadErrorChallenge429,
+      cfAttentionNeeded,
+      retrySecs: msgRetrySecs,
+      retryAt,
+    });
+
+  useEffect(() => {
+    if (!lastVerifiedAtMs || lastVerifiedAtMs === lastHandledVerifyAtRef.current) return;
+    lastHandledVerifyAtRef.current = lastVerifiedAtMs;
+    if (!loadErrorWaitingVerifyRef.current || loading) return;
+    loadErrorWaitingVerifyRef.current = false;
+    if (subTab === "PM") void loadPms(pmBox);
+    else if (subTab === "NOTIFICATIONS") void loadNotifications(true);
+  }, [lastVerifiedAtMs, loading, subTab, pmBox]);
 
   useEffect(() => {
     if (subTab === "PM") loadPms(pmBox);
@@ -2648,25 +2684,57 @@ export const MessagesView: React.FC<{
                   ? `请求较频繁，${msgRetrySecs} 秒后自动恢复…`
                   : loadError}
               </p>
-              <button
-                type="button"
-                onClick={() => {
-                  if (messageRecoveryAction && onTriggerVerify) {
-                    onTriggerVerify();
-                  } else {
-                    markManualRetryIntent();
-                    if (subTab === "PM") void loadPms(pmBox);
-                    else void loadNotifications(true);
-                  }
-                }}
-                className="mt-3 rounded-full px-4 py-1.5 text-[12px] font-semibold cursor-pointer"
-                style={{
-                  backgroundColor: "var(--publish-btn-bg)",
-                  color: "var(--publish-btn-fg)",
-                }}
-              >
-                {messageRecoveryAction ?? "重试"}
-              </button>
+              {showMessageVerifyEscape && onTriggerVerify ? (
+                <div className="mt-3 flex items-center justify-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={onTriggerVerify}
+                    className="rounded-full px-4 py-1.5 text-[12px] font-semibold cursor-pointer"
+                    style={{
+                      backgroundColor: "var(--publish-btn-bg)",
+                      color: "var(--publish-btn-fg)",
+                    }}
+                  >
+                    去验证
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      markManualRetryIntent();
+                      if (subTab === "PM") void loadPms(pmBox);
+                      else void loadNotifications(true);
+                    }}
+                    className="rounded-full px-4 py-1.5 text-[12px] font-semibold cursor-pointer"
+                    style={{
+                      backgroundColor: "var(--subtle-surface)",
+                      color: "var(--ink-primary)",
+                      border: "0.5px solid var(--hairline)",
+                    }}
+                  >
+                    重试
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (messageRecoveryAction && onTriggerVerify) {
+                      onTriggerVerify();
+                    } else {
+                      markManualRetryIntent();
+                      if (subTab === "PM") void loadPms(pmBox);
+                      else void loadNotifications(true);
+                    }
+                  }}
+                  className="mt-3 rounded-full px-4 py-1.5 text-[12px] font-semibold cursor-pointer"
+                  style={{
+                    backgroundColor: "var(--publish-btn-bg)",
+                    color: "var(--publish-btn-fg)",
+                  }}
+                >
+                  {messageRecoveryAction ?? "重试"}
+                </button>
+              )}
             </div>
           ) : subTab === "PM" ? (
             pmList.length === 0 ? (

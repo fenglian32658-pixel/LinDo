@@ -36,6 +36,7 @@ import do_.linux.lindo.core.copy.LinDoFeedCopy
 import do_.linux.lindo.core.copy.LinDoNetworkCopy
 import do_.linux.lindo.core.copy.LinDoReaderCopy
 import do_.linux.lindo.core.copy.isSiteVerificationError
+import do_.linux.lindo.core.copy.isVerificationRecoverableError
 import do_.linux.lindo.core.model.TopicDetailModel
 import do_.linux.lindo.core.model.PostItemModel
 import do_.linux.lindo.core.network.*
@@ -419,10 +420,10 @@ internal fun ComposerSheet(
         if (prepareError != null) {
             prepareRetry++
         }
-        if (submitError.isSiteVerificationError()) {
+        if (submitError.isVerificationRecoverableError()) {
             submitError = null
         }
-        if (discardError.isSiteVerificationError()) {
+        if (discardError.isVerificationRecoverableError()) {
             discardError = null
         }
         if (draftSyncFailed || draftSyncBlockedByVerification) {

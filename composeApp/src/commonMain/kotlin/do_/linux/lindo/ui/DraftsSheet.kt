@@ -22,6 +22,7 @@ import do_.linux.lindo.core.copy.CloudDraftKind
 import do_.linux.lindo.core.copy.LinDoCommonCopy
 import do_.linux.lindo.core.copy.LinDoComposerCopy
 import do_.linux.lindo.core.copy.isSiteVerificationError
+import do_.linux.lindo.core.copy.isVerificationRecoverableError
 import do_.linux.lindo.core.network.*
 import do_.linux.lindo.ui.components.LinDoIcons
 import do_.linux.lindo.ui.components.LocalLinDoNetworkRestoreVersion
@@ -86,7 +87,7 @@ internal fun UserDraftsSheet(onDismiss: () -> Unit, onOpen: (CloudDraftItem) -> 
         if (error != null) {
             reload++
         }
-        if (deleteError.isSiteVerificationError()) {
+        if (deleteError.isVerificationRecoverableError()) {
             deleteError = null
         }
     }

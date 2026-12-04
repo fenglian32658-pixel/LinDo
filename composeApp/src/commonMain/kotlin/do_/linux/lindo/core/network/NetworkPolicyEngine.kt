@@ -384,6 +384,18 @@ sealed interface Cf429Decision {
     data object EscalateVerify : Cf429Decision
 }
 
+/**
+ * 前台 Cloudflare HTML 挑战型 HTTP 429 自适应处置决策（严格被动提示，绝不在 429 上自动弹验证窗）：
+ * - [Ignore]：真实 Discourse JSON 429、带有效 `Retry-After` 的 429、或非挑战型 429；
+ * - [ShortCooldown]：持有健康 `cf_clearance` 且首次突发，短冷却退让、保护在位票据、零弹窗、零提醒；
+ * - [EscalatePassiveAttention]：12s 内连续第 2 次命中或当前无健康票据，仅点亮被动 `verifyAttentionNeeded` 供用户手动点选「去验证」。
+ */
+sealed interface ForegroundChallenge429Action {
+    data object Ignore : ForegroundChallenge429Action
+    data class ShortCooldown(val cooldownMs: Long) : ForegroundChallenge429Action
+    data object EscalatePassiveAttention : ForegroundChallenge429Action
+}
+
 class Cf429AdaptiveClassifier(
     private val burstWindowMs: Long = 12_000L,
     private val firstHitCooldownMs: Long = 2_500L
@@ -1334,6 +1346,57 @@ object NetworkPolicyEngine {
     fun updateVerifyAttentionNeeded(needed: Boolean) {
         runUiSafeStateWrite {
             verifyAttentionNeeded = needed
+        }
+    }
+
+    /**
+     * 仅当 HTTP 429 为 Cloudflare 托管挑战 HTML（非 JSON 源站限流体、非本地合成暂停体）且无服务端 `Retry-After` /
+     * `X-RateLimit-Reset` 等待时长时返回 `true`。真实 Discourse JSON 429 或携带有效 `Retry-After` 的 429 一律返回 `false`。
+     */
+    fun isNoRetryAfterChallenge429(
+        status: Int,
+        rawBody: String?,
+        retryAfterHeader: String? = null,
+        rateLimitResetHeader: String? = null,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        if (status != 429 || rawBody.isNullOrBlank()) return false
+        if (LinuxDoRepository.isLocalPausedVerificationResponse(rawBody)) return false
+        val stripped = rawBody.removePrefix(CF_MITIGATED_CHALLENGE_PREFIX).trimStart()
+        if (stripped.startsWith("{") || stripped.startsWith("[")) return false
+        if (!looksLikeCloudflareChallenge(rawBody)) return false
+        val serverWaitMs = serverRetryAfterMillis(
+            retryAfterHeader = retryAfterHeader,
+            rateLimitResetHeader = rateLimitResetHeader,
+            bodyText = null,
+            nowMs = nowMs
+        )
+        return serverWaitMs == null || serverWaitMs <= 0L
+    }
+
+    /**
+     * 前台 HTTP 429 挑战自适应分流（仅允许被动提醒 `verifyAttentionNeeded = true`，严禁在 429 上自动弹验证窗或误杀健康在位票据）：
+     * - 真实 Discourse JSON 429 或带 `Retry-After > 0` 的 429 -> [ForegroundChallenge429Action.Ignore]；
+     * - 存在健康在位 `cf_clearance` 且首次命中 -> [ForegroundChallenge429Action.ShortCooldown]（保持静默、保护健康票据）；
+     * - 12s 内连续第 2 次命中，或无健康在位票据 -> [ForegroundChallenge429Action.EscalatePassiveAttention]（点亮被动提醒，绝不自动弹窗）。
+     */
+    fun handleForegroundChallenge429(
+        status: Int,
+        rawBody: String?,
+        retryAfterHeader: String? = null,
+        rateLimitResetHeader: String? = null,
+        hasHealthyIncumbent: Boolean = CfClearanceAuthority.hasHealthyIncumbent(),
+        nowMs: Long = System.currentTimeMillis()
+    ): ForegroundChallenge429Action {
+        if (!isNoRetryAfterChallenge429(status, rawBody, retryAfterHeader, rateLimitResetHeader, nowMs)) {
+            return ForegroundChallenge429Action.Ignore
+        }
+        return when (val decision = cf429Classifier.classify(hasHealthyIncumbent = hasHealthyIncumbent, nowMs = nowMs)) {
+            is Cf429Decision.ShortCooldown -> ForegroundChallenge429Action.ShortCooldown(decision.cooldownMs)
+            Cf429Decision.EscalateVerify -> {
+                updateVerifyAttentionNeeded(true)
+                ForegroundChallenge429Action.EscalatePassiveAttention
+            }
         }
     }
 

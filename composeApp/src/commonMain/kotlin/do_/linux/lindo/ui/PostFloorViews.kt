@@ -50,9 +50,13 @@ import do_.linux.lindo.core.copy.LinDoCommonCopy
 import do_.linux.lindo.core.copy.LinDoReaderCopy
 import do_.linux.lindo.core.copy.SmallActionKind
 import do_.linux.lindo.core.copy.isSiteVerificationError
+import do_.linux.lindo.core.copy.shouldOfferChallenge429ManualVerifyAction
 import do_.linux.lindo.core.model.BoostInputStats
 import do_.linux.lindo.core.model.PostItemModel
 import do_.linux.lindo.core.model.TopicDetailModel
+import do_.linux.lindo.core.network.ApiReadException
+import do_.linux.lindo.core.network.NetworkPolicyEngine
+import do_.linux.lindo.ui.components.LocalOpenInAppWebUrl
 import do_.linux.lindo.core.network.LinuxDoRepository
 import do_.linux.lindo.core.network.UserApiKeyAuthManager
 import do_.linux.lindo.core.render.postPreviewText
@@ -543,7 +547,12 @@ internal fun PostInlineBoostComposerPanel(
     }
 }
 
-internal data class InlineReplyResult(val count: Int, val posts: List<PostItemModel>, val error: String? = null)
+internal data class InlineReplyResult(
+    val count: Int,
+    val posts: List<PostItemModel>,
+    val error: String? = null,
+    val isChallenge429: Boolean = false
+)
 
 @Composable
 internal fun PostInlineChildRepliesSection(
@@ -562,21 +571,39 @@ internal fun PostInlineChildRepliesSection(
     val palette = LocalPalette.current
     val scope = rememberCoroutineScope()
     val requestGuestLogin = LocalRequestGuestLogin.current
+    val openWeb = LocalOpenInAppWebUrl.current
+    val hasActiveCountdown = rememberHasActiveRateLimitCountdown()
 
     val cached = if (includeRemoteReplies) cache[post.id] else null
     val needsMore = includeRemoteReplies && post.id > 0 && childReplies.size < post.replyCount
     val loadingRemoteReplies = showInlineReplies && needsMore && cached?.count != post.replyCount
     val failure = cached?.takeIf { needsMore && it.count == post.replyCount }?.error
+    val failureIsChallenge429 = cached?.takeIf { needsMore && it.count == post.replyCount }?.isChallenge429 == true
+    var manualRetryRequested by remember(post.id) { mutableStateOf(false) }
     var inlineLikedChildOverrides by remember(post.id) { mutableStateOf<Map<Int, Boolean>>(emptyMap()) }
 
     LaunchedEffect(post.id, post.replyCount, loadingRemoteReplies) {
         if (loadingRemoteReplies) {
+            val useBackgroundLane = !manualRetryRequested
+            manualRetryRequested = false
             cache[post.id] = try {
-                InlineReplyResult(post.replyCount, LinuxDoRepository.fetchPostReplies(post.id, post.topicId))
+                InlineReplyResult(
+                    count = post.replyCount,
+                    posts = LinuxDoRepository.fetchPostReplies(
+                        postId = post.id,
+                        topicId = post.topicId,
+                        background = useBackgroundLane
+                    )
+                )
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                InlineReplyResult(post.replyCount, cached?.posts.orEmpty(), error.message ?: "回复加载失败")
+                InlineReplyResult(
+                    count = post.replyCount,
+                    posts = cached?.posts.orEmpty(),
+                    error = error.message ?: "回复加载失败",
+                    isChallenge429 = (error as? ApiReadException)?.isChallenge429 == true
+                )
             }
         }
     }
@@ -619,8 +646,51 @@ internal fun PostInlineChildRepliesSection(
                 Text("暂无可见回复", fontSize = 12.sp, color = palette.inkSecondary)
             }
             if (failure != null) {
-                Text("$failure · 点击重试", fontSize = 12.sp, color = palette.inkSecondary,
-                    modifier = Modifier.clickable { cache.remove(post.id) }.padding(vertical = 4.dp))
+                val offerVerify = openWeb != null && (failure.isSiteVerificationError() ||
+                    shouldOfferChallenge429ManualVerifyAction(
+                        message = failure,
+                        isChallenge429 = failureIsChallenge429,
+                        verifyAttentionNeeded = NetworkPolicyEngine.verifyAttentionNeeded,
+                        hasActiveRateLimitCountdown = hasActiveCountdown
+                    ))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.padding(vertical = 4.dp)
+                ) {
+                    Text(
+                        text = failure,
+                        fontSize = 12.sp,
+                        color = palette.inkSecondary,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    if (offerVerify) {
+                        Text(
+                            text = LinDoCommonCopy.GO_VERIFY.text,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.activeChipText,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.clickable {
+                                val target = if (post.topicId > 0) "https://linux.do/t/topic/${post.topicId}#lindo-verify" else "https://linux.do/challenge#lindo-verify"
+                                openWeb?.invoke(target)
+                            }
+                        )
+                    }
+                    Text(
+                        text = LinDoCommonCopy.RETRY.text,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = palette.inkSecondary,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.clickable {
+                            manualRetryRequested = true
+                            cache.remove(post.id)
+                        }
+                    )
+                }
             }
             mergedChildReplies.forEachIndexed { cIdx, child ->
                 if (cIdx > 0) {

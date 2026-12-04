@@ -47,7 +47,7 @@ import {
   useRateLimitAutoRecovery,
   voteInPoll,
 } from "../lib/api";
-import { forumRecoveryAction } from "../lib/verificationStatus";
+import { forumRecoveryAction, shouldOfferManualVerifyEscape } from "../lib/verificationStatus";
 import {
   classifyExternalUrl,
   type ExternalUrlAssessment,
@@ -99,6 +99,7 @@ interface TopicReaderPaneProps {
   isFilterSwitching?: boolean;
   filterSettledNonce?: number;
   errorMessage: string | null;
+  errorIsChallenge429?: boolean;
   retryAt?: number;
   targetFloor: number | null;
   highlightTargetFloor?: boolean;
@@ -228,6 +229,54 @@ function mergeInlineReplies(local: PostItemModel[], fetched?: PostItemModel[]): 
 }
 
 /** Load when this part of the reader reaches the viewport. A failed read waits for a user retry. */
+interface QueuedReplyTask {
+  isActive: () => boolean;
+  run: () => Promise<void>;
+  resolve: () => void;
+  reject: (err: unknown) => void;
+}
+
+export function createReplyFetchQueue() {
+  let running = false;
+  const queue: QueuedReplyTask[] = [];
+
+  const pump = () => {
+    if (running) return;
+    while (queue.length > 0) {
+      const next = queue.shift()!;
+      if (!next.isActive()) {
+        next.resolve();
+        continue;
+      }
+      running = true;
+      void next
+        .run()
+        .then(next.resolve, next.reject)
+        .finally(() => {
+          running = false;
+          pump();
+        });
+      return;
+    }
+  };
+
+  return {
+    enqueue(isActive: () => boolean, run: () => Promise<void>): Promise<void> {
+      if (!isActive()) return Promise.resolve();
+      return new Promise<void>((resolve, reject) => {
+        queue.push({ isActive, run, resolve, reject });
+        pump();
+      });
+    },
+    cancelPending(): void {
+      while (queue.length > 0) {
+        const dropped = queue.shift()!;
+        dropped.resolve();
+      }
+    },
+  };
+}
+
 function LazyReaderLoad({ label, load }: {
   label: string;
   load: (element: HTMLElement, isCurrent: () => boolean) => Promise<void>;
@@ -419,6 +468,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
   isFilterSwitching = false,
   filterSettledNonce = 0,
   errorMessage,
+  errorIsChallenge429 = false,
   retryAt = 0,
   targetFloor,
   highlightTargetFloor = false,
@@ -460,6 +510,8 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
 }) => {
   const header = usePaneHeader();
   const headerHeightRef = header.heightRef;
+  const replyFetchQueue = useMemo(() => createReplyFetchQueue(), [detail?.id]);
+  useEffect(() => () => replyFetchQueue.cancelPending(), [replyFetchQueue]);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const headlineRef = useRef<HTMLHeadingElement | null>(null);
   const [headlineAboveToolbar, setHeadlineAboveToolbar] = useState(false);
@@ -1820,6 +1872,13 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
     errorMessage && (!detail || detail.posts.length === 0) ? retryAt : 0,
     onRefresh
   );
+  const showReaderVerifyEscape = shouldOfferManualVerifyEscape({
+    message: errorMessage,
+    isChallenge429: errorIsChallenge429,
+    cfAttentionNeeded,
+    retrySecs: readerRetrySecs,
+    retryAt,
+  });
 
   if (!summary) {
     return (
@@ -2515,29 +2574,60 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                 ? `请求较频繁，${readerRetrySecs} 秒后自动恢复…`
                 : errorMessage}
             </p>
-            <button
-              type="button"
-              onClick={() => {
-                if (readerRecoveryAction) {
-                  onTriggerVerify();
-                } else if (!isAuthorized && errorMessage.includes("登录")) {
-                  onRequestGuestLogin(
-                    "该话题需要登录后查看",
-                    "登录 LINUX DO 账号后即可访问专属或受限话题"
-                  );
-                } else {
-                  markManualRetryIntent();
-                  onRefresh();
-                }
-              }}
-              className="mt-3.5 rounded-full px-4 py-1.5 text-[12.5px] font-semibold cursor-pointer"
-              style={{
-                backgroundColor: "var(--publish-btn-bg)",
-                color: "var(--publish-btn-fg)",
-              }}
-            >
-              {readerRecoveryAction ?? (!isAuthorized && errorMessage.includes("登录") ? "去登录" : "重试")}
-            </button>
+            {showReaderVerifyEscape ? (
+              <div className="mt-3.5 flex items-center justify-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={onTriggerVerify}
+                  className="rounded-full px-4 py-1.5 text-[12.5px] font-semibold cursor-pointer"
+                  style={{
+                    backgroundColor: "var(--publish-btn-bg)",
+                    color: "var(--publish-btn-fg)",
+                  }}
+                >
+                  去验证
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    markManualRetryIntent();
+                    onRefresh();
+                  }}
+                  className="rounded-full px-4 py-1.5 text-[12.5px] font-semibold cursor-pointer"
+                  style={{
+                    backgroundColor: "var(--subtle-surface)",
+                    color: "var(--ink-primary)",
+                    border: "0.5px solid var(--hairline)",
+                  }}
+                >
+                  重试
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  if (readerRecoveryAction) {
+                    onTriggerVerify();
+                  } else if (!isAuthorized && errorMessage.includes("登录")) {
+                    onRequestGuestLogin(
+                      "该话题需要登录后查看",
+                      "登录 LINUX DO 账号后即可访问专属或受限话题"
+                    );
+                  } else {
+                    markManualRetryIntent();
+                    onRefresh();
+                  }
+                }}
+                className="mt-3.5 rounded-full px-4 py-1.5 text-[12.5px] font-semibold cursor-pointer"
+                style={{
+                  backgroundColor: "var(--publish-btn-bg)",
+                  color: "var(--publish-btn-fg)",
+                }}
+              >
+                {readerRecoveryAction ?? (!isAuthorized && errorMessage.includes("登录") ? "去登录" : "重试")}
+              </button>
+            )}
           </div>
         ) : (
           <div>
@@ -4237,10 +4327,12 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                   {repliesOpen && includeRemoteReplies && !isFilterSwitching && localChildReplies.length < post.replyCount &&
                     fetchedReplyCounts[post.id] !== post.replyCount && (
                       <LazyReaderLoad key={`replies_${post.id}_${post.replyCount}`} label="回复" load={async (_, isCurrent) => {
-                        const replies = await fetchPostReplies(post.id, detail.id);
-                        if (!isCurrent()) return;
-                        setExpandedRepliesMap(prev => ({ ...prev, [post.id]: replies }));
-                        setFetchedReplyCounts(prev => ({ ...prev, [post.id]: post.replyCount }));
+                        await replyFetchQueue.enqueue(isCurrent, async () => {
+                          const replies = await fetchPostReplies(post.id, detail.id, { background: true });
+                          if (!isCurrent()) return;
+                          setExpandedRepliesMap(prev => ({ ...prev, [post.id]: replies }));
+                          setFetchedReplyCounts(prev => ({ ...prev, [post.id]: post.replyCount }));
+                        });
                       }} />
                     )}
                   {repliesOpen && includeRemoteReplies && effectiveReplyCount > 0 && !inlineReplies.length &&

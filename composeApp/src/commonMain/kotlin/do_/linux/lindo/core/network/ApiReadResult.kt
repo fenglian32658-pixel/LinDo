@@ -106,7 +106,8 @@ internal fun looksLikeCloudflareChallenge(rawBody: String?): Boolean {
 class ApiReadException(
     val kind: ApiFailureKind,
     cause: Throwable? = null,
-    val customMessage: String? = null
+    val customMessage: String? = null,
+    val isChallenge429: Boolean = false
 ) : IOException(
     customMessage?.takeIf { it.isNotBlank() } ?: when (kind) {
         ApiFailureKind.Connection -> LinDoNetworkCopy.CONNECTION_FAILED.text
@@ -140,7 +141,7 @@ private fun normalizeGuestAuthMessage(serverMsg: String?): String? {
     return if (isGenericDiscourseDenial) LinDoNetworkCopy.GUEST_CONTENT_LOGIN_REQUIRED.text else trimmed
 }
 
-internal fun checkedApiBody(response: Pair<Int, String>?): String {
+internal fun checkedApiBody(response: Pair<Int, String>?, retryAfterHeader: String? = null): String {
     if (response == null || response.first == 0) throw ApiReadException(ApiFailureKind.Connection)
     val (status, rawBody) = response
     // The in-app gateway wraps a local DNS failure in HTTP 502 before it reaches the site.
@@ -183,8 +184,23 @@ internal fun checkedApiBody(response: Pair<Int, String>?): String {
             } else {
                 ApiReadException(ApiFailureKind.PermissionDenied, customMessage = normalizeGuestAuthMessage(serverMsg))
             }
-            429 -> ApiReadException(ApiFailureKind.RateLimited, customMessage = serverMsg ?:
-                LinDoNetworkCopy.SITE_CHECK_RATE_LIMITED.text.takeIf { looksLikeCloudflareChallenge(rawBody) })
+            429 -> {
+                val hasActiveServerWait = retryAfterHeader == null && LinuxDoRepository.hasActiveServerRateLimitWait()
+                val challenge429 = serverMsg == null &&
+                    !hasActiveServerWait &&
+                    NetworkPolicyEngine.isNoRetryAfterChallenge429(
+                        status = 429,
+                        rawBody = rawBody,
+                        retryAfterHeader = retryAfterHeader
+                    )
+                ApiReadException(
+                    kind = ApiFailureKind.RateLimited,
+                    customMessage = serverMsg ?: LinDoNetworkCopy.SITE_CHECK_RATE_LIMITED.text.takeIf {
+                        challenge429 || looksLikeCloudflareChallenge(rawBody)
+                    },
+                    isChallenge429 = challenge429
+                )
+            }
             else -> ApiReadException(ApiFailureKind.Server, customMessage = serverMsg)
         }
     }
@@ -194,8 +210,8 @@ internal fun checkedApiBody(response: Pair<Int, String>?): String {
     return body
 }
 
-internal fun readApiObject(response: Pair<Int, String>?): JsonObject {
-    val body = checkedApiBody(response)
+internal fun readApiObject(response: Pair<Int, String>?, retryAfterHeader: String? = null): JsonObject {
+    val body = checkedApiBody(response, retryAfterHeader)
     try {
         val root = Json.parseToJsonElement(body) as? JsonObject ?: throw ApiReadException(ApiFailureKind.InvalidPayload)
         if ((root["errors"] as? JsonArray)?.isNotEmpty() == true ||

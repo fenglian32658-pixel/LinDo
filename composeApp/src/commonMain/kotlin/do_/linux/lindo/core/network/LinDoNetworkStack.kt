@@ -3329,6 +3329,29 @@ object LinuxDoRepository {
             (NetworkPolicyEngine.backgroundChallengeTracker.hasUnresolvedWriteChallenges() &&
                 !CfClearanceAuthority.hasHealthyIncumbent())
 
+    internal fun hasActiveServerRateLimitWait(nowMs: Long = System.currentTimeMillis()): Boolean =
+        serverWaitDeadline.value > nowMs
+
+    internal fun noteForegroundChallenge429ShortCooldown(cooldownMs: Long) {
+        challenge429Streak.incrementAndGet()
+        noteRateLimitHit(cooldownMs.coerceIn(0L, 15_000L))
+    }
+
+    /**
+     * 验证完成后清除无服务端 `Retry-After` 的本地短挑战退让窗（严格保留真实服务端 `serverWaitDeadline`），
+     * 确保过盾后被挑战 429 阻塞的话题与信息流能够立刻自动重载。
+     */
+    internal fun clearLocalChallengeRateLimitCooldown() {
+        challenge429Streak.set(0)
+        val serverDeadline = serverWaitDeadline.value
+        val now = System.currentTimeMillis()
+        if (serverDeadline <= now) {
+            rateLimitedUntilMs.set(0L)
+        } else {
+            rateLimitedUntilMs.updateAndGet { prev -> minOf(prev, serverDeadline) }
+        }
+    }
+
     internal fun clearTransientRateLimit() {
         rateLimitedUntilMs.set(0L)
         serverWaitDeadline.value = 0L
@@ -3883,6 +3906,8 @@ object LinuxDoRepository {
                         lastResponse = status to text
                     }
                     if (isSuccessfulApiResponse(status, text)) {
+                        challenge429Streak.set(0)
+                        NetworkPolicyEngine.cf429Classifier.noteHealthy2xx()
                         if (isForegroundRequest) {
                             if (!NetworkRecoveryPolicy.enabled) rateLimitedUntilMs.set(0L)
                             if (!DesktopNetworkPolicy.enabled) {
@@ -4672,9 +4697,13 @@ object LinuxDoRepository {
         }
 
         val isCfChallenge = looksLikeCloudflareChallenge(res?.second)
+        val isChallenge429 = statusCode == 429 &&
+            !hasActiveServerRateLimitWait() &&
+            NetworkPolicyEngine.isNoRetryAfterChallenge429(status = statusCode, rawBody = res?.second)
         val isAuthorizedNow = UserApiKeyAuthManager.isAuthorized()
         val specificError = when {
             statusCode in listOf(404, 410) && !isCfChallenge -> LinDoNetworkCopy.TOPIC_UNAVAILABLE.text
+            statusCode == 429 && isCfChallenge -> LinDoNetworkCopy.SITE_CHECK_RATE_LIMITED.text
             isCfChallenge -> LinDoNetworkCopy.SITE_VERIFICATION_REQUIRED.text
             statusCode == 401 -> if (isAuthorizedNow) {
                 LinDoNetworkCopy.AUTH_EXPIRED_SHORT.text
@@ -4703,6 +4732,7 @@ object LinuxDoRepository {
             postsCount = s?.postsCount ?: 1,
             posts = emptyList(),
             loadError = specificError,
+            loadErrorIsChallenge429 = isChallenge429,
             unavailable = statusCode == 404 || statusCode == 410
         )
     }
@@ -9924,23 +9954,37 @@ object LinuxDoRepository {
         }.getOrNull()
     }
 
+    // 严格串行化 /posts/{postId}/replies.json 补拉（同时最多 1 条在途），
+    // 防止点开话题时多楼层自动展开内联回复同时齐射多条请求触发 Cloudflare HTTP 429 突发挑战。
+    private val postRepliesFetchSemaphore = Semaphore(permits = 1)
+
     /**
      * 拉取指定楼层的远端完整子回复树 (`GET /posts/{postId}/replies.json`)
+     * - 经 [postRepliesFetchSemaphore] 串行排队（max 1 in-flight），切换话题或离屏时取消等待协程即刻撤销；
+     * - 自动展开场景传入 `background = true` 走低优先级通道，不与前台首屏/切帖争抢并发槽位。
      */
-    suspend fun fetchPostReplies(postId: Int, topicId: Int = 0): List<PostItemModel> = withContext(Dispatchers.IO) {
+    suspend fun fetchPostReplies(
+        postId: Int,
+        topicId: Int = 0,
+        background: Boolean = false
+    ): List<PostItemModel> = withContext(Dispatchers.IO) {
         if (postId <= 0) return@withContext emptyList()
-        val res = executeHttp(
-            url = "https://linux.do/posts/$postId/replies.json",
-            method = "GET",
-            preserveFailure = true
-        )
-        val body = checkedApiBody(res)
-        val arr = runCatching { json.parseToJsonElement(body) as? JsonArray }.getOrNull()
-            ?: throw ApiReadException(ApiFailureKind.InvalidPayload)
-        arr.mapIndexedNotNull { idx, elem ->
-            val obj = elem as? JsonObject ?: return@mapIndexedNotNull null
-            val resolvedTopicId = obj["topic_id"]?.jsonPrimitive?.intOrNull ?: topicId
-            parseSinglePostObject(obj, fallbackIdx = idx, topicId = resolvedTopicId)
+        postRepliesFetchSemaphore.withPermit {
+            val headers = if (background) mapOf("Discourse-Background" to "true") else emptyMap()
+            val res = executeHttp(
+                url = "https://linux.do/posts/$postId/replies.json",
+                method = "GET",
+                extraHeaders = headers,
+                preserveFailure = true
+            )
+            val body = checkedApiBody(res)
+            val arr = runCatching { json.parseToJsonElement(body) as? JsonArray }.getOrNull()
+                ?: throw ApiReadException(ApiFailureKind.InvalidPayload)
+            arr.mapIndexedNotNull { idx, elem ->
+                val obj = elem as? JsonObject ?: return@mapIndexedNotNull null
+                val resolvedTopicId = obj["topic_id"]?.jsonPrimitive?.intOrNull ?: topicId
+                parseSinglePostObject(obj, fallbackIdx = idx, topicId = resolvedTopicId)
+            }
         }
     }
 
