@@ -35,6 +35,7 @@ object TopicTailRefresh {
         val opUserId = opPost?.userId?.takeIf { it > 0 }
         val opUsername = (prevDetail.originalPosterUsername ?: opPost?.username)?.lowercase()
 
+        val previousStreamIds = prevDetail.streamIds.toHashSet()
         val streamSet = LinkedHashSet<Int>(prevDetail.streamIds)
         for (id in incomingStreamTailIds) {
             if (id > 0) streamSet.add(id)
@@ -69,7 +70,10 @@ object TopicTailRefresh {
 
         val mergedPosts = (prevDetail.posts + eligibleNew).sortedBy { it.postNumber }
         val highestFloor = mergedPosts.maxOfOrNull { it.postNumber } ?: prevDetail.postsCount
-        val nextPostsCount = maxOf(prevDetail.postsCount, mergedStreamIds.size, highestFloor)
+        val newTailCount = prevDetail.highestPostNumber?.let { highest ->
+            eligibleNew.count { it.postNumber > highest && it.id !in previousStreamIds }
+        } ?: 0
+        val nextPostsCount = maxOf(prevDetail.postsCount + newTailCount, mergedStreamIds.size)
         val nextHighest = maxOf(prevDetail.highestPostNumber ?: 0, highestFloor)
 
         return TopicTailMergeResult(

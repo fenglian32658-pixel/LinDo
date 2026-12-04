@@ -159,6 +159,8 @@ pub(crate) const DESKTOP_HTTP_BRIDGE_TEMPLATE_JS: &str = r#"(() => new Promise((
     const deadlineMs = Date.now() + hardCapMs;
     let settled = false;
     let phase = 'init';
+    let localTimerFired = false;
+    let responseStatus = null;
     const activeControllers = new Set();
     const finish = (payload) => {
         if (settled) return;
@@ -172,6 +174,7 @@ pub(crate) const DESKTOP_HTTP_BRIDGE_TEMPLATE_JS: &str = r#"(() => new Promise((
         const ctrl = new AbortController();
         activeControllers.add(ctrl);
         const t = setTimeout(() => {
+            localTimerFired = true;
             try { ctrl.abort(); } catch (_) {}
         }, effMs);
         return {
@@ -192,14 +195,14 @@ pub(crate) const DESKTOP_HTTP_BRIDGE_TEMPLATE_JS: &str = r#"(() => new Promise((
         finish({
             netErr: 'bridge_js_hard_timeout:' + phase + ':' + hardCapMs + 'ms',
             originLost: originLostNow,
-            timedOut: true
+            phase, responseStatus, timedOut: true
         });
     }, hardCapMs);
 
     (async () => {
         try {
             if (location.origin !== 'https://linux.do') {
-                return finish({ originLost: true });
+                return finish({ originLost: true, phase });
             }
             const owner = (typeof c.csrfOwner === 'string' && c.csrfOwner.length > 0) ? c.csrfOwner : '__anon__';
             const hadPriorOwner = typeof window.__lindoCsrfOwner === 'string' && window.__lindoCsrfOwner.length > 0;
@@ -276,6 +279,11 @@ pub(crate) const DESKTOP_HTTP_BRIDGE_TEMPLATE_JS: &str = r#"(() => new Promise((
                     : (window.__lindoCsrf || (!window.__lindoIgnoreDomCsrf && document.querySelector('meta[name="csrf-token"]')?.content));
                 if (!token) {
                     const fc = await fetchFreshCsrf(false);
+                    // A shared CSRF lookup may finish after this request has already timed out.
+                    if (settled) return;
+                    if (Date.now() >= deadlineMs) {
+                        return finish({ netErr: 'deadline_before_dispatch', phase, responseStatus, timedOut: true });
+                    }
                     if (fc.err) return finish(fc.err);
                     token = fc.token;
                 }
@@ -310,6 +318,7 @@ pub(crate) const DESKTOP_HTTP_BRIDGE_TEMPLATE_JS: &str = r#"(() => new Promise((
                     body: c.form ? new URLSearchParams(c.form) : undefined,
                     signal: primarySig.ctrl.signal
                 });
+                responseStatus = r.status;
                 phase = 'read_body';
                 bodyText = await r.text();
             } finally {
@@ -380,7 +389,7 @@ pub(crate) const DESKTOP_HTTP_BRIDGE_TEMPLATE_JS: &str = r#"(() => new Promise((
             try { originLostNow = location.origin !== 'https://linux.do'; } catch (_) { originLostNow = true; }
             return finish({
                 netErr: String((err && err.message) || err || 'Network error'),
-                originLost: originLostNow
+                originLost: originLostNow, phase, responseStatus, timedOut: localTimerFired
             });
         }
     })();
@@ -2648,7 +2657,12 @@ impl BridgeEngine {
             }
         }
 
-        let bridge_timeouts = compute_bridge_timeouts(!is_write, is_background, is_timings_req);
+        let creating_post = !is_background && method_upper == "POST" && url == "https://linux.do/posts.json";
+        let bridge_timeouts = if creating_post {
+            crate::net_policy::POST_CREATION_TIMEOUTS
+        } else {
+            compute_bridge_timeouts(!is_write, is_background, is_timings_req)
+        };
         let build_script = |force_no_store: bool| -> String {
             build_http_bridge_script(
                 url,
@@ -2767,6 +2781,7 @@ impl BridgeEngine {
             }
 
             let script = build_script(force_no_store_replay);
+            let eval_started = Instant::now();
             let raw_eval = if in_verification {
                 native_call(
                     "evaluate",
@@ -2786,6 +2801,37 @@ impl BridgeEngine {
                 )
                 .await
             };
+
+            if creating_post {
+                let failure_phase = match &raw_eval {
+                    Ok(v) if v.get("netErr").is_some() || v["originLost"] == true => {
+                        Some(v["phase"].as_str().unwrap_or("unknown"))
+                    }
+                    Err(_) => Some("native_evaluate"),
+                    _ => None,
+                };
+                if let Some(phase) = failure_phase {
+                    let value = raw_eval.as_ref().ok();
+                    let local_timeout = value.and_then(|v| v["timedOut"].as_bool());
+                    let status = value.and_then(|v| v["responseStatus"].as_u64());
+                    emit_diag(app, "WARN", "NETWORK", "PostTransport", "发布请求中断",
+                        Some(&json!({
+                            "phase": phase, "elapsedMs": eval_started.elapsed().as_millis(),
+                            "localTimerFired": local_timeout, "responseStatus": status,
+                            "fetchTimeoutMs": bridge_timeouts.fetch_timeout_ms, "hardCapMs": bridge_timeouts.js_hard_cap_ms,
+                        }).to_string()));
+                    let message = if matches!(phase, "init" | "csrf") {
+                        "发送前的连接准备中断，内容尚未提交，请稍后再试"
+                    } else if form.as_ref().is_some_and(|f| f.contains_key("topic_id")) {
+                        "未收到完整的回复回执，请先查看话题，确认后再决定是否重发"
+                    } else if form.as_ref().and_then(|f| f.get("archetype")).is_some_and(|a| a == "private_message") {
+                        "未收到完整的私信回执，请先查看已发送的私信，再决定是否重发"
+                    } else {
+                        "未收到完整的发帖回执，请先查看话题列表，再决定是否重发"
+                    };
+                    return Err(message.into());
+                }
+            }
 
             // Check transient network/origin failure or retryable 502/503/504 (STRICTLY idempotent GET/HEAD only!)
             // On IPC timeout/channel error (`Err`), probe actual WebView status/origin instead of blindly assuming

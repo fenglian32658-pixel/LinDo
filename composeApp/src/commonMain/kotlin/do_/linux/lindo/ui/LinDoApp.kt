@@ -9189,7 +9189,10 @@ internal fun CommunityTopicReaderPane(
     }
     val previousPostIds = remember(streamIds, loadedIds) { previousUnloadedStreamIds(streamIds, loadedIds) }
     var pendingJumpFloor by remember(summary.id) { mutableStateOf<Int?>(null) }
-    var jumpFetchedWindow by remember(summary.id) { mutableStateOf(false) }
+    val postCount = detail?.postsCount ?: summary.postsCount
+    val totalFloorCount = remember(postCount, detail?.highestPostNumber, summary.highestPostNumber, posts) {
+        maxOf(1, postCount, detail?.highestPostNumber ?: 0, summary.highestPostNumber, posts.maxOfOrNull { it.postNumber } ?: 1)
+    }
     var fetchingJumpWindow by remember(summary.id) { mutableStateOf(false) }
     var navigationError by remember(summary.id) { mutableStateOf<String?>(null) }
     var filterError by remember(summary.id) { mutableStateOf<String?>(null) }
@@ -9203,31 +9206,50 @@ internal fun CommunityTopicReaderPane(
         pendingJumpFloor = number
         pendingReturnFloor = returnTo
         pendingJumpRequiresExact = exact
-        jumpFetchedWindow = false
         navigationError = null
-        if (posts.any { it.postNumber == number }) return
+        val useTail = number == totalFloorCount && !exact && returnTo == null &&
+            (onlyOpFilter || summaryFilter || streamIds.size >= postCount) && streamIds.isNotEmpty()
+        val loadedTarget = if (useTail) posts.find { it.id == streamIds.last() } else posts.find { it.postNumber == number }
+        if (loadedTarget != null) {
+            pendingJumpFloor = loadedTarget.postNumber
+            return
+        }
         fetchingJumpWindow = true
         scope.launch {
             try {
                 if (retryingAfterNavError) {
                     LinuxDoRepository.prepareForManualRecovery()
                 }
-                val window = LinuxDoRepository.fetchTopicDetail(
-                    summary.id, summary, trackVisit = false,
-                    filterUsername = effectiveOpUsername.takeIf { onlyOpFilter },
-                    targetPostNumber = number
-                )
-                if (window.loadError != null) {
-                    navigationError = window.loadError
-                } else if ((exact || returnTo != null) && window.posts.none { it.postNumber == number }) {
-                    navigationError = if (onlyOpFilter) {
-                        LinDoReaderCopy.FLOOR_NOT_IN_OP_ONLY.text
-                    } else {
-                        LinDoReaderCopy.FLOOR_TEMPORARILY_HIDDEN.text
+                val fetched = if (useTail) {
+                    LinuxDoRepository.fetchMoreTopicPosts(summary.id, streamIds.takeLast(20))
+                } else {
+                    val window = LinuxDoRepository.fetchTopicDetail(
+                        summary.id, summary, trackVisit = false,
+                        filterUsername = effectiveOpUsername.takeIf { onlyOpFilter },
+                        filterSummary = summaryFilter, targetPostNumber = number
+                    )
+                    if (window.loadError != null) {
+                        navigationError = window.loadError
+                        return@launch
+                    }
+                    window.posts
+                }
+                if (readerWindow !== currentReaderWindow) return@launch
+                val current = latestDetail?.takeIf { it.id == summary.id } ?: return@launch
+                val allowedIds = if ((onlyOpFilter || summaryFilter) && streamIds.isNotEmpty()) streamIds.toHashSet() else null
+                val candidates = fetched.filter { allowedIds == null || it.postNumber == 1 || it.id in allowedIds }
+                    .sortedBy { it.postNumber }
+                val index = if (useTail) candidates.lastIndex.takeIf { it >= 0 } else
+                    resolveJumpPostIndex(candidates, number, allowNearestFallback = !exact && returnTo == null)
+                if (index == null) {
+                    navigationError = when {
+                        onlyOpFilter -> LinDoReaderCopy.FLOOR_NOT_IN_OP_ONLY.text
+                        summaryFilter -> LinDoReaderCopy.FLOOR_NOT_IN_SUMMARY.text
+                        else -> LinDoReaderCopy.FLOOR_TEMPORARILY_HIDDEN.text
                     }
                 } else {
-                    jumpFetchedWindow = true
-                    latestDetail?.let { onDetailUpdated(it.copy(posts = mergeTopicPosts(it.posts, window.posts))) }
+                    onDetailUpdated(current.copy(posts = mergeTopicPosts(current.posts, candidates)))
+                    pendingJumpFloor = candidates[index].postNumber
                 }
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
@@ -9238,8 +9260,6 @@ internal fun CommunityTopicReaderPane(
             }
         }
     }
-    val postCount = detail?.postsCount ?: summary.postsCount
-    val totalFloorCount = maxOf(1, detail?.highestPostNumber ?: postCount, posts.maxOfOrNull { it.postNumber } ?: 1)
 
     val initialTargetPostIdx = remember(summary.id, targetPostNumber, targetFloorJumpNonce, posts.isEmpty()) {
         val targetFloor = targetPostNumber
@@ -9273,9 +9293,10 @@ internal fun CommunityTopicReaderPane(
             }
         }
     }
-    LaunchedEffect(pendingJumpFloor, jumpFetchedWindow, posts) {
+    LaunchedEffect(pendingJumpFloor, fetchingJumpWindow, navigationError, posts) {
+        if (fetchingJumpWindow || navigationError != null) return@LaunchedEffect
         val number = pendingJumpFloor ?: return@LaunchedEffect
-        val index = resolveJumpPostIndex(posts, number, allowNearestFallback = jumpFetchedWindow)
+        val index = resolveJumpPostIndex(posts, number)
         if (index != null) {
             val itemIndex = index + 1
             if (kotlin.math.abs(itemIndex - readerListState.firstVisibleItemIndex) <= 4) {
@@ -9287,7 +9308,6 @@ internal fun CommunityTopicReaderPane(
             highlightedFloor = posts[index].postNumber
             pendingJumpFloor = null
             pendingReturnFloor = null
-            jumpFetchedWindow = false
         }
     }
     LaunchedEffect(highlightedFloor) {
@@ -9688,7 +9708,6 @@ internal fun CommunityTopicReaderPane(
             pendingJumpFloor = null
             pendingReturnFloor = null
             replyReturnFloor = null
-            jumpFetchedWindow = false
             loadMorePostsError = false
             floorLoadError = null
             onDetailUpdated(TopicFilterTransition.applyFilterResult(latestDetail, cached))
@@ -9717,7 +9736,6 @@ internal fun CommunityTopicReaderPane(
                     pendingJumpFloor = null
                     pendingReturnFloor = null
                     replyReturnFloor = null
-                    jumpFetchedWindow = false
                     loadMorePostsError = false
                     floorLoadError = null
                     val seamless = TopicFilterTransition.applyFilterResult(latestDetail, filtered)
@@ -11171,7 +11189,7 @@ internal fun CommunityTopicReaderPane(
                         loadedCount = posts.size,
                         isError = !loadingEarlierPosts && (loadMorePostsError || floorLoadError != null),
                         autoLoadWhenVisible = false,
-                        loadingText = LinDoReaderCopy.SYNCING_FOLLOWING_FLOORS.format(posts.size, totalFloorCount),
+                        loadingText = LinDoReaderCopy.SYNCING_FOLLOWING_FLOORS.format(posts.size, postCount),
                         moreText = LinDoReaderCopy.LOAD_FOLLOWING_FLOORS.text,
                         errorText = floorLoadError ?: LinDoReaderCopy.FLOOR_LOAD_FAILED.text,
                         doneText = LinDoCommonCopy.NO_MORE.text,

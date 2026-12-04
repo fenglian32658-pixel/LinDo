@@ -270,6 +270,44 @@ test("5. settles hung fetch via JS hardCapMs with originLost=false before Rust I
   assert.ok(typeof res.netErr === "string" && res.netErr.length > 0);
 });
 
+test("an interrupted publication records its phase and never repeats the POST", async () => {
+  for (const phase of ["csrf", "fetch", "read_body"]) {
+    const methods = [];
+    const { res } = await runBridgeInVm({
+      url: "https://linux.do/posts.json", method: "POST", reqTimeoutMs: 400, csrfTimeoutMs: 400,
+    }, {
+      domCsrf: phase === "csrf" ? null : "local-fixture",
+      fetchImpl: async (_url, init) => {
+        methods.push(init.method ?? "GET");
+        const stalled = () => new Promise((_, reject) => init.signal.addEventListener("abort",
+          () => reject(new Error("Fetch is aborted")), { once: true }));
+        return phase === "read_body" ? { ...makeResponse(200, {}), text: stalled } : stalled();
+      },
+    });
+    assert.equal(res.phase, phase);
+    assert.equal(res.timedOut, true);
+    assert.equal(res.responseStatus, phase === "read_body" ? 200 : null);
+    assert.deepEqual(methods, phase === "csrf" ? ["GET"] : ["POST"]);
+  }
+});
+
+test("a late shared CSRF result cannot send a post after the editor was told nothing was submitted", async () => {
+  let finishCsrf;
+  const pendingCsrf = new Promise((resolve) => { finishCsrf = resolve; });
+  const requests = [];
+  const { res } = await runBridgeInVm({
+    url: "https://linux.do/posts.json", method: "POST", hardCapMs: 3000,
+  }, {
+    windowProps: { __lindoCsrfPromise: pendingCsrf },
+    fetchImpl: async (url) => { requests.push(url); return makeResponse(200, {}); },
+  });
+  assert.equal(res.phase, "csrf");
+  assert.equal(res.timedOut, true);
+  finishCsrf({ token: "local-fixture" });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(requests, []);
+});
+
 test("6. returns the original 422 and never replays the rejected reply", async () => {
   const seenTokens = [];
   const { res } = await runBridgeInVm(

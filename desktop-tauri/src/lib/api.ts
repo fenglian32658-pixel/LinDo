@@ -1436,7 +1436,7 @@ export async function fetchTopicFeed(params: {
           const catId = Number(tObj.category_id || pObj.category_id || 4);
           const catMeta = findCategoryMeta(catId);
           const postNumber = Number(pObj.post_number || 1);
-          const postsCount = Math.max(Number(tObj.posts_count || postNumber), postNumber);
+          const postsCount = Math.max(1, Number(tObj.posts_count ?? (postNumber > 1 ? 2 : 1)));
           const tags: string[] = Array.isArray(tObj.tags)
             ? tObj.tags.map((tg: any) => (typeof tg === "string" ? tg : String(tg?.name || ""))).filter(Boolean)
             : [];
@@ -2123,7 +2123,7 @@ export async function fetchTopicDetail(
   const qs = params.toString();
   const suffix = qs ? `?${qs}` : "";
   const path =
-    opts.targetPostNumber && opts.targetPostNumber > 1 && !opts.onlyOpUsername && !opts.filterSummary
+    opts.targetPostNumber && opts.targetPostNumber > 1
       ? `https://linux.do/t/${topicId}/${opts.targetPostNumber}.json${suffix}`
       : `https://linux.do/t/${topicId}.json${suffix}`;
 
@@ -2201,10 +2201,7 @@ export async function fetchTopicDetail(
     archived: Boolean(data.archived),
     notificationLevel: Number(data?.details?.notification_level ?? 1),
     acceptedAnswerPostNumber: acceptedNum,
-    highestPostNumber:
-      data.highest_post_number != null
-        ? Number(data.highest_post_number)
-        : Number(data.posts_count || posts.length || 1),
+    highestPostNumber: data.highest_post_number != null ? Number(data.highest_post_number) : null,
     lastReadPostNumber: lastReadPostNum,
     opUsername,
     lastPosterUsername: data.last_poster_username || data.details?.last_poster?.username,

@@ -3,14 +3,14 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ComposerModal } from "../components/ComposerModal";
 import {
-  deleteCloudDraft, deleteLocalDraftInRust, fetchSingleCloudDraft, saveCloudDraft, saveLocalDraftInRust,
+  deleteCloudDraft, deleteLocalDraftInRust, fetchSingleCloudDraft, publishReply, saveCloudDraft, saveLocalDraftInRust, searchUsersForMention,
 } from "../lib/api";
 import type { CategoryMeta, CloudDraftItem, ComposerLaunchRequest, LocalDraftRecord } from "../lib/types";
 
 vi.mock("../lib/api", async original => ({
   ...await original<typeof import("../lib/api")>(),
   fetchSingleCloudDraft: vi.fn(), saveCloudDraft: vi.fn(), deleteCloudDraft: vi.fn(),
-  saveLocalDraftInRust: vi.fn(), deleteLocalDraftInRust: vi.fn(),
+  saveLocalDraftInRust: vi.fn(), deleteLocalDraftInRust: vi.fn(), publishReply: vi.fn(), searchUsersForMention: vi.fn(),
   fetchSiteCustomEmojis: vi.fn(async () => []), fetchCategoryAllowedTags: vi.fn(async () => ({ options: [] })),
 }));
 
@@ -59,6 +59,61 @@ async function typeField(field: HTMLInputElement | HTMLTextAreaElement, value: s
 const body = () => host.querySelector("textarea")!;
 const close = () => act(async () => host.querySelector<HTMLButtonElement>('button[title="关闭"]')!.click());
 const tick = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+
+it("inserts the selected mention at the active token and discards a dismissed search", async () => {
+  vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+  try {
+    await open();
+    const users = ["Suda", "Sudark"].map(username => ({ username, avatarTemplate: "" }));
+    vi.mocked(searchUsersForMention).mockResolvedValue(users);
+    await typeField(body(), "你好 @sud");
+    await tick(181);
+    expect(host.querySelector('[role="listbox"][aria-label="提及成员"]')).toBeTruthy();
+    const key = (key: string) => act(async () => {
+      body().dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+    });
+    await key("ArrowDown");
+    await key("Tab");
+    expect(body().value).toBe("你好 @Sudark ");
+    expect(host.querySelector('[role="listbox"]')).toBeNull();
+    let finish!: (value: typeof users) => void;
+    vi.mocked(searchUsersForMention).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    await typeField(body(), "你好 @other");
+    await tick(181);
+    await key("Escape");
+    await act(async () => { finish(users); });
+    expect(host.querySelector('[role="listbox"]')).toBeNull();
+    expect(body().value).toBe("你好 @other");
+    expect(publishReply).not.toHaveBeenCalled();
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it("keeps the submitted text locally and only confirms cloud sync for the current edit", async () => {
+  await open();
+  await typeField(body(), "已经同步过的第一份回复内容。");
+  await tick(3000);
+  expect(host.textContent).toContain("草稿已同步至云端与本地");
+
+  const updated = "这一份更新后的回复需要保留，收不到回执也不能自动重发。";
+  vi.mocked(saveCloudDraft).mockRejectedValueOnce(new Error("HTTP 429"));
+  vi.mocked(publishReply).mockRejectedValueOnce(new Error("未收到完整的回复回执，请先查看话题，确认后再决定是否重发"));
+  await typeField(body(), updated);
+  expect(host.textContent).not.toContain("草稿已同步至云端与本地");
+  const send = host.querySelector<HTMLButtonElement>('button[aria-label="发送"]')!;
+  await act(async () => { send.click(); send.click(); });
+  expect(publishReply).toHaveBeenCalledTimes(1);
+  expect(host.textContent).toContain("未收到完整的回复回执");
+  expect(local?.raw).toBe(updated);
+  await tick(4000);
+  expect(body().value).toBe(updated);
+  expect(remote?.raw).not.toBe(updated);
+  expect(host.textContent).toContain("草稿已自动保存");
+  expect(host.textContent).not.toContain("草稿已同步至云端与本地");
+  expect(deleteLocalDraftInRust).not.toHaveBeenCalled();
+  expect(publishReply).toHaveBeenCalledTimes(1);
+});
 
 it("focuses the line after each new quote and leaves subsequent caret moves alone", async () => {
   const quote = { text: '[quote="exlo, post:2, topic:42"]\n选中的段落\n[/quote]\n', nonce: 1 };

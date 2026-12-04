@@ -388,7 +388,7 @@ class Round3BugFixesRegressionTest {
                             {
                               "id": 1001,
                               "topic_id": 300,
-                              "post_number": 2,
+                              "post_number": 28124,
                               "created_at": "2026-11-11T08:00:00.000Z",
                               "excerpt": "First followed post",
                               "category_id": 4,
@@ -408,12 +408,12 @@ class Round3BugFixesRegressionTest {
                             {
                               "id": 1003,
                               "topic_id": 301,
-                              "post_number": 1,
+                              "post_number": 23689,
                               "created_at": "2026-11-11T07:00:00.000Z",
                               "excerpt": "Second followed topic",
                               "category_id": 14,
                               "user": {"id": 3, "username": "builder", "avatar_template": "/b/{size}.png"},
-                              "topic": {"id": 301, "title": "Followed Topic B", "slug": "topic-b", "posts_count": 2, "tags": ["rust"]}
+                              "topic": {"id": 301, "title": "Followed Topic B", "slug": "topic-b", "tags": ["rust"]}
                             }
                           ],
                           "extras": {"has_more": true}
@@ -444,6 +444,9 @@ class Round3BugFixesRegressionTest {
         }) {
             val page0 = LinuxDoRepository.fetchTopics(path = "follow.json", page = 0)
             assertEquals(listOf(300, 301), page0.map { it.id }, "Topics with multiple recent posts must be deduplicated")
+
+            assertEquals(listOf(5, 2), page0.map { it.postsCount })
+            assertEquals(listOf(28124, 23689), page0.map { it.highestPostNumber })
 
             val page1 = LinuxDoRepository.fetchTopics(path = "follow.json", page = 1)
             assertEquals(listOf(299), page1.map { it.id })

@@ -334,6 +334,8 @@ class MobileParityTddSpecTest {
                 filterSummary = true
             )
             assertTrue(capturedUrl.contains("filter=summary"), "Expected filter=summary query param, got: $capturedUrl")
+            LinuxDoRepository.fetchTopicDetail(3155790, trackVisit = false, targetPostNumber = 28124, filterSummary = true)
+            assertTrue(capturedUrl.endsWith("/3155790/28124.json?filter=summary"), capturedUrl)
             assertTrue(freshSummary.hasSummary)
             assertEquals(1, freshSummary.suggestedTopics.size)
             assertEquals(88, freshSummary.suggestedTopics.first().originalPoster.id)

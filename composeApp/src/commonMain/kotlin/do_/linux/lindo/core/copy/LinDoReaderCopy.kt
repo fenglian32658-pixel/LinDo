@@ -8,6 +8,7 @@ enum class LinDoReaderCopy(override val text: String) : LinDoCopyEntry {
     EMPTY_READER_PLACEHOLDER("选择左侧话题开始阅读"),
     BOOKMARK_FAILED("收藏操作失败"),
     FLOOR_NOT_IN_OP_ONLY("此楼层不在只看楼主范围内"),
+    FLOOR_NOT_IN_SUMMARY("此楼层不在热门回复范围内"),
     FLOOR_TEMPORARILY_HIDDEN("该楼层暂不可见"),
     FLOOR_LOAD_FAILED("楼层加载失败"),
     SUBSCRIPTION_UPDATE_FAILED("订阅状态更新失败"),
@@ -60,7 +61,7 @@ enum class LinDoReaderCopy(override val text: String) : LinDoCopyEntry {
     TARGET_FLOOR_SEMANTICS("目标楼层"),
     SINGLE_FLOOR_TEXT("1 / 1 楼"),
     FLOOR_NUMBER_SEMANTICS("楼号"),
-    FLOOR_INPUT_PLACEHOLDER("输入楼层 (1–{0})"),
+    FLOOR_INPUT_PLACEHOLDER("输入楼层号"),
     GO_TO_FLOOR_ACTION("前往"),
 
     // 单层楼卡片、身份标识、表态与短评 Boost

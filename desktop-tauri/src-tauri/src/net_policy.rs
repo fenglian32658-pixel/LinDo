@@ -823,6 +823,15 @@ pub struct BridgeTimeoutSpec {
     pub rust_ipc_timeout_secs: u64,
 }
 
+// Creating a post is user initiated and cannot be replayed on a lost response.
+pub const POST_CREATION_TIMEOUTS: BridgeTimeoutSpec = BridgeTimeoutSpec {
+    fetch_timeout_ms: 25_000,
+    csrf_timeout_ms: 8_000,
+    retry_fetch_timeout_ms: 0,
+    js_hard_cap_ms: 34_000,
+    rust_ipc_timeout_secs: 40,
+};
+
 /// Authoritative timeout budget matrix across JS `fetch()` / `AbortSignal`, JS outer hard-cap,
 /// and Rust `native_call("evaluate", ..., timeout_secs)`.
 /// Invariant: `rust_ipc_timeout_secs * 1000 >= js_hard_cap_ms + 5_000` across ALL lanes!
@@ -2520,6 +2529,16 @@ mod tests {
         assert!(!should_trigger_near_expiry_silent_refresh(Some(38_500), 1, false));
         assert!(!should_trigger_near_expiry_silent_refresh(Some(38_500), 0, true));
         assert!(should_trigger_near_expiry_silent_refresh(Some(38_500), 0, false));
+    }
+
+    #[test]
+    fn foreground_post_creation_has_room_for_a_slow_receipt_within_the_write_deadline() {
+        let spec = POST_CREATION_TIMEOUTS;
+        let now = Instant::now();
+        assert!(spec.fetch_timeout_ms > compute_bridge_timeouts(false, false, false).fetch_timeout_ms);
+        assert!(spec.js_hard_cap_ms >= spec.csrf_timeout_ms + spec.fetch_timeout_ms);
+        assert!(spec.rust_ipc_timeout_secs * 1000 >= spec.js_hard_cap_ms + 5_000);
+        assert!(CallDeadline::for_request(false, false, now).remaining_ms(now) > spec.rust_ipc_timeout_secs * 1000);
     }
 
     #[test]

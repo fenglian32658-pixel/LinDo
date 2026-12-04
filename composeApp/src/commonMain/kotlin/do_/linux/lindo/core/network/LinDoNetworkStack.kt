@@ -4057,8 +4057,8 @@ object LinuxDoRepository {
             if (postNumber <= 1 && tid > 0) {
                 putBounded(topicOpCache, tid, poster)
             }
-            val rawPostsCount = topicObj?.get("posts_count")?.jsonPrimitive?.intOrNull
-                ?: postNumber.coerceAtLeast(1)
+            val rawPostsCount = topicObj?.get("posts_count")?.jsonPrimitive?.intOrNull?.coerceAtLeast(1)
+                ?: if (postNumber > 1) 2 else 1
             val rawHighest = maxOf(
                 topicObj?.get("highest_post_number")?.jsonPrimitive?.intOrNull ?: rawPostsCount,
                 postNumber,
@@ -4322,7 +4322,7 @@ object LinuxDoRepository {
         if (!filterUsername.isNullOrBlank()) queryParts.add("username_filters=${encodeUrlSegment(filterUsername)}")
         if (effectiveFilterSummary) queryParts.add("filter=summary")
         val querySuffix = if (queryParts.isNotEmpty()) "?${queryParts.joinToString("&")}" else ""
-        val pathSegment = if (targetPostNumber != null && targetPostNumber > 1 && filterUsername.isNullOrBlank() && !effectiveFilterSummary) {
+        val pathSegment = if (targetPostNumber != null && targetPostNumber > 1) {
             "$topicId/$targetPostNumber.json"
         } else {
             "$topicId.json"

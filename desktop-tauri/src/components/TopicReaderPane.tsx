@@ -33,6 +33,7 @@ import {
   fetchPostsByIds,
   fetchSiteCustomEmojis,
   fetchTopicAiSummary,
+  fetchTopicDetail,
   fetchTopicTailNewPosts,
   flagPost,
   handleTitlebarMouseDown,
@@ -528,6 +529,16 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
   const [floorNavOpen, setFloorNavOpen] = useState(false);
   const floorNavButtonRef = useRef<HTMLButtonElement>(null);
   const [floorInputVal, setFloorInputVal] = useState("1");
+  const postCount = Math.max(1, detail?.postsCount ?? summary?.postsCount ?? 1);
+  const lastFloor = useMemo(() => (detail?.posts ?? []).reduce(
+    (highest, post) => Math.max(highest, post.postNumber),
+    Math.max(postCount, detail?.highestPostNumber ?? 0, summary?.highestPostNumber ?? 0)
+  ), [postCount, detail?.posts, detail?.highestPostNumber, summary?.highestPostNumber]);
+  const jumpSequence = useRef(0);
+  const [pendingScroll, setPendingScroll] = useState<{ floor: number; sequence: number } | null>(null);
+  useLayoutEffect(() => () => { jumpSequence.current++; }, [
+    summary?.id, detail?.id, onlyOpFilter, summaryFilter, targetJumpNonce,
+  ]);
   const [loadingMoreBottom, setLoadingMoreBottom] = useState(false);
   const [refreshingTail, setRefreshingTail] = useState(false);
   const [tailFeedback, setTailFeedback] = useState<string | null>(null);
@@ -547,6 +558,14 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
     const row = root.querySelector<HTMLElement>(`[data-floor="${anchor.floor}"]`);
     if (row) root.scrollTop += row.getBoundingClientRect().top - anchor.top;
   }, [detail?.id, detail?.posts, onlyOpFilter, summaryFilter]);
+  useLayoutEffect(() => {
+    if (!pendingScroll || !detail || pendingScroll.sequence !== jumpSequence.current) return;
+    const row = scrollContainerRef.current?.querySelector<HTMLElement>(`[data-floor="${pendingScroll.floor}"]`);
+    if (!row) return;
+    row.scrollIntoView({ block: "start", behavior: "instant" });
+    triggerFloorFlash(detail.id, pendingScroll.floor);
+    setPendingScroll(null);
+  }, [detail, pendingScroll, triggerFloorFlash]);
   const [activeReactionPickerPostId, setActiveReactionPickerPostId] = useState<number | null>(null);
   const [reactionEmojiSearch, setReactionEmojiSearch] = useState("");
   const [activeFloorMorePostId, setActiveFloorMorePostId] = useState<number | null>(null);
@@ -1373,10 +1392,9 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
   // Keep imperative 144Hz floor badge text strictly synchronized with topic switches, jumps & refreshes
   useLayoutEffect(() => {
     if (!floorBadgeTextRef.current) return;
-    const total = Math.max(detail?.postsCount ?? summary?.postsCount ?? 1, 1);
-    const cur = Math.min(Math.max(1, visibleFloorRef.current || currentVisibleFloor || 1), total);
-    floorBadgeTextRef.current.textContent = `${cur} / ${total} 楼`;
-  }, [currentVisibleFloor, detail?.postsCount, summary?.postsCount, detail?.id, summary?.id]);
+    const cur = Math.min(Math.max(1, visibleFloorRef.current || currentVisibleFloor || 1), lastFloor);
+    floorBadgeTextRef.current.textContent = `${cur} / ${lastFloor} 楼`;
+  }, [currentVisibleFloor, lastFloor, detail?.id, summary?.id]);
 
   // 144Hz zero-jank scroll tracking: ZERO React re-renders during active scrolling (updates floor badge via direct DOM ref, settles React state & unread dwell only on scroll idle!)
   useEffect(() => {
@@ -1439,16 +1457,17 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
       const inset = headerHeightRef.current;
       const viewTop = container.scrollTop + inset;
       const viewHeight = container.clientHeight - inset;
-      const viewMid = viewTop + viewHeight * 0.38;
+      // The row aligned just below the sticky toolbar is the current floor after a jump.
+      const readingLine = viewTop + 2;
       const viewBottom = viewTop + viewHeight;
 
-      let bestFloor = visibleFloorRef.current;
+      let bestFloor = floorNumbers[0] ?? 1;
       const visibleNow: number[] = [];
       for (let i = 0; i < floorNodes.length; i++) {
         const node = floorNodes[i];
         const top = node.offsetTop;
         const f = floorNumbers[i];
-        if (top <= viewMid) {
+        if (top <= readingLine) {
           bestFloor = f;
         }
         const bottom = top + node.offsetHeight;
@@ -1459,6 +1478,9 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
           }
         }
       }
+      if (container.scrollTop > 0 && container.scrollHeight - viewBottom <= 2 && visibleNow.length) {
+        bestFloor = visibleNow[visibleNow.length - 1];
+      }
       if (isAuthorized && visibleNow.length > 0) {
         desktopScreenTrack.updateVisiblePosts(visibleNow, confirmedReadFloorRef.current);
       }
@@ -1466,8 +1488,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
       if (bestFloor !== visibleFloorRef.current) {
         visibleFloorRef.current = bestFloor;
         if (floorBadgeTextRef.current) {
-          const total = Math.max(curDetail.postsCount ?? 1, 1);
-          floorBadgeTextRef.current.textContent = `${bestFloor} / ${total} 楼`;
+          floorBadgeTextRef.current.textContent = `${bestFloor} / ${lastFloor} 楼`;
         }
       }
 
@@ -1575,7 +1596,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
         seenServerBatch.clear();
       }
     };
-  }, [detail?.id, detail?.posts.length, isAuthorized, onlyOpFilter, summaryFilter, summary?.highestPostNumber, onAppendPosts, onFloorSeen]);
+  }, [detail?.id, detail?.posts.length, isAuthorized, onlyOpFilter, summaryFilter, summary?.highestPostNumber, lastFloor, onAppendPosts, onFloorSeen]);
 
   // Real 1s dwell-time ScreenTrack lifecycle (`P1-2`): pauses on idle (>3m) or hidden tab, flushes on leave/hide
   useEffect(() => {
@@ -1706,47 +1727,56 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
   const jumpToFloor = async (
     floorNum: number,
     returnFromFloor?: number,
-    clearReturn = false
+    clearReturn = false,
+    mode: "exact" | "nearest" | "last" = "exact"
   ) => {
-    if (!detail) return;
+    if (!detail || isFilterSwitching) return;
+    const sequence = ++jumpSequence.current;
+    gapAnchor.current = null;
+    setPendingScroll(null);
     if (clearReturn) {
       setReturnFloor(null);
     } else if (returnFromFloor && returnFromFloor > 0 && returnFromFloor !== floorNum) {
       setReturnFloor(returnFromFloor);
     }
-    const container = scrollContainerRef.current;
-    const existing = container?.querySelector<HTMLElement>(`[data-floor="${floorNum}"]`);
-    if (existing) {
-      existing.scrollIntoView({ behavior: "smooth", block: "center" });
-      triggerFloorFlash(detail.id, floorNum);
+    // Stream entries are post IDs in reading order. A floor number is never an index.
+    const tailId = mode === "last" && (onlyOpFilter || summaryFilter || detail.streamIds.length >= postCount)
+      ? detail.streamIds.at(-1) : undefined;
+    const knownFloor = tailId == null ? floorNum : detail.posts.find(p => p.id === tailId)?.postNumber;
+    const root = scrollContainerRef.current;
+    const row = knownFloor == null ? null : root?.querySelector<HTMLElement>(`[data-floor="${knownFloor}"]`);
+    if (root && row && knownFloor != null) {
+      const distance = row.getBoundingClientRect().top - root.getBoundingClientRect().top - headerHeightRef.current;
+      row.scrollIntoView({ block: "start", behavior: Math.abs(distance) > root.clientHeight ? "instant" : "smooth" });
+      triggerFloorFlash(detail.id, knownFloor);
       return;
     }
-    const targetStreamIdx = Math.max(0, Math.min(detail.streamIds.length - 1, floorNum - 1));
-    const start = Math.max(0, targetStreamIdx - 5);
-    const slice = detail.streamIds.slice(start, start + 20);
-    if (slice.length > 0) {
-      try {
-        const effLastRead = Math.max(detail.lastReadPostNumber ?? 0, confirmedReadFloor);
-        const fetched = await fetchPostsByIds(
-          detail.id,
-          slice,
-          knownAuthorBadges,
-          effLastRead > 0 ? effLastRead : detail.lastReadPostNumber
-        );
-        if (fetched.length > 0) {
-          // Preserve non-contiguous loaded slices (`P1-11`) instead of wiping previous floors!
-          onAppendPosts(fetched, "after");
-          requestAnimationFrame(() => {
-            const el = scrollContainerRef.current?.querySelector<HTMLElement>(
-              `[data-floor="${floorNum}"]`
-            );
-            el?.scrollIntoView({ block: "center" });
-            triggerFloorFlash(detail.id, floorNum);
-          });
-        }
-      } catch (e: any) {
-        setToastMsg(e?.message || "楼层加载失败");
+    const unavailable = onlyOpFilter || summaryFilter ? "该楼层不在当前筛选范围内" : `#${floorNum} 楼暂不可见`;
+    try {
+      const posts = tailId != null
+        ? await fetchPostsByIds(detail.id, detail.streamIds.slice(-20), knownAuthorBadges,
+            Math.max(detail.lastReadPostNumber ?? 0, confirmedReadFloor) || null)
+        : (await fetchTopicDetail(detail.id, {
+            targetPostNumber: floorNum, trackVisit: false,
+            onlyOpUsername: onlyOpFilter ? resolvedTopicOp.username : null,
+            filterSummary: summaryFilter,
+          })).posts;
+      if (sequence !== jumpSequence.current) return;
+      const filteredIds = (onlyOpFilter || summaryFilter) && detail.streamIds.length ? new Set(detail.streamIds) : null;
+      const candidates = posts.filter(p => !filteredIds || p.postNumber === 1 || filteredIds.has(p.id))
+        .sort((a, b) => a.postNumber - b.postNumber);
+      const destination = tailId != null ? candidates.at(-1) : candidates.find(p => p.postNumber === floorNum)
+        ?? (mode === "exact" ? undefined : candidates.find(p => p.postNumber >= floorNum) ?? candidates.at(-1));
+      if (!destination) {
+        setToastMsg(unavailable);
+        return;
       }
+      onAppendPosts(candidates, "after");
+      setPendingScroll({ floor: destination.postNumber, sequence });
+    } catch (e) {
+      if (sequence !== jumpSequence.current) return;
+      setToastMsg(e instanceof SiteError && (e.status === 404 || e.status === 410)
+        ? unavailable : e instanceof Error ? e.message : "楼层加载失败");
     }
   };
   jumpToFloorRef.current = jumpToFloor;
@@ -1853,11 +1883,11 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
     );
   }
 
-  const totalFloors = Math.max(detail?.postsCount ?? summary.postsCount, 1);
-  function selectFloor(floor: number) {
+  function selectFloor(floor: number, mode: "exact" | "nearest" | "last" = "exact") {
+    if (!Number.isSafeInteger(floor) || floor < 1) return;
     setFloorNavOpen(false);
     floorNavButtonRef.current?.focus({ preventScroll: true });
-    void jumpToFloor(Math.max(1, Math.min(totalFloors, floor || 1)));
+    void jumpToFloor(floor, undefined, false, mode);
   }
   const archived = detail?.archived ?? summary.archived;
   const closed = detail?.closed ?? summary.closed;
@@ -2439,7 +2469,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
             >
               <span>{formatCompactCount(detail?.views ?? summary.views)} 次浏览</span>
               <span>·</span>
-              <span>{Math.max(0, totalFloors - 1)} 条回复</span>
+              <span>{Math.max(0, postCount - 1)} 条回复</span>
               {(detail?.likeCount ?? summary.likeCount) > 0 && (
                 <>
                   <span>·</span>
@@ -2541,6 +2571,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                 middleGapIds.length > 0 ? (
                   <LazyReaderLoad key={middleGapKey} label="中间楼层" load={async (marker, isCurrent) => {
                     const rootTop = (scrollContainerRef.current?.getBoundingClientRect().top ?? 0) + headerHeightRef.current;
+                    const jumpAtLoad = jumpSequence.current;
                     const readingFromBelow = marker.getBoundingClientRect().top <= rootTop + 24;
                     const batch = readingFromBelow ? middleGapIds.slice(-20) : middleGapIds.slice(0, 20);
                     const loaded = await fetchPostsByIds(detail.id, batch, knownAuthorBadges,
@@ -2552,7 +2583,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                     if (loaded.length) {
                       const root = scrollContainerRef.current;
                       const lower = root?.querySelector<HTMLElement>(`[data-floor="${post.postNumber}"]`);
-                      if (lower && root && marker.getBoundingClientRect().top <= root.getBoundingClientRect().top + headerHeightRef.current + 24) {
+                      if (jumpAtLoad === jumpSequence.current && lower && root && marker.getBoundingClientRect().top <= root.getBoundingClientRect().top + headerHeightRef.current + 24) {
                         gapAnchor.current = { topic: detail.id, floor: post.postNumber, top: lower.getBoundingClientRect().top };
                       }
                       onAppendPosts(loaded, "after");
@@ -4534,7 +4565,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                     />
                   )}
 
-                  {post.postNumber === 1 && (totalFloors > 1 || onlyOpFilter || summaryFilter) ? (
+                  {post.postNumber === 1 && (postCount > 1 || onlyOpFilter || summaryFilter) ? (
                     <div
                       data-replies-divider="1"
                       className="flex items-center justify-between py-2"
@@ -4641,7 +4672,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
               detail &&
               detail.posts.length === 1 &&
               detail.posts[0].postNumber === 1 &&
-              (totalFloors <= 1 || onlyOpFilter || summaryFilter) && (
+              (postCount <= 1 || onlyOpFilter || summaryFilter) && (
                 <div
                   className="flex items-center justify-center gap-2 py-12 text-[12.5px] select-none"
                   style={{ color: "var(--ink-tertiary)" }}
@@ -4742,7 +4773,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
               !loadingMoreBottom &&
               !errorMessage &&
               detail &&
-              (detail.posts.length > 1 || (totalFloors > 1 && !onlyOpFilter && !summaryFilter)) &&
+              (detail.posts.length > 1 || (postCount > 1 && !onlyOpFilter && !summaryFilter)) &&
               (() => {
                 const lastPost = detail.posts[detail.posts.length - 1];
                 const lastIdx = lastPost ? detail.streamIds.indexOf(lastPost.id) : -1;
@@ -4964,7 +4995,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
         {floorNavOpen && (
           <div
             data-floor-navigation=""
-            className="pointer-events-auto absolute bottom-[calc(100%+8px)] right-0 z-30 w-[256px] max-w-full rounded-2xl p-3.5 shadow-2xl"
+            className="pointer-events-auto absolute bottom-[calc(100%+8px)] right-0 z-30 w-[280px] max-w-full rounded-2xl p-3.5 shadow-2xl"
             style={{
               backgroundColor: "var(--subtle-surface)",
               border: "0.5px solid var(--hairline)",
@@ -4976,19 +5007,22 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
             >
               <span>跳转楼层</span>
               <span className="tabular-nums" style={{ color: "var(--brand-gold)" }}>
-                #{floorInputVal} / {totalFloors}
+                #{floorInputVal} / {lastFloor}
               </span>
             </div>
             <input
               type="range"
               aria-label="选择楼层"
               min={1}
-              max={totalFloors}
+              max={lastFloor}
               value={Number(floorInputVal) || 1}
               onChange={(e) => setFloorInputVal(e.target.value)}
-              onPointerUp={(e) => selectFloor(e.currentTarget.valueAsNumber)}
+              onPointerUp={(e) => selectFloor(e.currentTarget.valueAsNumber, "nearest")}
               onKeyDown={(e) => {
-                if (e.key === "Enter") selectFloor(e.currentTarget.valueAsNumber);
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  selectFloor(e.currentTarget.valueAsNumber, "nearest");
+                }
               }}
               className="mt-2.5 w-full accent-amber-400 cursor-pointer"
             />
@@ -5008,14 +5042,16 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                 type="number"
                 aria-label="楼层号"
                 min={1}
-                max={totalFloors}
                 value={floorInputVal}
                 onChange={(e) => setFloorInputVal(e.target.value)}
                 onKeyDown={(e) => {
                   if (isImeComposingEvent(e)) return;
-                  if (e.key === "Enter") selectFloor(e.currentTarget.valueAsNumber);
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    selectFloor(e.currentTarget.valueAsNumber);
+                  }
                 }}
-                className="w-16 rounded-lg bg-transparent px-2 py-1 text-center text-[12px] tabular-nums outline-none"
+                className="min-w-0 flex-1 rounded-lg bg-transparent px-2 py-1 text-center text-[12px] tabular-nums outline-none"
                 style={{
                   border: "0.5px solid var(--hairline)",
                   color: "var(--ink-primary)",
@@ -5023,7 +5059,16 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
               />
               <button
                 type="button"
-                onClick={() => selectFloor(totalFloors)}
+                onClick={() => selectFloor(Number(floorInputVal))}
+                disabled={!Number.isSafeInteger(Number(floorInputVal)) || Number(floorInputVal) < 1}
+                className="lindo-interactive rounded-lg px-2 py-1 text-[11.5px] disabled:opacity-50"
+                style={{ color: "var(--active-chip-text)" }}
+              >
+                跳转
+              </button>
+              <button
+                type="button"
+                onClick={() => selectFloor(lastFloor, "last")}
                 className="lindo-interactive ml-auto rounded-lg px-2.5 py-1 text-[11.5px]"
                 style={{
                   backgroundColor: "var(--tonal-pill)",

@@ -188,17 +188,20 @@ describe("Incremental topic tail refresh (append only new comments without full 
   it("appends only new tail posts while preserving Post #1 badges and existing post references", () => {
     const freshPosts = [
       makePost({ id: 13, postNumber: 4, userId: 4 }),
-      makePost({ id: 14, postNumber: 5, userId: 1 }),
+      makePost({ id: 14, postNumber: 23689, userId: 1 }),
     ];
     const res = mergeIncrementalTailPosts(baseDetail, [13, 14], freshPosts, {
       onlyOpFilter: false,
     });
     expect(res.addedCount).toBe(2);
-    expect(res.detail.posts.map((p) => p.postNumber)).toEqual([1, 2, 3, 4, 5]);
+    expect(res.detail.posts.map((p) => p.postNumber)).toEqual([1, 2, 3, 4, 23689]);
+    expect(res.detail.highestPostNumber).toBe(23689);
     expect(res.detail.streamIds).toEqual([10, 11, 12, 13, 14]);
     expect(res.detail.postsCount).toBe(5);
     expect(res.detail.posts[0]).toBe(baseDetail.posts[0]);
     expect(res.detail.posts[0].authorBadges?.length).toBe(1);
+    const partial = { ...baseDetail, postsCount: 3873, highestPostNumber: 23688 };
+    expect(mergeIncrementalTailPosts(partial, [14], freshPosts.slice(-1), { onlyOpFilter: false }).detail.postsCount).toBe(3874);
   });
 
   it("respects onlyOpFilter during tail refresh and reports addedCount=0 when no new OP posts", () => {

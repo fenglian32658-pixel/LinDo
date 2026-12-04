@@ -46,7 +46,8 @@ export function mergeIncrementalTailPosts(
   const opUserId = opPost?.userId;
   const opUsername = opPost?.username?.toLowerCase();
 
-  const existingStreamSet = new Set(prevDetail.streamIds);
+  const previousStreamIds = new Set(prevDetail.streamIds);
+  const existingStreamSet = new Set(previousStreamIds);
   const mergedStreamIds = [...prevDetail.streamIds];
   for (const id of incomingStreamTailIds) {
     if (id > 0 && !existingStreamSet.has(id)) {
@@ -93,9 +94,14 @@ export function mergeIncrementalTailPosts(
   );
   const highestPostNumber = mergedPosts.reduce(
     (max, p) => Math.max(max, p.postNumber),
-    prevDetail.postsCount
+    prevDetail.highestPostNumber ?? 1
   );
-  const nextPostsCount = Math.max(prevDetail.postsCount, mergedStreamIds.length, highestPostNumber);
+  // A partial stream may omit older IDs. Count only confirmed arrivals beyond its previous high-water mark.
+  const previousHighest = prevDetail.highestPostNumber;
+  const newTailCount = previousHighest == null ? 0 : eligibleNew.filter(
+    post => post.postNumber > previousHighest && !previousStreamIds.has(post.id)
+  ).length;
+  const nextPostsCount = Math.max(prevDetail.postsCount + newTailCount, mergedStreamIds.length);
 
   return {
     detail: {
@@ -103,6 +109,7 @@ export function mergeIncrementalTailPosts(
       streamIds: mergedStreamIds,
       posts: mergedPosts,
       postsCount: nextPostsCount,
+      highestPostNumber,
     },
     addedCount: eligibleNew.length,
   };

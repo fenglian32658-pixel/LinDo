@@ -119,15 +119,18 @@ class UxPolishParityTddTest {
         )
         assertEquals(listOf(12, 13), TopicTailRefresh.extractNewTailIds(base.posts, listOf(11, 12, 13, 12)))
 
-        val incoming = listOf(samplePost(12, 3, "alice", userId = 3), samplePost(13, 4, "op_user", userId = 1))
+        val incoming = listOf(samplePost(12, 3, "alice", userId = 3), samplePost(13, 23689, "op_user", userId = 1))
         val mergedAll = TopicTailRefresh.merge(base, listOf(12, 13), incoming, onlyOpFilter = false)
         assertEquals(2, mergedAll.addedCount)
-        assertEquals(listOf(1, 2, 3, 4), mergedAll.detail.posts.map { it.postNumber })
+        assertEquals(23689, mergedAll.detail.highestPostNumber)
+        assertEquals(listOf(1, 2, 3, 23689), mergedAll.detail.posts.map { it.postNumber })
         assertEquals(listOf(10, 11, 12, 13), mergedAll.detail.streamIds)
         assertEquals(4, mergedAll.detail.postsCount)
+        val partial = base.copy(postsCount = 3873, highestPostNumber = 23688)
+        assertEquals(3874, TopicTailRefresh.merge(partial, listOf(13), incoming.takeLast(1), onlyOpFilter = false).detail.postsCount)
 
         val mergedOpOnly = TopicTailRefresh.merge(base, listOf(12, 13), incoming, onlyOpFilter = true)
         assertEquals(1, mergedOpOnly.addedCount)
-        assertEquals(listOf(1, 2, 4), mergedOpOnly.detail.posts.map { it.postNumber })
+        assertEquals(listOf(1, 2, 23689), mergedOpOnly.detail.posts.map { it.postNumber })
     }
 }

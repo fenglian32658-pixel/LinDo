@@ -29,6 +29,7 @@ vi.mock("@tauri-apps/plugin-opener", () => ({
   openUrl: (...args: any[]) => openUrlMock(...args),
 }));
 
+import { fetchTopicFeed } from "../lib/api";
 import { SideRail } from "../components/SideRail";
 import { TopicReaderPane } from "../components/TopicReaderPane";
 
@@ -361,6 +362,81 @@ describe("Desktop Native Craft & Zero-Layout-Jitter Stability", () => {
       action: "REPLY", topicId: props.summary.id,
     }));
     expect(props.onOpenComposer.mock.calls[0][0].replyToPostNumber).toBeUndefined();
+  });
+
+  it("keeps the followed post number independent of the topic count", async () => {
+    const posts = [
+      { topic: { id: 42, posts_count: 3873 }, post_number: 28124 },
+      { topic: { id: 43 }, post_number: 23689 },
+    ];
+    invokeMock.mockResolvedValue({ status: 200, body: JSON.stringify({ posts }) });
+    const feed = await fetchTopicFeed({ sort: "follow", username: "reader" });
+    expect(feed.topics.map(t => [t.postsCount, t.highestPostNumber])).toEqual([[3873, 28124], [2, 23689]]);
+  });
+
+  it("navigates sparse five-digit floors by post number after the target is rendered", async () => {
+    const streamIds = Array.from({ length: 3873 }, (_, i) => 2001 + i);
+    const detail = { ...makeDetail(makePost({ postNumber: 23689 })), postsCount: streamIds.length, streamIds };
+    const props = readerProps();
+    props.summary.highestPostNumber = 30001;
+    const urls: URL[] = [];
+    const scrolled: string[] = [];
+    invokeMock.mockImplementation(async (cmd, args) => {
+      if (cmd !== "site_request") return {};
+      const url = new URL(args.url);
+      urls.push(url);
+      const last = url.pathname.endsWith("/posts.json");
+      if (last && !url.searchParams.getAll("post_ids[]").includes(String(streamIds.at(-1)))) {
+        return { status: 200, body: JSON.stringify({ post_stream: { posts: [] } }) };
+      }
+      const post = last ? { id: streamIds.at(-1), post_number: 30000 } : { id: 5200, post_number: 28124 };
+      return { status: 200, body: JSON.stringify({ id: 4242, post_stream: { stream: streamIds, posts: [
+        { ...post, username: "user", cooked: "<p>远处的回复</p>" },
+      ] } }) };
+    });
+    function Reader() {
+      const [posts, setPosts] = React.useState(detail.posts);
+      return React.createElement(TopicReaderPane, { ...props, isAuthorized: false, detail: { ...detail, posts },
+        onAppendPosts: incoming => setPosts(prev => [...new Map([...prev, ...incoming].map(p => [p.id, p])).values()]) });
+    }
+    const previous = HTMLElement.prototype.scrollIntoView;
+    HTMLElement.prototype.scrollIntoView = function () { scrolled.push(this.dataset.floor ?? ""); };
+    try {
+      const pane = mountElement(React.createElement(Reader));
+      const open = () => act(() => pane.querySelector<HTMLButtonElement>('[title="楼层导航"]')!.click());
+      async function enter(floor: number) {
+        open();
+        const input = pane.querySelector<HTMLInputElement>('[aria-label="楼层号"]')!;
+        expect(pane.querySelector<HTMLInputElement>('[aria-label="选择楼层"]')!.max).toBe("30001");
+        input.value = String(floor);
+        const enterKey = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+        await act(async () => { input.dispatchEvent(enterKey); });
+        expect(enterKey.defaultPrevented).toBe(true);
+      }
+      expect(pane.textContent).toContain("3872 条回复");
+      await enter(28124);
+      expect(urls.some(u => u.pathname === "/t/4242/28124.json" && !u.search)).toBe(true);
+      expect(scrolled.at(-1)).toBe("28124");
+      const before = scrolled.length;
+      await enter(28123);
+      expect(pane.textContent).toContain("#28123 楼暂不可见");
+      expect(scrolled).toHaveLength(before);
+      open();
+      const slider = pane.querySelector<HTMLInputElement>('[aria-label="选择楼层"]')!;
+      slider.value = "28122";
+      await act(async () => { slider.dispatchEvent(new Event("pointerup", { bubbles: true })); });
+      expect(scrolled.at(-1)).toBe("28124");
+      open();
+      await act(async () => Array.from(pane.querySelectorAll("button")).find(b => b.textContent === "末楼")!.click());
+      expect(scrolled.at(-1)).toBe("30000");
+      expect(urls.some(u => u.searchParams.getAll("post_ids[]").includes(String(streamIds.at(-1))))).toBe(true);
+      open();
+      act(() => Array.from(pane.querySelectorAll("button")).find(b => b.textContent === "首楼")!.click());
+      expect(scrolled.at(-1)).toBe("1");
+    } finally {
+      if (previous) HTMLElement.prototype.scrollIntoView = previous;
+      else Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
+    }
   });
 
   it("routes guests to login and keeps a closed topic read-only", () => {

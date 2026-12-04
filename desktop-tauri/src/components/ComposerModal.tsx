@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { MentionSuggestions } from "./MentionSuggestions";
 import { ForumComposerTools } from "./ForumComposerTools";
 import { expandForumTemplate } from "../lib/composerTemplates";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -348,6 +349,7 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
   // Submit-time validation state
   const [submitAttempted, setSubmitAttempted] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const publishInFlight = useRef(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [uploadingCount, setUploadingCount] = useState(0);
   const [uploadProgressLabel, setUploadProgressLabel] = useState<string>("");
@@ -362,8 +364,12 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
     snippet: string;
     scale: "100%" | "75%" | "50%";
   } | null>(null);
-  const [draftSavedAt, setDraftSavedAt] = useState<number | null>(null);
-  const [cloudSyncedAt, setCloudSyncedAt] = useState<number | null>(null);
+  const draftContent = useMemo(() => ({
+    key: draftKey, action: request.action, topicId: request.topicId ?? null, postId: request.postId ?? null,
+    replyToPostNumber: request.replyToPostNumber ?? null, categoryId, title, raw, tags,
+  }), [draftKey, request.action, request.topicId, request.postId, request.replyToPostNumber, categoryId, title, raw, tags]);
+  const [localSavedContent, setLocalSavedContent] = useState<typeof draftContent | null>(null);
+  const [cloudSavedContent, setCloudSavedContent] = useState<typeof draftContent | null>(null);
   const [cloudReady, setCloudReady] = useState(false);
   const cloudSave = useRef<Promise<void>>(Promise.resolve());
   const cloudLookup = useRef<Promise<void>>(Promise.resolve());
@@ -386,6 +392,8 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
     | { kind: "EMOJI"; query: string; startIdx: number; endIdx: number; items: Array<{ code: string; label: string }>; active: number }
     | null
   >(null);
+  const mentionListId = React.useId();
+  const showMentions = inlineSuggest?.kind === "MENTION" && inlineSuggest.items.length > 0;
   const restoringEdit = request.action === "EDIT" && Boolean(request.draftKeyOverride || savedDraft);
   const needsOriginal = request.action === "EDIT" && (restoringEdit || !request.initialRaw);
   const [loadingRawEdit, setLoadingRawEdit] = useState(needsOriginal);
@@ -425,11 +433,10 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
     void next.catch(() => { if (localWrite.current === next) localCopies.current.add(draftKey); });
     return next;
   }, [draftKey]);
-  const saveCurrentLocal = useCallback(() => writeLocal({
-    key: draftKey, action: request.action, topicId: request.topicId ?? null, postId: request.postId ?? null,
-    replyToPostNumber: request.replyToPostNumber ?? null, categoryId, title, raw, tags,
-    sequence: cloudDraftSeqRef.current, updatedAt: Date.now(),
-  }), [writeLocal, draftKey, request, categoryId, title, raw, tags]);
+  const saveCurrentLocal = useCallback(async () => {
+    await writeLocal({ ...draftContent, sequence: cloudDraftSeqRef.current, updatedAt: Date.now() });
+    if (mounted.current && localCopies.current.has(draftContent.key)) setLocalSavedContent(draftContent);
+  }, [writeLocal, draftContent]);
 
   // Revoke locally created preview blob URLs when composer closes
   useEffect(() => {
@@ -727,16 +734,14 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
     if (request.action === "EDIT" || submitting || clearFailure || closingDraft.current) return;
     if (!hasDraftContent) {
       if (localCopies.current.has(draftKey)) void writeLocal(null).catch(() => {});
-      setDraftSavedAt(null);
-      setCloudSyncedAt(null);
+      setLocalSavedContent(null);
+      setCloudSavedContent(null);
       return;
     }
     hadDraftContent.current = true;
     const timer = setTimeout(() => {
       if (closingDraft.current) return;
-      saveCurrentLocal()
-        .then(() => { if (localCopies.current.has(draftKey)) setDraftSavedAt(Date.now()); })
-        .catch(() => {});
+      void saveCurrentLocal().catch(() => {});
     }, 450);
     return () => clearTimeout(timer);
   }, [request.action, hasDraftContent, saveCurrentLocal, writeLocal, submitting, clearFailure, cloudSequence, draftKey]);
@@ -745,7 +750,7 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
   useEffect(() => {
     if (request.action === "EDIT") return;
     if (!hasDraftContent || clearFailure || closingDraft.current) return;
-    if (!cloudDraftKey || !cloudReady || cloudDraftConflict || submitting) return;
+    if (!cloudDraftKey || !cloudReady || cloudDraftConflict || submitting || cloudSavedContent === draftContent) return;
     let active = true;
     const timer = setTimeout(() => {
       const payload =
@@ -775,14 +780,14 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
           cloudDraftSeqRef.current = nextSeq;
           knownCloudSequence.current = nextSeq;
         }
-        if (active) {
+        if (mounted.current && currentFloor.current === request.replyToPostNumber) {
           setCloudSequence(nextSeq);
-          setCloudSyncedAt(Date.now());
+          setCloudSavedContent(draftContent);
         }
       }).catch(() => {});
     }, 2800);
     return () => { active = false; clearTimeout(timer); };
-  }, [cloudDraftKey, cloudReady, cloudDraftConflict, request, categoryId, title, raw, tags, submitting, hasDraftContent, clearFailure]);
+  }, [cloudDraftKey, cloudReady, cloudDraftConflict, request, categoryId, title, raw, tags, submitting, hasDraftContent, clearFailure, draftContent, cloudSavedContent]);
 
   // Live inline `@` mention fetch when user types `@term` directly in the editor
   useEffect(() => {
@@ -1346,6 +1351,8 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
   }, [viewMode, previewHtml]);
 
   const executePublish = async () => {
+    if (publishInFlight.current) return;
+    publishInFlight.current = true;
     setSubmitting(true);
     setSubmitError(null);
     setSubmitNeedsVerification(false);
@@ -1355,7 +1362,10 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
       ? Math.max(800, Math.min(composerOpenDurationMs, now - firstTypedAtRef.current))
       : Math.max(800, Math.min(composerOpenDurationMs, raw.length * 45));
     try {
+      // Persist even when Send beats the local debounce. Finish any earlier cloud write before publishing.
+      if (request.action !== "EDIT" && localSavedContent !== draftContent) await saveCurrentLocal().catch(() => {});
       await cloudSave.current;
+      if (!mounted.current) return;
       if (request.action === "NEW_TOPIC") {
         const res = await publishTopic({
           title,
@@ -1411,6 +1421,7 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
       setSubmitNeedsVerification(err instanceof SiteError && err.retryReadAfterVerification);
       setSubmitError(err?.message || "提交未完成，编辑内容已保留");
     } finally {
+      publishInFlight.current = false;
       setSubmitting(false);
     }
   };
@@ -1540,6 +1551,28 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
     request.action === "NEW_TOPIC" ? "发布" : request.action === "EDIT" ? "保存" : "发送";
 
   const catVis = resolveCategoryVisual(activeCategory?.name || "", activeCategory?.colorHex);
+
+  function applyInlineChoice(index: number) {
+    if (!inlineSuggest) return;
+    const field = bodyTextareaRef.current;
+    if (!field || field.selectionStart !== inlineSuggest.endIdx || field.selectionEnd !== inlineSuggest.endIdx) {
+      setInlineSuggest(null);
+      return;
+    }
+    const item = inlineSuggest.items[index];
+    if (!item) return;
+    const replacement = ("username" in item ? "@" + item.username : item.code) + " ";
+    const nextCaret = inlineSuggest.startIdx + replacement.length;
+    const cur = rawRef.current;
+    const next = cur.slice(0, inlineSuggest.startIdx) + replacement + cur.slice(inlineSuggest.endIdx);
+    rawRef.current = next;
+    setRaw(next);
+    setInlineSuggest(null);
+    requestAnimationFrame(() => {
+      field.focus();
+      field.setSelectionRange(nextCaret, nextCaret);
+    });
+  }
 
   const editorCore = (
     <>
@@ -3640,6 +3673,14 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
             {viewMode !== "PREVIEW" && (
               <textarea
                 ref={bodyTextareaRef}
+                aria-autocomplete="list"
+                aria-controls={showMentions ? mentionListId : undefined}
+                aria-activedescendant={showMentions ? mentionListId + "-" + inlineSuggest.active : undefined}
+                onBlur={() => setInlineSuggest(null)}
+                onSelect={(event) => {
+                  const { selectionStart, selectionEnd } = event.currentTarget;
+                  setInlineSuggest(prev => prev && (selectionStart !== prev.endIdx || selectionEnd !== prev.endIdx) ? null : prev);
+                }}
                 readOnly={rawReadFailed || submitting}
                 value={raw}
                 onChange={(e) => {
@@ -3662,7 +3703,7 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
                       query: q,
                       startIdx,
                       endIdx: caret,
-                      items: prev?.kind === "MENTION" ? prev.items : [],
+                      items: prev?.kind === "MENTION" && prev.query === q ? prev.items : [],
                       active: 0,
                     }));
                     return;
@@ -3734,6 +3775,12 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
                 autoFocus={!isNewTopic}
                 onKeyDown={(e) => {
                   if (isImeComposingEvent(e)) return;
+                  if (inlineSuggest && e.key === "Escape") {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setInlineSuggest(null);
+                    return;
+                  }
                   if (inlineSuggest && inlineSuggest.items.length > 0) {
                     if (e.key === "ArrowDown") {
                       e.preventDefault();
@@ -3753,29 +3800,7 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
                     }
                     if (e.key === "Enter" || e.key === "Tab") {
                       e.preventDefault();
-                      const chosen = inlineSuggest.items[inlineSuggest.active];
-                      if (chosen) {
-                        const replacement =
-                          inlineSuggest.kind === "MENTION"
-                            ? `@${(chosen as MentionUserCandidate).username} `
-                            : `${(chosen as { code: string }).code} `;
-                        const cur = rawRef.current;
-                        const next = `${cur.slice(0, inlineSuggest.startIdx)}${replacement}${cur.slice(inlineSuggest.endIdx)}`;
-                        const nextCaret = inlineSuggest.startIdx + replacement.length;
-                        rawRef.current = next;
-                        setRaw(next);
-                        setInlineSuggest(null);
-                        requestAnimationFrame(() => {
-                          bodyTextareaRef.current?.focus();
-                          bodyTextareaRef.current?.setSelectionRange(nextCaret, nextCaret);
-                        });
-                      }
-                      return;
-                    }
-                    if (e.key === "Escape") {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      setInlineSuggest(null);
+                      applyInlineChoice(inlineSuggest.active);
                       return;
                     }
                   }
@@ -3912,6 +3937,10 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
               />
             )}
 
+            {showMentions && viewMode !== "PREVIEW" && (
+              <MentionSuggestions editor={bodyTextareaRef} id={mentionListId} start={inlineSuggest.startIdx}
+                end={inlineSuggest.endIdx} items={inlineSuggest.items} active={inlineSuggest.active} onChoose={applyInlineChoice} />
+            )}
             {viewMode !== "SOURCE" && (
               <div
                 ref={previewContainerRef}
@@ -3955,8 +3984,8 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
         )}
       </div>
 
-      {/* 键入 @ / : 自动补全候选条（支持 ↑/↓/Enter/Tab 快捷上屏） */}
-      {inlineSuggest && inlineSuggest.items.length > 0 && (
+      {/* 社区表情快捷补全 */}
+      {inlineSuggest?.kind === "EMOJI" && inlineSuggest.items.length > 0 && (
         <div
           className="flex shrink-0 items-center gap-1.5 overflow-x-auto px-5 py-1.5 no-scrollbar"
           style={{
@@ -3965,60 +3994,18 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
           }}
         >
           <span className="shrink-0 text-[11px]" style={{ color: "var(--ink-tertiary)" }}>
-            {inlineSuggest.kind === "MENTION" ? "提及成员" : "社区表情"}
+            社区表情
           </span>
           {inlineSuggest.items.map((item, idx) => {
             const active = idx === inlineSuggest.active;
-            const applyChoice = () => {
-              const replacement =
-                inlineSuggest.kind === "MENTION"
-                  ? `@${(item as MentionUserCandidate).username} `
-                  : `${(item as { code: string }).code} `;
-              const cur = rawRef.current;
-              const next = `${cur.slice(0, inlineSuggest.startIdx)}${replacement}${cur.slice(inlineSuggest.endIdx)}`;
-              const nextCaret = inlineSuggest.startIdx + replacement.length;
-              rawRef.current = next;
-              setRaw(next);
-              setInlineSuggest(null);
-              requestAnimationFrame(() => {
-                bodyTextareaRef.current?.focus();
-                bodyTextareaRef.current?.setSelectionRange(nextCaret, nextCaret);
-              });
-            };
-            if (inlineSuggest.kind === "MENTION") {
-              const u = item as MentionUserCandidate;
-              return (
-                <button
-                  key={u.username}
-                  type="button"
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    applyChoice();
-                  }}
-                  className="inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11.8px] cursor-pointer"
-                  style={{
-                    backgroundColor: active ? "var(--active-chip-bg)" : "var(--card-surface)",
-                    color: active ? "var(--active-chip-text)" : "var(--ink-primary)",
-                    border: "0.5px solid var(--hairline)",
-                  }}
-                >
-                  <AvatarWithFlair
-                    username={u.username}
-                    avatarTemplate={u.avatarTemplate}
-                    sizePx={15}
-                  />
-                  <span className="font-medium">@{u.username}</span>
-                </button>
-              );
-            }
-            const sc = item as { code: string; label: string };
+            const sc = item;
             return (
               <button
                 key={sc.code}
                 type="button"
                 onMouseDown={(e) => {
                   e.preventDefault();
-                  applyChoice();
+                  applyInlineChoice(idx);
                 }}
                 className="inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-0.5 text-[11.8px] cursor-pointer"
                 style={{
@@ -4072,9 +4059,9 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
         <span className="truncate">
           {uploading
             ? uploadProgressLabel || "正在上传图片..."
-            : cloudSyncedAt && request.action !== "EDIT"
+            : cloudSavedContent === draftContent && localSavedContent === draftContent && request.action !== "EDIT"
               ? "草稿已同步至云端与本地 · 支持粘贴或拖拽图片"
-              : draftSavedAt && request.action !== "EDIT"
+              : localSavedContent === draftContent && request.action !== "EDIT"
                 ? "草稿已自动保存 · 支持粘贴或拖拽图片"
                 : "支持 Markdown、Callout、代码高亮、公式与粘贴/拖拽图片"}
         </span>

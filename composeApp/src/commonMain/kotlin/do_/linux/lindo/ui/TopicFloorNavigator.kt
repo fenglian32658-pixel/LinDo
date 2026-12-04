@@ -216,7 +216,7 @@ private fun ExactFloorInput(initialFloor: Int, lastFloor: Int, onJump: (Int) -> 
         val initial = initialFloor.coerceIn(1, safeLastFloor).toString()
         mutableStateOf(TextFieldValue(initial, TextRange(0, initial.length)))
     }
-    val selected = input.text.toIntOrNull()?.takeIf { it in 1..safeLastFloor }
+    val selected = input.text.toIntOrNull()?.takeIf { it > 0 }
     val style = TextStyle(color = palette.inkPrimary, fontSize = 15.sp, lineHeight = 21.sp, fontWeight = FontWeight.Medium)
     LaunchedEffect(Unit) {
         focusRequester.requestFocus()
@@ -249,7 +249,7 @@ private fun ExactFloorInput(initialFloor: Int, lastFloor: Int, onJump: (Int) -> 
             decorationBox = { inner ->
                 LinDoInputDecoration(
                     empty = input.text.isEmpty(),
-                    placeholder = LinDoReaderCopy.FLOOR_INPUT_PLACEHOLDER.format(safeLastFloor),
+                    placeholder = LinDoReaderCopy.FLOOR_INPUT_PLACEHOLDER.text,
                     textStyle = style,
                     placeholderColor = palette.inkSecondary,
                     modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),

@@ -1,6 +1,11 @@
 package do_.linux.lindo.ui
 
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.*
+import do_.linux.lindo.core.model.PostItemModel
+import do_.linux.lindo.core.model.TopicDetailModel
+import do_.linux.lindo.core.model.TopicSummary
+import do_.linux.lindo.core.model.TopicUser
 import do_.linux.lindo.core.compose.LocalComposerDrafts
 import do_.linux.lindo.core.connect.ScreenTrackEngine
 import do_.linux.lindo.core.connect.UserPresenceService
@@ -101,6 +106,39 @@ class NotificationJumpAndSessionExpiryTest {
                 // Public topic title remains visible instead of wiping back to welcome screen
                 onAllNodesWithText("喜提新车，在L站跟大家分享", substring = true).onFirst().assertIsDisplayed()
             }
+        }
+
+    @Test
+    fun sparseFloorNavigatorLoadsTheRequestedNumberWhenOnlyTheSummaryKnowsTheLastFloor() =
+        runDesktopComposeUiTest(width = 960, height = 700) {
+            val summary = TopicSummary(501, "长话题", postsCount = 3873, highestPostNumber = 30001,
+                originalPoster = TopicUser(10, "car_owner"))
+            val details = mutableStateOf(TopicDetailModel(501, summary.title, "讨论", postsCount = 3873,
+                posts = listOf(PostItemModel(5001, 1, 10, "car_owner", cookedHtml = "<p>第一页</p>"))))
+            val anchoredReads = AtomicInteger(0)
+            UserApiKeyAuthManager.webViewHttpExecutor = { url, _, _, _ ->
+                if (URI(url).path == "/t/501/28124.json") {
+                    anchoredReads.incrementAndGet()
+                    200 to """{"id":501,"posts_count":3873,"post_stream":{"stream":[5001,8181],"posts":[
+                        {"id":8181,"post_number":28124,"username":"reader","cooked":"<p>远处的可见回复</p>"}
+                    ]}}"""
+                } else 200 to "{}"
+            }
+            setContent {
+                CommunityTopicReaderPane(summary, details.value, isAuthorized = false, isLoading = false,
+                    enableAnimations = false, showBackButton = false, onBack = {}, onRefresh = {},
+                    onDetailUpdated = { details.value = it }, onInspectBadge = {}, onInspectUser = {}, onRequestLogin = {})
+            }
+            edt { onNodeWithText("1 / 30001 楼").performClick() }
+            edt { onNodeWithContentDescription("输入楼号").performClick() }
+            edt { onNodeWithContentDescription("楼号").performTextReplacement("28124") }
+            edt { onNodeWithText("前往").performClick() }
+            waitUntil(timeoutMillis = 5_000L) {
+                edt { onAllNodesWithText("远处的可见回复", substring = true).fetchSemanticsNodes().isNotEmpty() }
+            }
+            edt { onAllNodesWithText("远处的可见回复", substring = true).onFirst().assertIsDisplayed() }
+            assertEquals(1, anchoredReads.get())
+            assertEquals(listOf(1, 28124), details.value.posts.map { it.postNumber })
         }
 
     private fun handleHttp(rawUrl: String): Pair<Int, String> {
