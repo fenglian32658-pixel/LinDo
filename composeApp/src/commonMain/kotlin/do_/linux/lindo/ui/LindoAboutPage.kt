@@ -86,6 +86,7 @@ private val componentLicenses = listOf(
     ComponentLicense("Kotlin", "Apache 2.0", "https://github.com/JetBrains/kotlin/blob/master/license/LICENSE.txt"),
     ComponentLicense("Compose Multiplatform", "Apache 2.0", "https://github.com/JetBrains/compose-multiplatform/blob/master/LICENSE.txt"),
     ComponentLicense("AndroidX", "Apache 2.0", "https://android.googlesource.com/platform/frameworks/support/+/androidx-main/LICENSE.txt"),
+    ComponentLicense("Mozilla GeckoView", "MPL-2.0", "https://www.mozilla.org/en-US/MPL/2.0/"),
     ComponentLicense("Kotlin Coroutines", "Apache 2.0", "https://github.com/Kotlin/kotlinx.coroutines/blob/master/LICENSE.txt"),
     ComponentLicense("Kotlin Serialization", "Apache 2.0", "https://github.com/Kotlin/kotlinx.serialization/blob/master/LICENSE.txt"),
     ComponentLicense("Ktor", "Apache 2.0", "https://github.com/ktorio/ktor/blob/main/LICENSE"),

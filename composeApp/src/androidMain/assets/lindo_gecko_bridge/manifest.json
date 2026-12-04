@@ -1,0 +1,40 @@
+{
+  "manifest_version": 2,
+  "name": "LinDo Gecko Bridge",
+  "version": "1.0.0",
+  "description": "Built-in GeckoView network, cookie, ECH proxy, and isolated page-observer bridge for LinDo",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "lindo-gecko-bridge@linux.do"
+    }
+  },
+  "permissions": [
+    "cookies",
+    "proxy",
+    "webRequest",
+    "webRequestBlocking",
+    "nativeMessaging",
+    "nativeMessagingFromContent",
+    "geckoViewAddons",
+    "<all_urls>"
+  ],
+  "background": {
+    "scripts": ["background.js"],
+    "persistent": true
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://linux.do/__lindo_bridge__*"],
+      "js": ["content-bridge.js"],
+      "run_at": "document_end",
+      "all_frames": false
+    },
+    {
+      "matches": ["https://linux.do/*"],
+      "exclude_matches": ["https://linux.do/__lindo_bridge__*"],
+      "js": ["content-page-observer.js"],
+      "run_at": "document_start",
+      "all_frames": false
+    }
+  ]
+}

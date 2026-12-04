@@ -25,6 +25,12 @@ dependencyResolutionManagement {
             }
         }
         mavenCentral()
+        maven {
+            url = uri("https://maven.mozilla.org/maven2/")
+            mavenContent {
+                includeGroup("org.mozilla.geckoview")
+            }
+        }
     }
 }
 

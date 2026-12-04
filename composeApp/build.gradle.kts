@@ -83,7 +83,6 @@ kotlin {
         androidMain.dependencies {
             implementation(libs.androidx.activity.compose)
             implementation(libs.androidx.browser)
-            implementation(libs.androidx.webkit)
             implementation(libs.kotlinx.coroutines.android)
             implementation(libs.coil.gif)
         }
@@ -121,10 +120,10 @@ android {
 
     defaultConfig {
         applicationId = "do_.linux.lindo"
-        minSdk = 24
+        minSdk = 26
         targetSdk = 36
-        versionCode = 138
-        versionName = "1.1.38"
+        versionCode = 139
+        versionName = "1.1.39"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -148,6 +147,11 @@ android {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
+        jniLibs {
+            // Compress 16KB-aligned native libraries in direct-download GitHub Release APKs
+            // (cuts GeckoView arm64 APK from ~205 MiB to ~105 MiB while staying 16KB compliant on Android 15/16).
+            useLegacyPackaging = true
+        }
     }
 
     buildTypes {
@@ -170,6 +174,8 @@ android {
 
 dependencies {
     coreLibraryDesugaring(libs.android.desugar)
+    debugImplementation(libs.geckoview.universal)
+    releaseImplementation(libs.geckoview.arm64)
     debugImplementation("androidx.compose.ui:ui-test-manifest:1.9.4")
 }
 
@@ -201,12 +207,12 @@ compose.desktop {
             modules("java.net.http", "jdk.crypto.ec")
             targetFormats(TargetFormat.Dmg, TargetFormat.Msi, TargetFormat.Deb)
             packageName = "Lindo"
-            packageVersion = "1.1.38"
+            packageVersion = "1.1.39"
             description = "Lindo — High-Performance Native Linux.do Client for Android, macOS, and Windows"
             vendor = "Lindo Community"
 
             macOS {
-                packageBuildVersion = "1.1.38"
+                packageBuildVersion = "1.1.39"
                 bundleID = "do.linux.lindo"
                 iconFile.set(project.file("src/desktopMain/resources/icon.icns"))
                 infoPlist {

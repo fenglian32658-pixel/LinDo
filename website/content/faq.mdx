@@ -16,6 +16,10 @@ LinDo 没有自建中转后端或遥测 SDK。登录凭证和阅读记录保存�
 
 换网后，LINUX DO 有时会重新检查连接。看到「去验证」时，点开并按页面提示完成即可。[验证窗口反复出现怎么办？](/docs/verification)
 
+## 为什么 Android 安装包比桌面端更大？
+
+Android 端内置了独立的 Mozilla GeckoView（Firefox 浏览器内核）来承载登录、Connect 页面和 Cloudflare 站点验证，避免不同机型系统 WebView 版本老旧或环境差异导致验证反复循环。桌面端基于 Tauri 2 复用系统原生 WebView，因此安装包仍保持轻量。
+
 ## 遇到问题或有新功能想法怎么反馈？
 
 请在 [GitHub Issues](https://github.com/lucaslus/LinDo/issues) 反馈，附上系统版本、LinDo 版本和复现步骤。

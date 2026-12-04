@@ -8,6 +8,15 @@ export type Release = {
 export const CHANGELOG: Release[] = [
   {
     date: "2026-12-05",
+    version: "v1.1.39",
+    items: [
+      "Android 端彻底告别系统 WebView，全面迁移至独立的 Mozilla GeckoView（Firefox 内核，最低支持 Android 8.0+），根除系统 WebView 请求头与指纹导致的 Cloudflare 无限验证循环。",
+      "Android 端 ECH 升级为 Gecko 原生 NSS TLS 1.3 / HTTP/3 ECH 与纯 TCP 透传（零 MITM 自签证书），并补齐 CHIPS 分区 Cookie 清理、弹窗防误触与防重复加载保护。",
+      "同步更新官网与 README 文案，客观呈现 Android 独立 GeckoView 内核特性与桌面端轻量架构，并补充 Mozilla GeckoView（MPL-2.0）开源许可署名。",
+    ],
+  },
+  {
+    date: "2026-12-05",
     version: "v1.1.38",
     items: [
       "修复双端（桌面端与 Android）遭遇 Cloudflare 持久型 HTTP 429 安全检查时无验证入口的死锁问题：连续命中无倒计时的挑战型 429 时自动点亮验证提示并在错误页提供「去验证」与「重试」，验证通过后自动恢复当前帖子与信息流；普通限流倒计时保持仅重试，绝不自动弹盾。",

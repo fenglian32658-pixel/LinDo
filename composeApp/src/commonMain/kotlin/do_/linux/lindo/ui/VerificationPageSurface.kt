@@ -44,6 +44,10 @@ import do_.linux.lindo.ui.components.LocalRequestGuestLogin
 internal const val VERIFICATION_CARD_MAX_WIDTH_DP = 460f
 internal const val VERIFICATION_CARD_COMPACT_HEIGHT_DP = 460f
 internal const val VERIFICATION_CARD_EXPANDED_MAX_HEIGHT_DP = 680f
+internal const val VERIFICATION_SCRIM_DISMISS_GUARD_MS = 600L
+
+internal fun shouldAllowVerificationScrimDismiss(elapsedMs: Long): Boolean =
+    elapsedMs >= VERIFICATION_SCRIM_DISMISS_GUARD_MS
 
 internal object VerificationModalTestTags {
     const val SURFACE = "verify_modal_surface"
@@ -109,6 +113,7 @@ internal fun VerificationPageSurface(
     val scrimColor = Color.Black.copy(alpha = if (palette.isDark) 0.60f else 0.42f)
     val cardBorder = if (palette.isDark) Color.White.copy(alpha = 0.08f) else palette.hairline
     val fontScale = LocalDensity.current.fontScale
+    val openedAtNs = remember { System.nanoTime() }
 
     BoxWithConstraints(
         Modifier
@@ -124,7 +129,12 @@ internal fun VerificationPageSurface(
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
-                    onClick = onDismiss
+                    onClick = {
+                        val elapsedMs = (System.nanoTime() - openedAtNs) / 1_000_000L
+                        if (shouldAllowVerificationScrimDismiss(elapsedMs)) {
+                            onDismiss()
+                        }
+                    }
                 )
         )
         val horizontalInset = computeVerificationCardHorizontalInsetDp(maxWidth.value).dp

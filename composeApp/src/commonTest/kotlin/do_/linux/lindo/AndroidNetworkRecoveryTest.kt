@@ -429,4 +429,28 @@ class AndroidNetworkRecoveryTest {
             CookieSentinel.clearAll()
         }
     }
+
+    @Test fun verificationScrimDismissIgnoresAccidentalEarlyTapsUnder600ms() {
+        assertFalse(do_.linux.lindo.ui.shouldAllowVerificationScrimDismiss(0L))
+        assertFalse(do_.linux.lindo.ui.shouldAllowVerificationScrimDismiss(499L))
+        assertFalse(do_.linux.lindo.ui.shouldAllowVerificationScrimDismiss(599L))
+        assertTrue(do_.linux.lindo.ui.shouldAllowVerificationScrimDismiss(600L))
+        assertTrue(do_.linux.lindo.ui.shouldAllowVerificationScrimDismiss(1_200L))
+    }
+
+    @Test fun verificationEpochGateClearsLateEpoch1PendingErrorOnSubsequent200Ok() {
+        val gate = AndroidVerificationEnginePolicy.VerificationEpochGate()
+        val e1 = gate.onPageStarted("https://linux.do/")
+        gate.onMainFrameFinished(e1)
+        // Late 403 challenge event from epoch 1 arrives after onPageStop(e1) -> buffered as pendingError.
+        gate.onMainFrameHttpError("https://linux.do/", statusCode = 403, challenged = true)
+        // Subsequent clean 200 OK header event arrives before epoch 2 onPageStarted -> clears stale pendingError.
+        gate.onMainFrameHttpError("https://linux.do/", statusCode = 200, challenged = false)
+        val e2 = gate.onPageStarted("https://linux.do/")
+        gate.onMainFrameCommitted(e2)
+        assertFalse(gate.isEpochFailed(e2))
+        assertFalse(gate.isEpochChallenged(e2))
+        assertTrue(gate.shouldEvaluateCommittedForum(e2))
+        assertTrue(gate.canCompleteVerification(e2, isForumDocument = true, isChallengeDocument = false))
+    }
 }

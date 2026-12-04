@@ -19,7 +19,7 @@ type Platform = {
 };
 
 const PLATFORMS: Platform[] = [
-  { name: "Android", match: /Android/i, notes: "Android 7.0+ · arm64", icon: AndroidLogo, packages: [["android", "下载 APK"]] },
+  { name: "Android", match: /Android/i, notes: "Android 8.0+ · arm64 · 内置 GeckoView", icon: AndroidLogo, packages: [["android", "下载 APK"]] },
   { name: "macOS", match: /Macintosh|Mac OS X/i, notes: "macOS 11+ · DMG", icon: AppleLogo, packages: [["macArm64", "Apple Silicon"], ["macIntel", "Intel"]] },
   { name: "Windows", match: /Windows/i, notes: "Windows 10 / 11 · x64", icon: WindowsLogo, packages: [["winSetup", "安装程序"], ["winMsi", "MSI"]] },
   { name: "Linux", match: /Linux/i, notes: "Linux · x86_64", icon: LinuxLogo, packages: [["linuxDeb", "DEB"], ["linuxRpm", "RPM"], ["linuxAppImage", "AppImage"]] },
