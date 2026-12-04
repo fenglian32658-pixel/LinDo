@@ -38,14 +38,14 @@
 ## 下载安装
 
 <!-- LINDO_DOWNLOAD_MATRIX_START -->
-当前正式版 **[v1.1.34](https://github.com/lucaslus/LinDo/releases/tag/v1.1.34)**。校验清单 `SHA256SUMS.txt` 随版本发布。
+当前正式版 **[v1.1.35](https://github.com/lucaslus/LinDo/releases/tag/v1.1.35)**。校验清单 `SHA256SUMS.txt` 随版本发布。
 
 | 平台 | 安装包 |
 | :--- | :--- |
-| **Android** | [APK · arm64](https://github.com/lucaslus/LinDo/releases/download/v1.1.34/lindo-1.1.34-build134.apk) |
-| **Windows** | [安装程序 · x64](https://github.com/lucaslus/LinDo/releases/download/v1.1.34/Lindo-1.1.34-windows-x64-setup.exe)　·　[MSI · x64](https://github.com/lucaslus/LinDo/releases/download/v1.1.34/Lindo-1.1.34-windows-x64.msi) |
-| **macOS** | [Apple Silicon DMG](https://github.com/lucaslus/LinDo/releases/download/v1.1.34/Lindo-1.1.34-macos-arm64.dmg)　·　[Intel DMG](https://github.com/lucaslus/LinDo/releases/download/v1.1.34/Lindo-1.1.34-macos-x64.dmg) |
-| **Linux** | [AppImage · x86_64](https://github.com/lucaslus/LinDo/releases/download/v1.1.34/Lindo-1.1.34-linux-x86_64.AppImage)　·　[DEB · x86_64](https://github.com/lucaslus/LinDo/releases/download/v1.1.34/Lindo-1.1.34-linux-amd64.deb)　·　[RPM · x86_64](https://github.com/lucaslus/LinDo/releases/download/v1.1.34/Lindo-1.1.34-linux-x86_64.rpm) |
+| **Android** | [APK · arm64](https://github.com/lucaslus/LinDo/releases/download/v1.1.35/lindo-1.1.35-build135.apk) |
+| **Windows** | [安装程序 · x64](https://github.com/lucaslus/LinDo/releases/download/v1.1.35/Lindo-1.1.35-windows-x64-setup.exe)　·　[MSI · x64](https://github.com/lucaslus/LinDo/releases/download/v1.1.35/Lindo-1.1.35-windows-x64.msi) |
+| **macOS** | [Apple Silicon DMG](https://github.com/lucaslus/LinDo/releases/download/v1.1.35/Lindo-1.1.35-macos-arm64.dmg)　·　[Intel DMG](https://github.com/lucaslus/LinDo/releases/download/v1.1.35/Lindo-1.1.35-macos-x64.dmg) |
+| **Linux** | [AppImage · x86_64](https://github.com/lucaslus/LinDo/releases/download/v1.1.35/Lindo-1.1.35-linux-x86_64.AppImage)　·　[DEB · x86_64](https://github.com/lucaslus/LinDo/releases/download/v1.1.35/Lindo-1.1.35-linux-amd64.deb)　·　[RPM · x86_64](https://github.com/lucaslus/LinDo/releases/download/v1.1.35/Lindo-1.1.35-linux-x86_64.rpm) |
 <!-- LINDO_DOWNLOAD_MATRIX_END -->
 
 Arch Linux / Omarchy 可用仓库内的 [`PKGBUILD`](packaging/arch/PKGBUILD) 本地构建。[分平台安装说明](https://lucaslus.github.io/LinDo/docs/install/)
