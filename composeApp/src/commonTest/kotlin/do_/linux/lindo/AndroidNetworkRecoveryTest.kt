@@ -208,4 +208,225 @@ class AndroidNetworkRecoveryTest {
         assertFalse(do_.linux.lindo.ui.isSafeCanaryRecoverableError("需要完成站点验证后重试"))
         assertFalse(do_.linux.lindo.ui.isSafeCanaryRecoverableError("登录状态已过期，请重新登录"))
     }
+
+    @Test fun modalNavigationAllowsAllSubframesAndHttpsOrBlankMainFrameOnly() {
+        // Subframes (Cloudflare Turnstile helper/sandbox iframes) must NEVER be blocked regardless of scheme.
+        for (url in listOf(
+            "about:blank",
+            "about:srcdoc",
+            "blob:https://challenges.cloudflare.com/1234",
+            "data:text/html,<html></html>",
+            "javascript:void(0)",
+            "https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/turnstile/f/ov2/av0/rcv"
+        )) {
+            val scheme = url.substringBefore(':')
+            assertTrue(
+                AndroidVerificationEnginePolicy.shouldAllowModalNavigation(
+                    isForMainFrame = false,
+                    scheme = scheme,
+                    fullUrl = url
+                ),
+                "Subframe navigation must be allowed: $url"
+            )
+        }
+        // Main frame allows https and about:blank, and blocks external/insecure schemes.
+        assertTrue(AndroidVerificationEnginePolicy.shouldAllowModalNavigation(true, "https", "https://linux.do/t/123"))
+        assertTrue(AndroidVerificationEnginePolicy.shouldAllowModalNavigation(true, "about", "about:blank"))
+        assertFalse(AndroidVerificationEnginePolicy.shouldAllowModalNavigation(true, "http", "http://linux.do/"))
+        assertFalse(AndroidVerificationEnginePolicy.shouldAllowModalNavigation(true, "intent", "intent://scan/#Intent;end"))
+        assertFalse(AndroidVerificationEnginePolicy.shouldAllowModalNavigation(true, "discourse", "discourse://auth_redirect"))
+    }
+
+    @Test fun verificationStartUrlLoadsRealForumPageAndNeverHardcodesChallenge() {
+        assertEquals("https://linux.do/", AndroidVerificationEnginePolicy.resolveVerificationStartUrl(null))
+        assertEquals("https://linux.do/", AndroidVerificationEnginePolicy.resolveVerificationStartUrl(""))
+        assertEquals("https://linux.do/", AndroidVerificationEnginePolicy.resolveVerificationStartUrl("https://linux.do/challenge"))
+        assertEquals("https://linux.do/", AndroidVerificationEnginePolicy.resolveVerificationStartUrl("https://linux.do/challenge#lindo-verify"))
+        assertEquals("https://linux.do/", AndroidVerificationEnginePolicy.resolveVerificationStartUrl("https://evil.example/t/1"))
+        assertEquals("https://linux.do/t/3298139", AndroidVerificationEnginePolicy.resolveVerificationStartUrl("https://linux.do/t/3298139#lindo-verify"))
+        assertEquals("https://linux.do/latest", AndroidVerificationEnginePolicy.resolveVerificationStartUrl("https://linux.do/latest"))
+    }
+
+    @Test fun clearanceHygieneDetectsDuplicateOrChallengedTicketsWithoutTouchingAuthOrBotCookies() {
+        CfClearanceAuthority.reset()
+        try {
+            // 1. Healthy single cf_clearance is preserved without purging.
+            val healthy = AndroidVerificationEnginePolicy.inspectClearanceCookieHygiene(
+                rawCookieHeader = "_t=secret_t_tok; cf_clearance=secret_cf_good; __cf_bm=bm_tok",
+                rawCookieInfos = listOf(
+                    "cf_clearance=secret_cf_good; Domain=.linux.do; Path=/; Secure; HttpOnly; SameSite=None; Partitioned"
+                ),
+                isChallenged = CfClearanceAuthority::isChallenged
+            )
+            assertFalse(healthy.hasDuplicates)
+            assertFalse(healthy.hasChallenged)
+            assertFalse(healthy.shouldPurgeStale)
+            assertTrue(healthy.expirySpecs.isEmpty())
+            assertFalse("secret_cf_good" in healthy.diagnosticSummary, "Diagnostic summary must never leak cookie values")
+            assertFalse("secret_t_tok" in healthy.diagnosticSummary)
+
+            // 2. Duplicate cf_clearance (e.g. legacy Partitioned + fresh unpartitioned) triggers purge of cf_clearance ONLY.
+            val duplicate = AndroidVerificationEnginePolicy.inspectClearanceCookieHygiene(
+                rawCookieHeader = "_t=secret_t_tok; cf_clearance=old_shadow; cf_clearance=new_rotated",
+                rawCookieInfos = listOf(
+                    "cf_clearance=old_shadow; Domain=.linux.do; Path=/; Secure; HttpOnly; SameSite=None; Partitioned; Expires=Wed, 01 Jan 2030 00:00:00 GMT",
+                    "cf_clearance=new_rotated; Path=/; Secure; HttpOnly; SameSite=None"
+                ),
+                isChallenged = CfClearanceAuthority::isChallenged
+            )
+            assertTrue(duplicate.hasDuplicates)
+            assertTrue(duplicate.shouldPurgeStale)
+            assertTrue(duplicate.expirySpecs.isNotEmpty())
+            assertTrue(duplicate.expirySpecs.all { (_, spec) -> spec.startsWith("cf_clearance=;") && "Max-Age=0" in spec })
+            assertTrue(duplicate.expirySpecs.none { (_, spec) ->
+                spec.startsWith("_t=") || spec.startsWith("_forum_session=") || spec.startsWith("__cf_bm=") || spec.startsWith("_cfuvid=")
+            })
+            assertTrue(duplicate.expirySpecs.any { (_, spec) -> "Partitioned" in spec && "Domain=.linux.do" in spec })
+            assertFalse("old_shadow" in duplicate.diagnosticSummary)
+            assertFalse("new_rotated" in duplicate.diagnosticSummary)
+
+            // 3. Single challenged cf_clearance triggers purge.
+            CfClearanceAuthority.noteChallenged("dead_cf_403")
+            val challenged = AndroidVerificationEnginePolicy.inspectClearanceCookieHygiene(
+                rawCookieHeader = "_t=secret_t_tok; cf_clearance=dead_cf_403",
+                rawCookieInfos = emptyList(),
+                isChallenged = CfClearanceAuthority::isChallenged
+            )
+            assertFalse(challenged.hasDuplicates)
+            assertTrue(challenged.hasChallenged)
+            assertTrue(challenged.shouldPurgeStale)
+            assertTrue(challenged.expirySpecs.isNotEmpty())
+        } finally {
+            CfClearanceAuthority.reset()
+        }
+    }
+
+    @Test fun verificationEpochGateHandlesBothCallbackOrderingsAndQueryRedirects() {
+        // Case A: Standard Chromium Android WebView order — onReceivedHttpError arrives BEFORE onPageStarted
+        // (both at initial epoch 0 AND across subsequent epoch N -> N+1 reloads/challenges).
+        val chromiumGate = AndroidVerificationEnginePolicy.VerificationEpochGate()
+        chromiumGate.onMainFrameHttpError("https://linux.do/", statusCode = 403, challenged = true)
+        val c1 = chromiumGate.onPageStarted("https://linux.do/")
+        chromiumGate.onMainFrameCommitted(c1)
+        assertTrue(chromiumGate.isEpochChallenged(c1))
+        assertTrue(chromiumGate.isEpochFailed(c1))
+        assertFalse(chromiumGate.shouldEvaluateCommittedForum(c1))
+        assertFalse(chromiumGate.canCompleteVerification(c1, isForumDocument = true, isChallengeDocument = false))
+        chromiumGate.onMainFrameFinished(c1)
+
+        // Same-URL reload returns non-challenge 403 BEFORE onPageStarted (epoch 1 -> 2): must still block completion!
+        chromiumGate.onMainFrameHttpError("https://linux.do", statusCode = 403, challenged = false)
+        val c2 = chromiumGate.onPageStarted("https://linux.do/")
+        chromiumGate.onMainFrameCommitted(c2)
+        assertFalse(chromiumGate.isEpochChallenged(c2))
+        assertTrue(chromiumGate.isEpochFailed(c2))
+        assertFalse(chromiumGate.shouldEvaluateCommittedForum(c2))
+        assertFalse(chromiumGate.canCompleteVerification(c2, isForumDocument = true, isChallengeDocument = false))
+        chromiumGate.onMainFrameFinished(c2)
+
+        // Next navigation: Turnstile submits to ?__cf_chl_tk=... -> 200 OK Discourse origin commits cleanly!
+        val c3 = chromiumGate.onPageStarted("https://linux.do/?__cf_chl_tk=passed_tok")
+        chromiumGate.onMainFrameCommitted(c3)
+        assertFalse(chromiumGate.isEpochChallenged(c3))
+        assertFalse(chromiumGate.isEpochFailed(c3))
+        assertTrue(chromiumGate.shouldEvaluateCommittedForum(c3))
+        assertTrue(chromiumGate.canCompleteVerification(c3, isForumDocument = true, isChallengeDocument = false))
+        chromiumGate.onMainFrameFinished(c3)
+
+        // Case B: Alternate order — onPageStarted arrives BEFORE onReceivedHttpError.
+        val gate = AndroidVerificationEnginePolicy.VerificationEpochGate()
+        val e1 = gate.onPageStarted("https://linux.do/")
+        gate.onMainFrameHttpError("https://linux.do/", statusCode = 403, challenged = true)
+        gate.onMainFrameCommitted(e1)
+        assertTrue(gate.isEpochChallenged(e1))
+        assertFalse(gate.shouldEvaluateCommittedForum(e1))
+        assertFalse(gate.canCompleteVerification(e1, isForumDocument = true, isChallengeDocument = false))
+        gate.onMainFrameFinished(e1)
+
+        // Same-URL clean 200 OK after finished 403 must NOT inherit stale pendingError!
+        val e2 = gate.onPageStarted("https://linux.do/")
+        gate.onMainFrameCommitted(e2)
+        assertFalse(gate.isEpochChallenged(e2))
+        assertFalse(gate.isEpochFailed(e2))
+        assertTrue(gate.shouldEvaluateCommittedForum(e2))
+        assertFalse(gate.canCompleteVerification(e1, isForumDocument = true, isChallengeDocument = false))
+        assertFalse(gate.canCompleteVerification(e2, isForumDocument = false, isChallengeDocument = true))
+        assertTrue(gate.canCompleteVerification(e2, isForumDocument = true, isChallengeDocument = false))
+
+        // Case C: Alternate order where Turnstile redirects to the SAME URL with 200 OK BEFORE onPageFinished(e1) fires!
+        val fastRedirectGate = AndroidVerificationEnginePolicy.VerificationEpochGate()
+        val f1 = fastRedirectGate.onPageStarted("https://linux.do/")
+        fastRedirectGate.onMainFrameHttpError("https://linux.do/", statusCode = 403, challenged = true)
+        fastRedirectGate.onMainFrameCommitted(f1)
+        assertTrue(fastRedirectGate.isEpochChallenged(f1))
+        assertTrue(fastRedirectGate.isEpochFailed(f1))
+        assertFalse(fastRedirectGate.canCompleteVerification(f1, isForumDocument = true, isChallengeDocument = false))
+        // No onMainFrameFinished(f1) — Turnstile submits and redirects back to https://linux.do/ (200 OK):
+        val f2 = fastRedirectGate.onPageStarted("https://linux.do/")
+        fastRedirectGate.onMainFrameCommitted(f2)
+        assertFalse(fastRedirectGate.isEpochChallenged(f2), "Consumed epoch-1 error must NOT leak into epoch 2")
+        assertFalse(fastRedirectGate.isEpochFailed(f2), "Consumed epoch-1 error must NOT leak into epoch 2")
+        assertTrue(fastRedirectGate.shouldEvaluateCommittedForum(f2))
+        assertTrue(fastRedirectGate.canCompleteVerification(f2, isForumDocument = true, isChallengeDocument = false))
+
+        // Navigation 3: network error blocks completion.
+        val e3 = gate.onPageStarted("https://linux.do/")
+        gate.onMainFrameNetworkError(e3)
+        gate.onMainFrameCommitted(e3)
+        assertTrue(gate.isEpochFailed(e3))
+        assertFalse(gate.canCompleteVerification(e3, isForumDocument = true, isChallengeDocument = false))
+    }
+
+    @Test fun androidForeground403MarksClearanceChallengedWithoutPoisoningRotatedTicketOr429() = runBlocking {
+        val prevPlatformHandles = UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit
+        CfClearanceAuthority.reset()
+        CookieSentinel.clearAll()
+        try {
+            UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit = true
+            CookieSentinel.syncFromAuthoritativeBrowserCookieString("_t=tok_fg; cf_clearance=cf_fg_stale", verified = true)
+            assertTrue(CfClearanceAuthority.hasHealthyIncumbent())
+
+            // 1. 429 challenge must NOT poison healthy cf_clearance.
+            UserApiKeyAuthManager.webViewHttpExecutor = { _, _, _, _ ->
+                429 to "${CF_MITIGATED_CHALLENGE_PREFIX}<html>rate limited</html>"
+            }
+            assertFailsWith<ApiReadException> {
+                LinuxDoRepository.fetchTopics("latest.json", page = 0)
+            }
+            assertFalse(CfClearanceAuthority.isChallenged("cf_fg_stale"))
+
+            // 2. Foreground 403 challenge MUST mark carried cf_clearance challenged in CfClearanceAuthority.
+            UserApiKeyAuthManager.webViewHttpExecutor = { _, _, _, _ ->
+                403 to "${CF_MITIGATED_CHALLENGE_PREFIX}<html>Just a moment...</html>"
+            }
+            assertFailsWith<ApiReadException> {
+                LinuxDoRepository.fetchTopics("latest.json", page = 0)
+            }
+            assertTrue(CfClearanceAuthority.isChallenged("cf_fg_stale"))
+
+            // 3. Stale in-flight 403 returning AFTER verification rotated to a new ticket must NOT poison the new ticket.
+            val started = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            CookieSentinel.syncFromAuthoritativeBrowserCookieString("_t=tok_fg; cf_clearance=cf_before_verify", verified = true)
+            UserApiKeyAuthManager.webViewHttpExecutor = { _, _, _, _ ->
+                started.complete(Unit)
+                release.await()
+                403 to "${CF_MITIGATED_CHALLENGE_PREFIX}<html>late 403</html>"
+            }
+            val lateRead = async {
+                runCatching { LinuxDoRepository.fetchTopics("latest.json", page = 0) }
+            }
+            started.await()
+            NetworkPolicyEngine.verifyCoordinator.recordManualVerifyCompleted()
+            CookieSentinel.syncFromAuthoritativeBrowserCookieString("_t=tok_fg; cf_clearance=cf_after_verify", verified = true)
+            release.complete(Unit)
+            assertTrue(lateRead.await().exceptionOrNull() is ApiReadException)
+            assertFalse(CfClearanceAuthority.isChallenged("cf_after_verify"))
+            assertTrue(CfClearanceAuthority.hasHealthyIncumbent())
+        } finally {
+            UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit = prevPlatformHandles
+            CfClearanceAuthority.reset()
+            CookieSentinel.clearAll()
+        }
+    }
 }

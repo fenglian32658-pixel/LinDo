@@ -1,8 +1,8 @@
-(function inspectForumDocument(doc, verificationPage = false, measureWidget = false) {
+(function inspectForumDocument(doc, verificationPage = false, measureWidget = false, allowEarlyForum = false) {
     if (location.origin !== 'https://linux.do') return {};
     const interstitial = Boolean(doc.querySelector('#challenge-running, #challenge-stage, #challenge-form')) ||
         /^(Just a moment|请稍候|Attention Required!?|Security Check)(?:\.{3}|…|\s*\|\s*Cloudflare)?$/i.test((doc.title || '').trim());
-    if (!interstitial && doc === document && doc.readyState === 'loading') return {};
+    if (!interstitial && !allowEarlyForum && doc === document && doc.readyState === 'loading') return {};
     const el = doc.getElementById('data-preloaded');
     const forum = Boolean(el || doc.querySelector('[data-discourse-setup]'));
     const widgetSelector = '.cf-turnstile, iframe[src^="https://challenges.cloudflare.com/"]';
@@ -16,7 +16,8 @@
         });
         return {challenge:true, widgetVisible};
     }
-    if (measureWidget) return {forum};
+    if (allowEarlyForum && !forum && doc === document && doc.readyState === 'loading') return {};
+    if (measureWidget || (verificationPage && allowEarlyForum)) return {forum};
     const csrf = doc.querySelector('meta[name="csrf-token"]')?.content || '';
     let user = null, guest = false;
     if (el) {

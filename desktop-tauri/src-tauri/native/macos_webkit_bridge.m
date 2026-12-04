@@ -448,6 +448,9 @@ static NSDictionary *lindoReadLocalMediaFile(NSString *path, NSUInteger maxBytes
 @property BOOL showingForumConnection;
 @property BOOL challengeOriginReached;
 @property BOOL challengeInteractiveRequired;
+@property NSInteger lastMainFrameHttpStatus;
+@property BOOL lastMainFrameWasCfChallenge;
+@property BOOL lastMainFrameOriginCommitted;
 @property BOOL userReloading;
 @property NSUInteger reloadEpoch;
 @property NSUInteger postChallengeNavs;
@@ -541,6 +544,9 @@ static NSDictionary *lindoReadLocalMediaFile(NSString *path, NSUInteger maxBytes
         _loginModeState = NO;
         _challengeOriginReached = NO;
         _challengeInteractiveRequired = NO;
+        _lastMainFrameHttpStatus = 0;
+        _lastMainFrameWasCfChallenge = NO;
+        _lastMainFrameOriginCommitted = NO;
         _userReloading = NO;
         _reloadEpoch = 0;
         _postChallengeNavs = 0;
@@ -765,6 +771,9 @@ static NSDictionary *lindoReadLocalMediaFile(NSString *path, NSUInteger maxBytes
         self.reloadEpoch += 1;
         self.challengeOriginReached = NO;
         self.challengeInteractiveRequired = NO;
+        self.lastMainFrameHttpStatus = 0;
+        self.lastMainFrameWasCfChallenge = NO;
+        self.lastMainFrameOriginCommitted = NO;
         self.postChallengeNavs = 0;
         self.lastPostChallengeNavAt = 0.0;
         self.navigationError = nil;
@@ -853,6 +862,9 @@ static NSDictionary *lindoReadLocalMediaFile(NSString *path, NSUInteger maxBytes
 - (BOOL)windowShouldClose:(NSWindow *)sender {
     self.cancelled = YES;
     [self hide];
+    if (gEventReply) {
+        sendReply(gEventReply, 0, @{ @"cfVerifyEvent": @"cancelled" }, nil);
+    }
     return NO;
 }
 - (void)show:(BOOL)dark loginMode:(BOOL)loginMode {
@@ -898,12 +910,23 @@ static NSDictionary *lindoReadLocalMediaFile(NSString *path, NSUInteger maxBytes
 - (void)webView:(WKWebView *)webView didStartProvisionalNavigation:(WKNavigation *)nav {
     self.navigationError = nil;
     self.processTerminated = NO;
+    self.lastMainFrameHttpStatus = 0;
+    self.lastMainFrameWasCfChallenge = NO;
+    self.lastMainFrameOriginCommitted = NO;
     if (_panel && _panel.isVisible) {
         [_progress startAnimation:nil];
     }
 }
 - (void)webView:(WKWebView *)webView didCommitNavigation:(WKNavigation *)nav {
     self.userReloading = NO;
+    NSString *host = webView.URL.host ?: @"";
+    if (isForumHost(host) && !self.lastMainFrameWasCfChallenge &&
+        (self.lastMainFrameHttpStatus == 0 || (self.lastMainFrameHttpStatus >= 200 && self.lastMainFrameHttpStatus < 400))) {
+        self.lastMainFrameOriginCommitted = YES;
+    }
+    if (gEventReply) {
+        sendReply(gEventReply, 0, @{ @"cfVerifyEvent": @"committed" }, nil);
+    }
     if (_panel && _panel.isVisible) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(450 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
             if (!self.panel || !self.panel.isVisible) return;
@@ -918,6 +941,9 @@ static NSDictionary *lindoReadLocalMediaFile(NSString *path, NSUInteger maxBytes
 }
 - (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)nav {
     if (_progress) [_progress stopAnimation:nil];
+    if (gEventReply) {
+        sendReply(gEventReply, 0, @{ @"cfVerifyEvent": @"finished" }, nil);
+    }
 }
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView {
     if (_progress) [_progress stopAnimation:nil];
@@ -935,6 +961,9 @@ static NSDictionary *lindoReadLocalMediaFile(NSString *path, NSUInteger maxBytes
     self.navigationError = error.localizedDescription ?: @"Navigation failed";
     if (!self.loginModeState && _panel && _panel.isVisible && _maskVisibleState) {
         [self setVerifyMask:YES dark:self.maskDarkState message:@"连接中断，请点右上角刷新重试"];
+    }
+    if (gEventReply) {
+        sendReply(gEventReply, 0, @{ @"cfVerifyEvent": @"failed" }, nil);
     }
 }
 - (void)webView:(WKWebView *)webView didFailNavigation:(WKNavigation *)nav withError:(NSError *)error { [self failNavigation:error]; }
@@ -981,9 +1010,12 @@ static NSDictionary *lindoReadLocalMediaFile(NSString *path, NSUInteger maxBytes
             }
         }
         BOOL isCfChallenge = (cfRaw != nil && [cfRaw rangeOfString:@"challenge"].location != NSNotFound);
+        self.lastMainFrameHttpStatus = http.statusCode;
+        self.lastMainFrameWasCfChallenge = isCfChallenge;
         if (!self.loginModeState && isForumHost(host)) {
             if (isCfChallenge) {
                 self.challengeOriginReached = NO;
+                self.lastMainFrameOriginCommitted = NO;
                 if (_maskVisibleState && [_maskMessageState isEqualToString:@"正在确认验证结果…"] && ![self isHoldingPostChallengeMask]) {
                     [self setVerifyMask:YES dark:self.maskDarkState message:@"校验连接中…"];
                 }
@@ -993,7 +1025,12 @@ static NSDictionary *lindoReadLocalMediaFile(NSString *path, NSUInteger maxBytes
                 if (gEventReply) {
                     sendReply(gEventReply, 0, @{ @"cfVerifyEvent": @"origin404" }, nil);
                 }
-            } else if (http.statusCode == 200 || http.statusCode == 404) {
+            } else if (http.statusCode >= 200 && http.statusCode < 400) {
+                [self setVerifyMask:YES dark:self.maskDarkState message:@"正在确认验证结果…"];
+                if (gEventReply) {
+                    sendReply(gEventReply, 0, @{ @"cfVerifyEvent": @"forumResponse" }, nil);
+                }
+            } else if (http.statusCode == 404) {
                 [self setVerifyMask:YES dark:self.maskDarkState message:@"正在确认验证结果…"];
             } else if (http.statusCode >= 500) {
                 self.challengeOriginReached = NO;
@@ -1642,6 +1679,9 @@ __attribute__((visibility("default"))) void lindo_bridge_command(long long reque
                 @"processTerminated": @(gHost.processTerminated),
                 @"origin404": @(gHost.challengeOriginReached),
                 @"interactiveRequired": @(gHost.challengeInteractiveRequired),
+                @"mainFrameStatus": @(gHost.lastMainFrameHttpStatus),
+                @"mainFrameChallenge": @(gHost.lastMainFrameWasCfChallenge),
+                @"originCommitted": @(gHost.lastMainFrameOriginCommitted),
                 @"userReloading": @(gHost.userReloading),
                 @"reloadEpoch": @(gHost.reloadEpoch),
                 @"postChallengeNavs": @(gHost.postChallengeNavs),
@@ -1667,6 +1707,9 @@ __attribute__((visibility("default"))) void lindo_bridge_command(long long reque
             gHost.processTerminated = NO;
             gHost.challengeOriginReached = NO;
             gHost.challengeInteractiveRequired = NO;
+            gHost.lastMainFrameHttpStatus = 0;
+            gHost.lastMainFrameWasCfChallenge = NO;
+            gHost.lastMainFrameOriginCommitted = NO;
             gHost.postChallengeNavs = 0;
             gHost.lastPostChallengeNavAt = 0.0;
             gHost.userReloading = [url.path hasPrefix:@"/challenge"];

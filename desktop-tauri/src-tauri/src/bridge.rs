@@ -29,6 +29,20 @@ use tokio::sync::oneshot;
 use tokio::sync::{Mutex, Notify, RwLock, Semaphore};
 
 const FORUM_DOCUMENT: &str = include_str!("../../../composeApp/src/androidMain/assets/visible-forum-page.js");
+/// Read-only isolated-world probe for Desktop `SiteWindow::Verification` (`!needs_user`).
+/// Confirms a committed Discourse origin document as soon as `#data-preloaded` or
+/// `[data-discourse-setup]` appears in the DOM (~100-300ms after HTTP 200 commit),
+/// without waiting seconds for `DOMContentLoaded` (`<script defer>` bundles) or `window.onload`
+/// (avatars/images), while strictly rejecting Cloudflare interstitials and Turnstile widgets.
+pub(crate) const DESKTOP_VERIFY_PAGE_PROBE_JS: &str = r#"(function inspectDesktopVerificationDocument(doc) {
+    if (location.origin !== 'https://linux.do') return {};
+    const interstitial = Boolean(doc.querySelector('#challenge-running, #challenge-stage, #challenge-form')) ||
+        /^(Just a moment|请稍候|Attention Required!?|Security Check)(?:\.{3}|…|\s*\|\s*Cloudflare)?$/i.test((doc.title || '').trim());
+    const widget = Boolean(doc.querySelector('.cf-turnstile, iframe[src^="https://challenges.cloudflare.com/"]'));
+    if (interstitial || widget) return { challenge: true };
+    const forum = Boolean(doc.getElementById('data-preloaded') || doc.querySelector('[data-discourse-setup]'));
+    return { forum };
+})"#;
 const CF_CHALLENGE_PREFIX: &str = "<!--lindo-cf-challenge-->";
 const FORUM_CONNECTION_PENDING: &str = "论坛连接尚未恢复";
 const MAX_MEDIA_CACHE_ITEMS: usize = 192;
@@ -626,7 +640,7 @@ extern "C" fn on_native_bridge_reply(request: i64, raw: *const c_char) {
         {
             if let Some(app) = GLOBAL_APP_HANDLE.get() {
                 if let Some(engine) = app.try_state::<Arc<BridgeEngine>>() {
-                    engine.verify_event_notify.notify_waiters();
+                    engine.notify_verify_event();
                 }
             }
         }
@@ -1250,7 +1264,7 @@ impl BridgeEngine {
     }
 
     pub fn notify_verify_event(&self) {
-        self.verify_event_notify.notify_waiters();
+        self.verify_event_notify.notify_one();
     }
 
     pub fn spawn_warmup(self: &Arc<Self>) {
@@ -2280,8 +2294,21 @@ impl BridgeEngine {
         expect_auth: bool,
         verified: bool,
     ) -> Result<bool, String> {
+        Ok(self
+            .sync_cookies_from_webkit_verified_with_snapshot(expect_auth, verified)
+            .await?
+            .0)
+    }
+
+    async fn sync_cookies_from_webkit_verified_with_snapshot(
+        &self,
+        expect_auth: bool,
+        verified: bool,
+    ) -> Result<(bool, Value), String> {
         let _cookie_guard = self.cookie_lock.lock().await;
-        if self.state.lock().unwrap().account_change_pending { return Ok(false); }
+        if self.state.lock().unwrap().account_change_pending {
+            return Ok((false, Value::Null));
+        }
         self.sync_cookies_from_webkit_inner(expect_auth, verified)
             .await
     }
@@ -2290,7 +2317,7 @@ impl BridgeEngine {
         &self,
         expect_auth: bool,
         verified: bool,
-    ) -> Result<bool, String> {
+    ) -> Result<(bool, Value), String> {
         let has_current_user = self.state.lock().unwrap().current_user.is_some();
         let mut cookies_val = native_call("cookies", json!({}), 10).await?;
         let inspect_t = |val: &Value| -> (usize, bool) {
@@ -2433,7 +2460,7 @@ impl BridgeEngine {
                 let _ = native_call("setCookies", json!({ "cookies": missing_t_to_reseed }), 8).await;
             }
         }
-        Ok(found_t.is_some())
+        Ok((found_t.is_some(), cookies_val))
     }
 
     async fn log_reply_session(&self, app: &AppHandle, generation: u64) {
@@ -4035,6 +4062,62 @@ impl BridgeEngine {
         }
     }
 
+    fn main_frame_status_blocks_verification(status: &Value) -> bool {
+        if status["mainFrameChallenge"] == true {
+            return true;
+        }
+        status["mainFrameStatus"]
+            .as_i64()
+            .is_some_and(|code| code >= 400)
+    }
+
+    fn verification_result_with_status(page: &Value, status: &Value, closed: bool) -> Option<bool> {
+        if Self::main_frame_status_blocks_verification(status) {
+            return closed.then_some(false);
+        }
+        Self::verification_result(page, closed)
+    }
+
+    fn verify_poll_interval(loading: bool, origin_committed: bool, needs_user: bool) -> Duration {
+        if !needs_user && (loading || origin_committed) {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_millis(200)
+        }
+    }
+
+    fn build_post_verify_finalize_script(
+        window_id: &str,
+        csrf_owner: &str,
+        stop_page: bool,
+    ) -> String {
+        let stop_stmt = if stop_page {
+            "try { window.stop(); } catch (_) {}"
+        } else {
+            ""
+        };
+        format!(
+            r#"(() => {{
+                try {{ sessionStorage.setItem('__lindoUserWindow', {win}); }} catch (_) {{}}
+                try {{
+                    const domTok = document.querySelector('meta[name="csrf-token"]')?.content || '';
+                    if (domTok) {{
+                        window.__lindoCsrfOwner = {owner};
+                        window.__lindoCsrf = domTok;
+                        window.__lindoIgnoreDomCsrf = false;
+                    }}
+                    window.__lindoCsrfCooldownUntil = 0;
+                    window.__lindoCsrfPromise = null;
+                }} catch (_) {{}}
+                try {{ if (window.MessageBus && typeof window.MessageBus.stop === 'function') window.MessageBus.stop(); }} catch (_) {{}}
+                {stop_stmt}
+                return true;
+            }})()"#,
+            win = json!(window_id),
+            owner = json!(csrf_owner),
+        )
+    }
+
     fn verification_page(challenged_url: Option<&str>) -> String {
         challenged_url.and_then(Self::extract_topic_id_from_url)
             .map(|id| format!("https://linux.do/t/{id}"))
@@ -4067,7 +4150,7 @@ impl BridgeEngine {
                 if !me.is_challenge {
                     let profile = Self::extract_current_user(&me.body)
                         .ok_or("凭证校验未通过，请重新登录")?;
-                    return self.commit_browser_login(app, profile).await;
+                    return Ok(self.commit_browser_login(app, profile).await?.is_some());
                 }
                 "https://linux.do/".to_string()
             }
@@ -4081,41 +4164,59 @@ impl BridgeEngine {
             let login_probe = include_str!("../../../composeApp/src/androidMain/assets/visible-login-session.js");
             format!("JSON.parse(({})({}, {FORUM_DOCUMENT}))", login_probe.trim(), json!(leaving))
         } else {
-            format!("({FORUM_DOCUMENT})(document)")
+            format!("({DESKTOP_VERIFY_PAGE_PROBE_JS})(document)")
         };
         let check = format!("window.__lindoLeavingNonce === {} ? null : ({probe})", json!(leaving));
         let mut identity_ready_since = None;
         let mut reported_cookie_wait = false;
+        let mut next_poll_delay = Self::verify_poll_interval(true, false, needs_user);
         emit_diag(app, "INFO", "AUTH", "SiteWindow", "已打开站点页面，等待用户完成操作", None);
         let deadline = Instant::now() + Duration::from_secs(300);
         while Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            tokio::select! {
+                _ = self.verify_event_notify.notified() => {}
+                _ = tokio::time::sleep(next_poll_delay) => {}
+            }
             let status = native_call("status", json!({}), 5).await?;
             let closed = status["cancelled"] == true;
+            let loading = status["loading"] == true;
+            let origin_committed = status["originCommitted"] == true;
+            next_poll_delay = Self::verify_poll_interval(loading, origin_committed, needs_user);
             if closed && needs_user { return Ok(false); }
-            if status["loading"] != true && status["error"].as_str().is_some_and(|error| !error.is_empty()) {
+            if !loading && status["error"].as_str().is_some_and(|error| !error.is_empty()) {
                 if closed { return Ok(false); }
                 return Err("站点页面未能加载，请检查连接后重试".into());
             }
-            if !needs_user && !closed && status["loading"] == true { continue; }
             let page = match native_call("evaluate", json!({ "isolated": true, "script": check }), 5).await {
                 Ok(page) => page,
                 Err(_) if closed => return Ok(false),
-                Err(_) if needs_user && status["loading"] == true => continue,
-                Err(error) => return Err(error),
+                Err(_) if loading => continue,
+                Err(error) => {
+                    let recheck = native_call("status", json!({}), 3).await.ok();
+                    if recheck.as_ref().is_some_and(|s| s["cancelled"] == true) {
+                        return Ok(false);
+                    }
+                    if recheck.as_ref().is_some_and(|s| s["loading"] == true) {
+                        next_poll_delay = Self::verify_poll_interval(true, false, needs_user);
+                        continue;
+                    }
+                    return Err(error);
+                }
             };
+            let mut login_cookie_store: Option<Value> = None;
             if needs_user {
                 if page["state"] != "ready" { identity_ready_since = None; }
                 match page["state"].as_str() {
                     Some("ready") => {
                         let Some(profile) = Self::user_from_json(&page["user"]) else { continue; };
-                        if !self.commit_browser_login(app, profile).await? {
+                        let Some(store) = self.commit_browser_login(app, profile).await? else {
                             if identity_ready_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(3) && !reported_cookie_wait {
                                 reported_cookie_wait = true;
                                 let _ = app.emit("lindo://auth-notice", "站点已识别账号，正在等待浏览器保存登录会话。");
                             }
                             continue;
-                        }
+                        };
+                        login_cookie_store = Some(store);
                     }
                     Some("error") if page.get("rateLimitAttempt").is_some() =>
                         return Err("站点暂时限制了登录状态查询，请稍后重试".into()),
@@ -4127,13 +4228,28 @@ impl BridgeEngine {
             } else {
                 // Even after a close, inspect the current document once. A forum page may
                 // already be ready on the first poll, without an intermediate challenge.
-                match Self::verification_result(&page, closed) {
+                match Self::verification_result_with_status(&page, &status, closed) {
                     Some(true) => (),
                     Some(false) => return Ok(false),
                     None => continue,
                 }
-                self.sync_cookies_from_webkit(false).await?;
             }
+            // Hide popup FIRST while `verify_lock`, `nav_lock.write()`, and `VerifyingFlagGuard`
+            // remain held so visual close is instant while cookies & page state finalize safely.
+            let _ = native_call("hide", json!({}), 5).await;
+            let window_id = uuid::Uuid::new_v4().to_string();
+            let csrf_owner = self.current_csrf_owner();
+            let finalize_js = Self::build_post_verify_finalize_script(&window_id, &csrf_owner, true);
+            let _ = native_call("evaluate", json!({ "script": finalize_js }), 4).await;
+            let cookies_val = if let Some(store) = login_cookie_store {
+                store
+            } else {
+                let (_, snapshot) = self
+                    .sync_cookies_from_webkit_verified_with_snapshot(false, true)
+                    .await?;
+                snapshot
+            };
+            let cookies = reply_cookie_digests(&cookies_val);
             {
                 let mut rt = self.inner.lock().unwrap();
                 rt.origin_ready = true;
@@ -4141,15 +4257,12 @@ impl BridgeEngine {
                 rt.cf_attention_notified = false;
                 rt.fg_challenge_until = None;
                 rt.bg_challenge_until = None;
+                rt.last_user_window = Some(ReplySessionSnapshot {
+                    window: window_id,
+                    generation: self.session_generation.load(Ordering::Acquire),
+                    cookies,
+                });
             }
-            let _ = native_call("hide", json!({}), 5).await;
-            let window = uuid::Uuid::new_v4().to_string();
-            let remember_tab = format!("(() => {{ try {{ sessionStorage.setItem('__lindoUserWindow', {}); return true; }} catch (_) {{ return false; }} }})()", json!(window));
-            let _ = native_call("evaluate", json!({"isolated":true, "script":remember_tab}), 4).await;
-            let cookies = native_call("cookies", json!({}), 5).await.ok().and_then(|v| reply_cookie_digests(&v));
-            self.inner.lock().unwrap().last_user_window = Some(ReplySessionSnapshot {
-                window, generation: self.session_generation.load(Ordering::Acquire), cookies,
-            });
             let _ = app.emit("lindo://cf-attention-needed", false);
             emit_diag(app, "INFO", "AUTH", "SiteWindow", "站点页面已就绪，将继续使用当前 WebView", None);
             return Ok(true);
@@ -4214,11 +4327,17 @@ impl BridgeEngine {
         Some(raw)
     }
 
-    async fn commit_browser_login(&self, app: &AppHandle, profile: UserProfile) -> Result<bool, String> {
+    async fn commit_browser_login(
+        &self,
+        app: &AppHandle,
+        profile: UserProfile,
+    ) -> Result<Option<Value>, String> {
         let store = native_call("cookies", json!({}), 5).await?;
-        let Some(cookies) = Self::forum_account_cookies(&store) else { return Ok(false); };
+        let Some(cookies) = Self::forum_account_cookies(&store) else {
+            return Ok(None);
+        };
         self.commit_authenticated_user(app, profile, cookies);
-        Ok(true)
+        Ok(Some(store))
     }
 
     fn commit_authenticated_user(&self, app: &AppHandle, profile: UserProfile, cookies: String) {
@@ -5714,5 +5833,125 @@ mod tests {
         assert_eq!(regular.username, "regular_bob");
         assert!(!regular.admin);
         assert!(!regular.moderator);
+    }
+
+    #[test]
+    fn fast_close_status_defense_in_depth_allows_early_200_and_blocks_cf_or_http_errors() {
+        let forum_page = json!({ "forum": true });
+
+        // Early forum pass succeeds during loading=true on Win/Linux (no mainFrameStatus) and macOS (0 or 2xx/3xx).
+        for ok_status in [
+            json!({ "loading": true }),
+            json!({ "loading": true, "mainFrameStatus": 0, "mainFrameChallenge": false }),
+            json!({ "loading": true, "mainFrameStatus": 200, "mainFrameChallenge": false, "originCommitted": true }),
+            json!({ "loading": false, "mainFrameStatus": 304, "mainFrameChallenge": false }),
+        ] {
+            assert_eq!(
+                BridgeEngine::verification_result_with_status(&forum_page, &ok_status, false),
+                Some(true),
+                "expected pass for status {ok_status}"
+            );
+        }
+
+        // Defense-in-depth blocks false positives whenever main frame was challenged or returned HTTP >= 400.
+        for blocked_status in [
+            json!({ "loading": false, "mainFrameStatus": 403, "mainFrameChallenge": true }),
+            json!({ "loading": false, "mainFrameStatus": 200, "mainFrameChallenge": true }),
+            json!({ "loading": false, "mainFrameStatus": 404, "mainFrameChallenge": false }),
+            json!({ "loading": false, "mainFrameStatus": 429, "mainFrameChallenge": true }),
+            json!({ "loading": false, "mainFrameStatus": 503, "mainFrameChallenge": false }),
+        ] {
+            assert_eq!(
+                BridgeEngine::verification_result_with_status(&forum_page, &blocked_status, false),
+                None,
+                "open window must not pass on blocked status {blocked_status}"
+            );
+            assert_eq!(
+                BridgeEngine::verification_result_with_status(&forum_page, &blocked_status, true),
+                Some(false),
+                "closed window must return false on blocked status {blocked_status}"
+            );
+        }
+
+        // Probe script checks Discourse markers without blocking on document.readyState === 'loading'.
+        assert!(!DESKTOP_VERIFY_PAGE_PROBE_JS.contains("readyState"));
+        assert!(DESKTOP_VERIFY_PAGE_PROBE_JS.contains("https://linux.do"));
+        assert!(DESKTOP_VERIFY_PAGE_PROBE_JS.contains("data-preloaded"));
+        assert!(DESKTOP_VERIFY_PAGE_PROBE_JS.contains("data-discourse-setup"));
+        assert!(DESKTOP_VERIFY_PAGE_PROBE_JS.contains(".cf-turnstile"));
+        assert!(DESKTOP_VERIFY_PAGE_PROBE_JS.contains("challenges.cloudflare.com"));
+    }
+
+    #[test]
+    fn adaptive_verify_poll_interval_and_finalize_script_cover_fast_close_path() {
+        assert_eq!(
+            BridgeEngine::verify_poll_interval(true, false, false),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            BridgeEngine::verify_poll_interval(false, true, false),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            BridgeEngine::verify_poll_interval(false, false, false),
+            Duration::from_millis(200)
+        );
+        assert_eq!(
+            BridgeEngine::verify_poll_interval(true, true, true),
+            Duration::from_millis(200)
+        );
+
+        let script_stop =
+            BridgeEngine::build_post_verify_finalize_script("win-123", "alice", true);
+        assert!(script_stop.contains("__lindoUserWindow"));
+        assert!(script_stop.contains("\"win-123\""));
+        assert!(script_stop.contains("window.__lindoCsrf = domTok"));
+        assert!(script_stop.contains("window.__lindoCsrfOwner = \"alice\""));
+        assert!(script_stop.contains("window.MessageBus.stop()"));
+        assert!(script_stop.contains("window.stop()"));
+
+        let script_no_stop =
+            BridgeEngine::build_post_verify_finalize_script("win-456", "__anon__", false);
+        assert!(!script_no_stop.contains("window.stop()"));
+    }
+
+    #[tokio::test]
+    async fn notify_verify_event_preserves_permit_without_lost_wakeup() {
+        let eng = BridgeEngine::new(PersistedState::default());
+        // Firing before the loop re-enters `select!` must store a permit so the next wait wakes immediately.
+        eng.notify_verify_event();
+        tokio::time::timeout(Duration::from_millis(50), eng.verify_event_notify.notified())
+            .await
+            .expect("notify_verify_event must not lose wakeups arriving mid-IPC");
+    }
+
+    #[test]
+    fn verified_true_cookie_sync_promotes_rotated_cf_clearance_over_old_incumbent() {
+        let t0 = 1_750_000_000_000u64;
+        let mut auth = CfClearanceAuthority::from_persisted(
+            "_t=tok; cf_clearance=old_ticket",
+            t0 - 60_000,
+            t0,
+        );
+        // Simulate old incumbent still sitting in cookie jar alongside freshly rotated `.linux.do` ticket.
+        let candidates = vec![
+            ("old_ticket".to_string(), false),
+            ("new_rotated_ticket".to_string(), false),
+        ];
+
+        // With verified=false (old bug), sticky incumbent kept `old_ticket` instead of adopting rotated ticket.
+        let non_verified = auth.select_winner(&candidates, false, t0);
+        assert_eq!(non_verified.as_deref(), Some("old_ticket"));
+
+        // With verified=true (post-verification sync), the freshly rotated `.linux.do` ticket is promoted immediately.
+        let promoted = auth.select_winner(&candidates, true, t0 + 1_000);
+        assert_eq!(promoted.as_deref(), Some("new_rotated_ticket"));
+        assert_eq!(auth.incumbent.as_deref(), Some("new_rotated_ticket"));
+        assert_eq!(auth.total_rotations, 1);
+
+        // Challenged stale ticket is still strictly excluded even when verified=true.
+        auth.note_challenged(Some("new_rotated_ticket"));
+        let only_challenged = vec![("new_rotated_ticket".to_string(), false)];
+        assert_eq!(auth.select_winner(&only_challenged, true, t0 + 2_000), None);
     }
 }

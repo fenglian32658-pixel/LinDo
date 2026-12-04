@@ -1214,4 +1214,42 @@ class NetworkPolicyEngineTddTest {
             CookieSentinel.clearAll()
         }
     }
+
+    @Test
+    fun t26_verificationModalSurface_responsiveMetricsAndThemeTokens() {
+        // Phone portrait (compact default): spacious 460dp card fits Turnstile without clipping or manual expand
+        assertEquals(460f, do_.linux.lindo.ui.computeVerificationCardHeightDp(maxHeightDp = 820f, expanded = false))
+        assertEquals(460f, do_.linux.lindo.ui.computeVerificationCardHeightDp(maxHeightDp = 640f, expanded = false))
+        // Short split-screen / landscape clamps cleanly with vertical breathing room and never goes negative
+        assertEquals(328f, do_.linux.lindo.ui.computeVerificationCardHeightDp(maxHeightDp = 360f, expanded = false))
+        assertEquals(0f, do_.linux.lindo.ui.computeVerificationCardHeightDp(maxHeightDp = 16f, expanded = false))
+        // Expanded mode stays capped on large screens (foldables / tablets) instead of stretching to 1000dp+
+        assertEquals(680f, do_.linux.lindo.ui.computeVerificationCardHeightDp(maxHeightDp = 820f, expanded = true))
+        assertEquals(680f, do_.linux.lindo.ui.computeVerificationCardHeightDp(maxHeightDp = 1200f, expanded = true))
+        assertEquals(344f, do_.linux.lindo.ui.computeVerificationCardHeightDp(maxHeightDp = 360f, expanded = true))
+
+        // Horizontal insets & corner radius adapt across narrow phones (360dp), standard phones, split-screen, and tablets
+        assertEquals(0f, do_.linux.lindo.ui.computeVerificationCardHorizontalInsetDp(320f))
+        assertEquals(0f, do_.linux.lindo.ui.computeVerificationCardCornerRadiusDp(320f))
+        assertEquals(0f, do_.linux.lindo.ui.computeVerificationCardHorizontalInsetDp(344f))
+        assertEquals(0f, do_.linux.lindo.ui.computeVerificationCardCornerRadiusDp(344f))
+        assertEquals(4f, do_.linux.lindo.ui.computeVerificationCardHorizontalInsetDp(352f))
+        assertEquals(12f, do_.linux.lindo.ui.computeVerificationCardCornerRadiusDp(352f))
+        assertEquals(8f, do_.linux.lindo.ui.computeVerificationCardHorizontalInsetDp(360f))
+        assertEquals(16f, do_.linux.lindo.ui.computeVerificationCardCornerRadiusDp(360f))
+        assertEquals(16f, do_.linux.lindo.ui.computeVerificationCardHorizontalInsetDp(392f))
+        assertEquals(16f, do_.linux.lindo.ui.computeVerificationCardCornerRadiusDp(392f))
+        assertEquals(16f, do_.linux.lindo.ui.computeVerificationCardHorizontalInsetDp(840f))
+        assertEquals(16f, do_.linux.lindo.ui.computeVerificationCardCornerRadiusDp(840f))
+        assertEquals(460f, do_.linux.lindo.ui.VERIFICATION_CARD_MAX_WIDTH_DP)
+
+        // Unified modal surface color uses elevatedCardSurface for verification so dark card contrasts with dark canvas
+        val darkPalette = do_.linux.lindo.ui.buildLinDoPalette(isDark = true)
+        val lightPalette = do_.linux.lindo.ui.buildLinDoPalette(isDark = false)
+        assertEquals(darkPalette.elevatedCardSurface, do_.linux.lindo.ui.verificationModalSurfaceColor(darkPalette, verification = true))
+        assertNotEquals(darkPalette.canvas, do_.linux.lindo.ui.verificationModalSurfaceColor(darkPalette, verification = true))
+        assertEquals(darkPalette.cardSurface, do_.linux.lindo.ui.verificationModalSurfaceColor(darkPalette, verification = false))
+        assertEquals(lightPalette.elevatedCardSurface, do_.linux.lindo.ui.verificationModalSurfaceColor(lightPalette, verification = true))
+        assertEquals(lightPalette.cardSurface, do_.linux.lindo.ui.verificationModalSurfaceColor(lightPalette, verification = false))
+    }
 }

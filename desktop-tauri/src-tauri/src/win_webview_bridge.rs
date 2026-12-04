@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
+use tauri::webview::PageLoadEvent;
 use tauri::{AppHandle, Manager, Theme, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 use tokio::sync::oneshot;
 use url::Url;
@@ -49,23 +50,60 @@ fn configure_forum_webview<'a, R: tauri::Runtime, M: Manager<R>>(
             .additional_browser_args(&args);
     }
     let host = app.clone();
-    builder.on_navigation(move |url| {
-        if !matches!(url.scheme(), "discourse" | "lindo") ||
-            !matches!(url.host_str(), Some("auth_redirect" | "qr-login")) {
-            return true;
-        }
-        let left_site_window = window_label == BRIDGE_WINDOW_LABEL;
-        if left_site_window { VERIFY_CANCELLED.store(true, Ordering::SeqCst); }
-        if let Some(window) = host.get_webview_window(window_label) { let _ = window.hide(); }
-        let app = host.clone();
-        let raw = url.to_string();
-        tauri::async_runtime::spawn(async move {
-            if let Some(engine) = app.try_state::<std::sync::Arc<crate::bridge::BridgeEngine>>() {
-                let _ = engine.handle_window_redirect(&app, &raw, left_site_window).await;
+    let load_host = app.clone();
+    builder
+        .on_navigation(move |url| {
+            if !matches!(url.scheme(), "discourse" | "lindo")
+                || !matches!(url.host_str(), Some("auth_redirect" | "qr-login"))
+            {
+                if window_label == BRIDGE_WINDOW_LABEL && is_forum_host(url.host_str()) {
+                    if let Some(engine) = host.try_state::<std::sync::Arc<crate::bridge::BridgeEngine>>() {
+                        engine.notify_verify_event();
+                    }
+                }
+                return true;
             }
-        });
-        false
-    })
+            let left_site_window = window_label == BRIDGE_WINDOW_LABEL;
+            if left_site_window {
+                VERIFY_CANCELLED.store(true, Ordering::SeqCst);
+            }
+            if let Some(window) = host.get_webview_window(window_label) {
+                let _ = window.hide();
+            }
+            let app = host.clone();
+            let raw = url.to_string();
+            tauri::async_runtime::spawn(async move {
+                if let Some(engine) = app.try_state::<std::sync::Arc<crate::bridge::BridgeEngine>>() {
+                    let _ = engine.handle_window_redirect(&app, &raw, left_site_window).await;
+                }
+            });
+            false
+        })
+        .on_page_load(move |_wv, payload| {
+            if window_label != BRIDGE_WINDOW_LABEL {
+                return;
+            }
+            match payload.event() {
+                PageLoadEvent::Started => {
+                    BRIDGE_LOADING.store(true, Ordering::Relaxed);
+                    if is_forum_host(payload.url().host_str()) {
+                        if let Some(engine) =
+                            load_host.try_state::<std::sync::Arc<crate::bridge::BridgeEngine>>()
+                        {
+                            engine.notify_verify_event();
+                        }
+                    }
+                }
+                PageLoadEvent::Finished => {
+                    BRIDGE_LOADING.store(false, Ordering::Relaxed);
+                    if let Some(engine) =
+                        load_host.try_state::<std::sync::Arc<crate::bridge::BridgeEngine>>()
+                    {
+                        engine.notify_verify_event();
+                    }
+                }
+            }
+        })
 }
 
 fn cached_bridge_ua() -> &'static std::sync::Mutex<String> {
@@ -134,11 +172,17 @@ fn ensure_bridge_window(app: &AppHandle) -> Result<WebviewWindow, String> {
 
     wv.on_window_event({
         let wv_clone = wv.clone();
+        let app_clone = app.clone();
         move |event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
                 VERIFY_CANCELLED.store(true, Ordering::SeqCst);
                 let _ = wv_clone.hide();
+                if let Some(engine) =
+                    app_clone.try_state::<std::sync::Arc<crate::bridge::BridgeEngine>>()
+                {
+                    engine.notify_verify_event();
+                }
             }
         }
     });
@@ -422,87 +466,24 @@ pub async fn native_call(
                 .lock()
                 .map(|g| g.clone())
                 .unwrap_or_default();
-            let mut loading = BRIDGE_LOADING.load(Ordering::Relaxed);
-            let mut origin_404 = BRIDGE_ORIGIN_404.load(Ordering::Relaxed);
-            let mut interactive_required = BRIDGE_INTERACTIVE.load(Ordering::Relaxed);
+            let loading = BRIDGE_LOADING.load(Ordering::Relaxed);
+            let origin_404 = BRIDGE_ORIGIN_404.load(Ordering::Relaxed);
+            let interactive_required = BRIDGE_INTERACTIVE.load(Ordering::Relaxed);
 
-            if let Some(wv) = app.get_webview_window(BRIDGE_WINDOW_LABEL) {
-                let probe_js = r#"(() => {
-  try {
-    var newDoc = !window.__lindoWinDocSeen;
-    window.__lindoWinDocSeen = true;
-    if (!window.__lindoWinInteractiveHook) {
-      window.__lindoWinInteractiveHook = true;
-      window.__lindoWinInteractiveBegin = false;
-      window.addEventListener('message', function(ev) {
-        try {
-          var d = ev && ev.data;
-          if (typeof d === 'string') {
-            var t = d.trim();
-            if (t === 'interactiveBegin' || t === 'interactive-begin' || t === 'interactiveTimeout') {
-              window.__lindoWinInteractiveBegin = true;
-              return;
-            }
-            if (t.charAt(0) === '{') d = JSON.parse(t);
-          }
-          if (d && typeof d === 'object' && d.source === 'cloudflare-challenge' && (d.event === 'interactiveBegin' || d.event === 'interactiveTimeout')) {
-            window.__lindoWinInteractiveBegin = true;
-          }
-        } catch (_) {}
-      }, true);
-    }
-    var rs = document.readyState || '';
-    var loading = rs === 'loading';
-    var lower = ((document.title || '') + ' ' + (document.body ? (document.body.innerText || '').slice(0, 400) : '')).toLowerCase();
-    var origin404 = location.origin === 'https://linux.do' && (
-      !!document.querySelector('.page-not-found, .discourse-no-results, #main-outlet .not-found-container')
-      || lower.indexOf('该页面不存在') !== -1
-      || lower.indexOf('exist or is private') !== -1
-      || lower.indexOf('page you requested') !== -1
-    );
-    var challengeDom = !origin404 && (
-      !!document.querySelector('#challenge-running, #challenge-stage, #challenge-form, .cf-turnstile, #turnstile-wrapper, iframe[src*="challenges.cloudflare.com"]')
-      || /^(just a moment|请稍候|attention required|security check)/i.test(document.title || '')
-    );
-    var interactive = !!window.__lindoWinInteractiveBegin;
-    return JSON.stringify({ ua: navigator.userAgent || '', loading: loading, origin404: origin404, interactive: interactive, challengeDom: challengeDom, newDoc: newDoc });
-  } catch (_) {
-    return JSON.stringify({ ua: '', loading: false, origin404: false, interactive: false, challengeDom: false, newDoc: false });
-  }
-})()"#.to_string();
-                if let Ok(raw) = eval_single_sync(&wv, probe_js).await {
-                    let trimmed = raw.trim();
-                    let inner: String = serde_json::from_str::<String>(trimmed)
-                        .unwrap_or_else(|_| trimmed.to_string());
-                    if let Ok(parsed) = serde_json::from_str::<Value>(&inner) {
-                        if let Some(u) = parsed.get("ua").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            // Cache navigator.userAgent once; never force synchronous `document.body.innerText` layout flushes on every poll tick.
+            if ua.is_empty() {
+                if let Some(wv) = app.get_webview_window(BRIDGE_WINDOW_LABEL) {
+                    if let Ok(raw) =
+                        eval_single_sync(&wv, "navigator.userAgent || ''".to_string()).await
+                    {
+                        let trimmed = raw.trim();
+                        let parsed_ua: String = serde_json::from_str::<String>(trimmed)
+                            .unwrap_or_else(|_| trimmed.trim_matches('"').to_string());
+                        if !parsed_ua.is_empty() {
                             if let Ok(mut g) = cached_bridge_ua().lock() {
-                                *g = u.to_string();
+                                *g = parsed_ua.clone();
                             }
-                            ua = u.to_string();
-                        }
-                        if parsed.get("newDoc").and_then(|v| v.as_bool()) == Some(true)
-                            && BRIDGE_CHALLENGE_SEEN.load(Ordering::Relaxed)
-                        {
-                            POST_CHALLENGE_NAVS.fetch_add(1, Ordering::Relaxed);
-                        }
-                        if let Some(l) = parsed.get("loading").and_then(|v| v.as_bool()) {
-                            loading = l;
-                            BRIDGE_LOADING.store(l, Ordering::Relaxed);
-                        }
-                        if let Some(o) = parsed.get("origin404").and_then(|v| v.as_bool()) {
-                            origin_404 = o;
-                            BRIDGE_ORIGIN_404.store(o, Ordering::Relaxed);
-                        }
-                        if let Some(i) = parsed.get("interactive").and_then(|v| v.as_bool()) {
-                            interactive_required = i;
-                            if i {
-                                BRIDGE_INTERACTIVE.store(true, Ordering::Relaxed);
-                                BRIDGE_CHALLENGE_SEEN.store(true, Ordering::Relaxed);
-                            }
-                        }
-                        if parsed.get("challengeDom").and_then(|v| v.as_bool()) == Some(true) {
-                            BRIDGE_CHALLENGE_SEEN.store(true, Ordering::Relaxed);
+                            ua = parsed_ua;
                         }
                     }
                 }

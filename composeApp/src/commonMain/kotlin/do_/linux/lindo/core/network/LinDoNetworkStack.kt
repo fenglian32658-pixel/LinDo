@@ -509,6 +509,262 @@ internal fun ingestSetCookieHeader(rawSetCookie: String, domain: String = "linux
 }
 
 /**
+ * Pure, unit-testable policy helpers for Android's visible verification / login WebView engine:
+ * - Navigation allowlist: never block subframes (Cloudflare Turnstile uses about:blank / blob: / about:srcdoc iframes).
+ * - Entry target resolution: always open a real Discourse page (`verifyPageUrl` or `https://linux.do/`), never `/challenge`.
+ * - `cf_clearance` duplicate/challenged hygiene: detect shadowed/stale variants via `CookieManagerCompat.getCookieInfo`
+ *   and build exact expiry specs for `cf_clearance` ONLY (never touching `_t`, `_forum_session`, `__cf_bm`, or `_cfuvid`).
+ * - Navigation-epoch completion gate: track main-frame HTTP/challenge errors by epoch rather than brittle exact URL equality.
+ */
+internal object AndroidVerificationEnginePolicy {
+    const val DEFAULT_FORUM_URL: String = "https://linux.do/"
+
+    data class ClearanceHygieneReport(
+        val rawValueCount: Int,
+        val infoEntryCount: Int,
+        val hasDuplicates: Boolean,
+        val hasChallenged: Boolean,
+        val shouldPurgeStale: Boolean,
+        val diagnosticSummary: String,
+        val expirySpecs: List<Pair<String, String>>
+    )
+
+    fun resolveVerificationStartUrl(verifyPageUrl: String?): String {
+        val raw = verifyPageUrl?.trim().orEmpty().substringBefore('#')
+        if (raw.isEmpty()) return DEFAULT_FORUM_URL
+        val parsed = runCatching { java.net.URI(raw) }.getOrNull() ?: return DEFAULT_FORUM_URL
+        if (!parsed.scheme.equals("https", ignoreCase = true)) return DEFAULT_FORUM_URL
+        if (!parsed.host.equals("linux.do", ignoreCase = true)) return DEFAULT_FORUM_URL
+        if (parsed.port != -1 && parsed.port != 443) return DEFAULT_FORUM_URL
+        val path = parsed.rawPath.orEmpty().trimEnd('/')
+        if (path.equals("/challenge", ignoreCase = true)) return DEFAULT_FORUM_URL
+        return raw
+    }
+
+    fun shouldAllowModalNavigation(
+        isForMainFrame: Boolean,
+        scheme: String?,
+        fullUrl: String?
+    ): Boolean {
+        if (!isForMainFrame) return true
+        if (scheme.equals("https", ignoreCase = true)) return true
+        val normalizedUrl = fullUrl?.trim().orEmpty()
+        return normalizedUrl.equals("about:blank", ignoreCase = true)
+    }
+
+    fun inspectClearanceCookieHygiene(
+        rawCookieHeader: String?,
+        rawCookieInfos: List<String>,
+        isChallenged: (String) -> Boolean
+    ): ClearanceHygieneReport {
+        val headerValues = buildList {
+            rawCookieHeader.orEmpty().split(';').forEach { segment ->
+                val trimmed = segment.trim()
+                val eq = trimmed.indexOf('=')
+                if (eq > 0 && trimmed.substring(0, eq).trim() == "cf_clearance") {
+                    trimmed.substring(eq + 1).trim().takeIf { it.isNotEmpty() }?.let(::add)
+                }
+            }
+        }
+        val cfInfos = rawCookieInfos.filter { raw ->
+            raw.substringBefore(';').substringBefore('=').trim() == "cf_clearance"
+        }
+        val infoValues = cfInfos.mapNotNull { raw ->
+            raw.substringBefore(';').substringAfter('=', "").trim().takeIf { it.isNotEmpty() }
+        }
+        val allValues = LinkedHashSet<String>().apply {
+            addAll(headerValues)
+            addAll(infoValues)
+        }
+        val hasDuplicates = headerValues.size > 1 || cfInfos.size > 1
+        val hasChallenged = allValues.any(isChallenged)
+        val shouldPurgeStale = hasDuplicates || hasChallenged
+
+        val attrSummaries = cfInfos.map { raw ->
+            val attrs = raw.substringAfter(';', "")
+                .split(';')
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+            val domain = attrs.firstOrNull { it.substringBefore('=').trim().equals("domain", ignoreCase = true) }
+                ?.substringAfter('=', "")?.trim().orEmpty().ifEmpty { "host-only" }
+            val path = attrs.firstOrNull { it.substringBefore('=').trim().equals("path", ignoreCase = true) }
+                ?.substringAfter('=', "")?.trim().orEmpty().ifEmpty { "/" }
+            val sameSite = attrs.firstOrNull { it.substringBefore('=').trim().equals("samesite", ignoreCase = true) }
+                ?.substringAfter('=', "")?.trim().orEmpty().ifEmpty { "unspecified" }
+            val partitioned = attrs.any { it.equals("partitioned", ignoreCase = true) }
+            "domain=$domain;path=$path;sameSite=$sameSite;partitioned=$partitioned"
+        }
+        val summary = "cfCount=${headerValues.size}, infoCount=${cfInfos.size}, dup=$hasDuplicates, challenged=$hasChallenged" +
+            if (attrSummaries.isNotEmpty()) ", attrs=[${attrSummaries.joinToString(" | ")}]" else ""
+
+        val expirySpecs = if (!shouldPurgeStale) {
+            emptyList()
+        } else {
+            val specs = LinkedHashSet<Pair<String, String>>()
+            for (raw in cfInfos) {
+                val attrs = raw.substringAfter(';', "").trim()
+                val expired = ManualForceRefreshPolicy.buildExpiredSetCookieSpec("cf_clearance", attrs)
+                specs += "https://linux.do" to expired
+                if (attrs.contains("www.linux.do", ignoreCase = true)) {
+                    specs += "https://www.linux.do" to expired
+                }
+            }
+            for (origin in listOf("https://linux.do", "https://www.linux.do")) {
+                for (domainAttr in listOf("", "; Domain=linux.do", "; Domain=.linux.do")) {
+                    for (httpOnlyAttr in listOf("; HttpOnly", "")) {
+                        for (partitionAttr in listOf("", "; SameSite=None", "; SameSite=None; Partitioned")) {
+                            specs += origin to "cf_clearance=; Path=/$domainAttr; Secure$httpOnlyAttr$partitionAttr; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT"
+                        }
+                    }
+                }
+            }
+            specs.toList()
+        }
+
+        return ClearanceHygieneReport(
+            rawValueCount = headerValues.size,
+            infoEntryCount = cfInfos.size,
+            hasDuplicates = hasDuplicates,
+            hasChallenged = hasChallenged,
+            shouldPurgeStale = shouldPurgeStale,
+            diagnosticSummary = summary,
+            expirySpecs = expirySpecs
+        )
+    }
+
+    /**
+     * Navigation-epoch completion gate for visible site verification.
+     * Tracks challenge/HTTP errors strictly per main-frame navigation epoch instead of fragile exact URL strings
+     * (so Cloudflare's `?__cf_chl_tk=` / `?__cf_chl_f_tk=` redirects and `history.replaceState` never stall completion),
+     * and handles BOTH Chromium WebView callback orderings:
+     * - `onReceivedHttpError` BEFORE `onPageStarted` (standard `AwProxyingURLLoaderFactory::OnReceiveResponse` path)
+     * - `onPageStarted` BEFORE `onReceivedHttpError` (alternate / redirect path)
+     */
+    class VerificationEpochGate {
+        private data class PendingHttpError(
+            val normalizedUrl: String,
+            val statusCode: Int,
+            val challenged: Boolean
+        )
+
+        private var currentEpoch: Long = 0L
+        private var currentUrl: String = ""
+        private var failedEpoch: Long = -1L
+        private var challengedEpoch: Long = -1L
+        private var committedEpoch: Long = -1L
+        private var finishedEpoch: Long = -1L
+        private var pendingError: PendingHttpError? = null
+
+        private fun normalizeNavigationUrl(rawUrl: String?): String {
+            val cleaned = rawUrl?.trim().orEmpty().substringBefore('#')
+            if (cleaned.isEmpty()) return ""
+            val uri = runCatching { java.net.URI(cleaned) }.getOrNull() ?: return cleaned
+            val scheme = uri.scheme?.lowercase().orEmpty()
+            val host = uri.host?.lowercase().orEmpty()
+            if (scheme.isEmpty() || host.isEmpty()) return cleaned
+            val portPart = if (uri.port > 0 && !((scheme == "https" && uri.port == 443) || (scheme == "http" && uri.port == 80))) {
+                ":${uri.port}"
+            } else ""
+            val pathPart = uri.rawPath.orEmpty().ifEmpty { "/" }
+            val queryPart = uri.rawQuery?.let { "?$it" }.orEmpty()
+            return "$scheme://$host$portPart$pathPart$queryPart"
+        }
+
+        @Synchronized
+        fun onPageStarted(url: String = ""): Long {
+            currentEpoch += 1L
+            val normalized = normalizeNavigationUrl(url)
+            currentUrl = normalized
+            val pending = pendingError
+            pendingError = null
+            if (pending != null &&
+                (normalized.isEmpty() || pending.normalizedUrl.isEmpty() || pending.normalizedUrl == normalized)
+            ) {
+                if (pending.statusCode >= 400) failedEpoch = currentEpoch
+                if (pending.challenged) challengedEpoch = currentEpoch
+            }
+            return currentEpoch
+        }
+
+        @Synchronized
+        fun currentEpoch(): Long = currentEpoch
+
+        @Synchronized
+        fun onMainFrameHttpError(url: String, statusCode: Int, challenged: Boolean) {
+            val normalized = normalizeNavigationUrl(url)
+            val sameActiveUncommitted = currentEpoch > 0L &&
+                committedEpoch != currentEpoch &&
+                finishedEpoch != currentEpoch &&
+                (currentUrl.isEmpty() || normalized.isEmpty() || currentUrl == normalized)
+            if (sameActiveUncommitted) {
+                // Alternate order (onPageStarted already fired before onReceivedHttpError):
+                // consume directly into currentEpoch and leave pendingError null so it can never leak
+                // into a follow-up navigation to the same URL if onPageFinished doesn't fire first.
+                if (statusCode >= 400) failedEpoch = currentEpoch
+                if (challenged) challengedEpoch = currentEpoch
+                pendingError = null
+            } else {
+                // Standard Chromium order (onReceivedHttpError arrives before onPageStarted at epoch 0,
+                // after commit/finish for a same-URL reload, or for a different URL): buffer for next onPageStarted.
+                pendingError = PendingHttpError(normalized, statusCode, challenged)
+                if (currentEpoch > 0L &&
+                    finishedEpoch != currentEpoch &&
+                    (currentUrl.isEmpty() || normalized.isEmpty() || currentUrl == normalized)
+                ) {
+                    if (statusCode >= 400) failedEpoch = currentEpoch
+                    if (challenged) challengedEpoch = currentEpoch
+                }
+            }
+        }
+
+        @Synchronized
+        fun onMainFrameNetworkError(epoch: Long) {
+            if (epoch <= 0L || epoch != currentEpoch) return
+            failedEpoch = epoch
+            pendingError = null
+        }
+
+        @Synchronized
+        fun onMainFrameCommitted(epoch: Long) {
+            if (epoch <= 0L || epoch != currentEpoch) return
+            committedEpoch = epoch
+        }
+
+        @Synchronized
+        fun onMainFrameFinished(epoch: Long) {
+            if (epoch <= 0L || epoch != currentEpoch) return
+            committedEpoch = epoch
+            finishedEpoch = epoch
+            pendingError = null
+        }
+
+        @Synchronized
+        fun isEpochChallenged(epoch: Long = currentEpoch): Boolean = epoch > 0L && challengedEpoch == epoch
+
+        @Synchronized
+        fun isEpochFailed(epoch: Long = currentEpoch): Boolean = epoch > 0L && failedEpoch == epoch
+
+        @Synchronized
+        fun shouldEvaluateCommittedForum(epoch: Long): Boolean =
+            epoch > 0L && epoch == currentEpoch && committedEpoch == epoch && !isEpochFailed(epoch) && !isEpochChallenged(epoch)
+
+        @Synchronized
+        fun canCompleteVerification(
+            observedEpoch: Long,
+            isForumDocument: Boolean,
+            isChallengeDocument: Boolean
+        ): Boolean =
+            observedEpoch > 0L &&
+                observedEpoch == currentEpoch &&
+                committedEpoch == observedEpoch &&
+                !isEpochFailed(observedEpoch) &&
+                !isEpochChallenged(observedEpoch) &&
+                isForumDocument &&
+                !isChallengeDocument
+    }
+}
+
+/**
  * 已登录的 Linux.do 账号资料快照
  */
 @kotlinx.serialization.Serializable
@@ -3176,6 +3432,8 @@ object LinuxDoRepository {
             if (NetworkRecoveryPolicy.enabled && isRateLimitedNow()) return@withContext if (preserveFailure) 429 to "{\"errors\":[\"请求较频繁，请稍后再试\"]}" else null
         }
         val winningCookies = CookieSentinel.resolveWinningCookies()
+        val cfAtDispatch = winningCookies["cf_clearance"]?.value
+        val verifyRoundAtDispatch = NetworkPolicyEngine.verifyCoordinator.lastPassedRound()
         val rawT = winningCookies["_t"]?.value.orEmpty()
         val hasWebCookie = rawT.isNotBlank() && rawT != "demo_session_token"
         val apiKey = UserApiKeyAuthManager.getApiKey()?.takeIf { it.isNotBlank() }
@@ -3380,10 +3638,20 @@ object LinuxDoRepository {
                             noteBackgroundChallenge(method, url, writeResult.first, lastWebViewDiagSink, mergedHeaders)
                         }
                     }
-                } else if (!isForegroundRequest && writeIsCfChallenge && !isLocalPausedVerificationResponse(writeResult?.second)) {
-                    // Android platform bridge intentionally skips background challenges; track them here so stale
-                    // clearances are falsified and background notification drains pause instead of looping every ~4.6s.
-                    noteBackgroundChallenge(method, url, writeResult.first, lastWebViewDiagSink, mergedHeaders)
+                } else if (writeIsCfChallenge && !isLocalPausedVerificationResponse(writeResult?.second)) {
+                    if (!isForegroundRequest) {
+                        // Android platform bridge intentionally skips background challenges; track them here so stale
+                        // clearances are falsified and background notification drains pause instead of looping every ~4.6s.
+                        noteBackgroundChallenge(method, url, writeResult.first, lastWebViewDiagSink, mergedHeaders)
+                    } else if (writeResult.first != 429 &&
+                        NetworkPolicyEngine.verifyCoordinator.lastPassedRound() == verifyRoundAtDispatch
+                    ) {
+                        val currentCf = CookieSentinel.resolveWinningCookies(targetHost = "linux.do")["cf_clearance"]?.value
+                        if (cfAtDispatch != null && (currentCf == null || currentCf == cfAtDispatch)) {
+                            CfClearanceAuthority.noteChallenged(cfAtDispatch)
+                        }
+                        ScreenTrackEngine.pauseAndDropForSiteVerification()
+                    }
                 }
                 if (!writeIsCfChallenge && writeResult != null && isSuccessfulApiResponse(writeResult.first, writeResult.second)) {
                     challengeBlockedUntilMs.set(0L)
@@ -3439,8 +3707,18 @@ object LinuxDoRepository {
                                 noteBackgroundChallenge(method, url, candidate.first, lastWebViewDiagSink, mergedHeaders)
                             }
                         }
-                    } else if (!isForegroundRequest && candidateIsCfChallenge && !isLocalPausedVerificationResponse(candidate?.second)) {
-                        noteBackgroundChallenge(method, url, candidate.first, lastWebViewDiagSink, mergedHeaders)
+                    } else if (candidateIsCfChallenge && !isLocalPausedVerificationResponse(candidate?.second)) {
+                        if (!isForegroundRequest) {
+                            noteBackgroundChallenge(method, url, candidate.first, lastWebViewDiagSink, mergedHeaders)
+                        } else if (candidate.first != 429 &&
+                            NetworkPolicyEngine.verifyCoordinator.lastPassedRound() == verifyRoundAtDispatch
+                        ) {
+                            val currentCf = CookieSentinel.resolveWinningCookies(targetHost = "linux.do")["cf_clearance"]?.value
+                            if (cfAtDispatch != null && (currentCf == null || currentCf == cfAtDispatch)) {
+                                CfClearanceAuthority.noteChallenged(cfAtDispatch)
+                            }
+                            ScreenTrackEngine.pauseAndDropForSiteVerification()
+                        }
                     }
                     if (candidate != null && isExpectedResponse(candidate.first, candidate.second)) {
                         challenge429Streak.set(0)
