@@ -623,6 +623,71 @@ class LoginQrAndFoldableSplitRegressionTest {
             assertFalse(scannerCurrentlyActive, "Camera must be disposed immediately upon leaving 扫码登录 tab")
         }
 
+    @Test
+    fun mobileMessagesTopicBackNavigationPreservesOriginAndHidesResetSettings() =
+        runDesktopComposeUiTest(width = 390, height = 840) {
+            isAndroidRuntimeOverrideForTest = true
+            SavedAccounts.configure(null) {}
+            UserApiKeyAuthManager.onSessionAuthenticated(
+                AuthenticatedUserProfile(userId = 42, username = "lucas", displayName = "Lucas", trustLevel = 3),
+                rawCookies = "_t=valid_session_cookie"
+            )
+            setContent { LinDoApp(systemAnimationsEnabled = false) }
+            waitForText("折叠屏沉浸阅读测试主帖")
+
+            // 1. Home -> Messages -> Notification topic -> Back returns to Messages (not Home!)
+            edt { onNodeWithText("消息").performClick() }
+            waitForText("来自消息页的通知回复主帖")
+            edt { onNodeWithText("来自消息页的通知回复主帖").performClick() }
+            waitForText("这是用于验证宽屏分栏与沉浸阅读收折控制的正文内容。", substring = true)
+
+            // System back from topic detail MUST return to Messages tab, NOT Home
+            assertTrue(edt { BackNavigationBridge.dispatchBack() }, "Back from topic detail must be handled")
+            waitForText("来自消息页的通知回复主帖")
+            edt {
+                onAllNodesWithText("折叠屏沉浸阅读测试主帖").assertCountEquals(0)
+            }
+
+            // 2. Switch to 私信 sub-tab inside Messages -> open PM topic -> top-left Back returns to 私信 sub-tab
+            edt { onNodeWithText("私信").performClick() }
+            waitForText("私信测试会话主题")
+            edt { onNodeWithText("私信测试会话主题").performClick() }
+            waitForText("这是用于验证宽屏分栏与沉浸阅读收折控制的正文内容。", substring = true)
+            edt { onNodeWithContentDescription("返回").performClick() }
+            waitForText("私信测试会话主题")
+            waitForText(do_.linux.lindo.core.copy.LinDoMessagesCopy.MANAGE_PRIVATE_MESSAGES.text)
+
+            // 3. Open 「管理私信」 sheet -> open PM topic -> Back restores sheet -> Back returns to Messages
+            edt { onNodeWithText(do_.linux.lindo.core.copy.LinDoMessagesCopy.MANAGE_PRIVATE_MESSAGES.text).performClick() }
+            waitForText(do_.linux.lindo.core.copy.LinDoMessagesCopy.PM_SHEET_TITLE.text)
+            waitUntil(timeoutMillis = 5_000L) {
+                edt { onAllNodesWithText("私信测试会话主题").fetchSemanticsNodes().size >= 2 }
+            }
+            edt { onAllNodesWithText("私信测试会话主题").onLast().performClick() }
+            waitForText("这是用于验证宽屏分栏与沉浸阅读收折控制的正文内容。", substring = true)
+            assertTrue(edt { BackNavigationBridge.dispatchBack() })
+            waitForText(do_.linux.lindo.core.copy.LinDoMessagesCopy.PM_SHEET_TITLE.text)
+            assertTrue(edt { BackNavigationBridge.dispatchBack() })
+            waitForTextGone(do_.linux.lindo.core.copy.LinDoMessagesCopy.PM_SHEET_TITLE.text)
+            waitForText("私信测试会话主题")
+
+            // 4. Back from Messages tab returns to Home
+            assertTrue(edt { BackNavigationBridge.dispatchBack() })
+            waitForText("折叠屏沉浸阅读测试主帖")
+
+            // 5. Profile Settings must NOT show the removed browser-environment reset rows
+            edt { onNodeWithText("我的").performClick() }
+            edt {
+                onAllNodes(hasScrollToNodeAction()).onFirst()
+                    .performScrollToNode(hasText(do_.linux.lindo.core.copy.LinDoMessagesCopy.DIAGNOSTICS_SHEET_TITLE.text))
+            }
+            waitForText(do_.linux.lindo.core.copy.LinDoMessagesCopy.DIAGNOSTICS_SHEET_TITLE.text)
+            edt {
+                onAllNodesWithText("重置网页环境（保留登录）").assertCountEquals(0)
+                onAllNodesWithText("深度重置网页环境（需重启）").assertCountEquals(0)
+            }
+        }
+
     private fun handleHttp(
         rawUrl: String,
         method: String,
@@ -672,6 +737,64 @@ class LoginQrAndFoldableSplitRegressionTest {
                             put("slug", "dev")
                             put("color", "2563EB")
                             put("read_restricted", false)
+                        })
+                    }
+                }
+            }.toString()
+
+            path == "/notifications.json" -> 200 to buildJsonObject {
+                putJsonArray("notifications") {
+                    add(buildJsonObject {
+                        put("id", 8101)
+                        put("user_id", 42)
+                        put("notification_type", 2)
+                        put("read", false)
+                        put("created_at", nowIso)
+                        put("post_number", 2)
+                        put("topic_id", 901)
+                        put("slug", "foldable-split-topic")
+                        putJsonObject("data") {
+                            put("topic_title", "来自消息页的通知回复主帖")
+                            put("original_post_id", 9002)
+                            put("original_post_type", 1)
+                            put("original_username", "alice")
+                            put("display_username", "alice")
+                            put("excerpt", "测试从消息进入帖子再返回消息页")
+                        }
+                    })
+                }
+            }.toString()
+
+            path.startsWith("/topics/private-messages") -> 200 to buildJsonObject {
+                putJsonArray("users") {
+                    add(buildJsonObject {
+                        put("id", 8)
+                        put("username", "alice")
+                        put("name", "Alice")
+                        put("avatar_template", "/letter_avatar_proxy/v4/letter/a/3b82f6/{size}.png")
+                    })
+                }
+                putJsonObject("topic_list") {
+                    put("more_topics_url", JsonNull)
+                    putJsonArray("topics") {
+                        add(buildJsonObject {
+                            put("id", 901)
+                            put("title", "私信测试会话主题")
+                            put("fancy_title", "私信测试会话主题")
+                            put("category_id", 0)
+                            put("posts_count", 2)
+                            put("highest_post_number", 2)
+                            put("reply_count", 1)
+                            put("views", 12)
+                            put("like_count", 0)
+                            put("created_at", nowIso)
+                            put("last_posted_at", nowIso)
+                            putJsonArray("posters") {
+                                add(buildJsonObject {
+                                    put("extras", "latest")
+                                    put("user_id", 8)
+                                })
+                            }
                         })
                     }
                 }

@@ -1569,23 +1569,6 @@ class MainActivity : ComponentActivity() {
             }
             activityScope.launch { verifyInteractiveChallengeSession() }
         }
-        do_.linux.lindo.ui.PlatformSessionRecovery.deepBrowserEnvironmentResetSupported =
-            BrowserEnvironmentReset.isDeepResetSupported()
-        do_.linux.lindo.ui.PlatformSessionRecovery.resetBrowserEnvironment = { deep ->
-            if (deep) {
-                BrowserEnvironmentReset.triggerDeepResetAndRestart(
-                    activity = this@MainActivity,
-                    reason = "settings_manual"
-                )
-            } else {
-                BrowserEnvironmentReset.resetInPlace(
-                    activity = this@MainActivity,
-                    reason = "settings_manual",
-                    manual = true,
-                    useAccountGate = true
-                )
-            }
-        }
         UserApiKeyAuthManager.onPrepareFreshAuthExchange = {
             withContext(Dispatchers.Main) {
                 val cm = MainActivity.currentWebViewCookieManager()
@@ -4588,8 +4571,6 @@ class MainActivity : ComponentActivity() {
             PlatformSessionRecovery.checkForumConnection = null
             PlatformSessionRecovery.forumConnection.reset()
             do_.linux.lindo.ui.PlatformSessionRecovery.onExpandVerifyPill = null
-            do_.linux.lindo.ui.PlatformSessionRecovery.resetBrowserEnvironment = null
-            do_.linux.lindo.ui.PlatformSessionRecovery.deepBrowserEnvironmentResetSupported = false
         }
         apiWebView?.let { releaseNativeWebView(it) }
         apiWebView = null
@@ -5054,20 +5035,24 @@ internal fun AndroidWebLoginModal(
     }
 
     // Load initial page strictly once per (WebView instance, loadTrigger) after off-main-thread cf_clearance hygiene.
-    LaunchedEffect(webViewRef, initialUrl, webViewRecreationKey, loadTrigger) {
-        val view = webViewRef ?: return@LaunchedEffect
-        if (completed || dismissed || circuitBroken || autoResetInProgress) return@LaunchedEffect
-        val loadKey = System.identityHashCode(view) to loadTrigger
-        if (lastLoadedKeyRef.get() == loadKey) return@LaunchedEffect
-        lastLoadedKeyRef.set(loadKey)
-        if (verifying) {
-            MainActivity.sanitizeStaleClearanceCookiesBeforeVerify()
-            val preSnap = BrowserEnvironmentReset.readCloudflareCookieSnapshot()
-            rejectionTracker.seedInitialClearance(preSnap.clearanceTag)
-            if (completed || dismissed || circuitBroken || autoResetInProgress || webViewRef !== view) return@LaunchedEffect
-            view.loadUrl(forumUrl)
-        } else if (loadTrigger == 0) {
-            view.loadUrl(startUrl)
+    // Guarded with `webViewRef?.let` so Frame 1 (where webViewRef == null during composition before AndroidView.factory
+    // sets it during layout) never launches a doomed coroutine that gets cancelled on Frame 2 before loadUrl runs.
+    webViewRef?.let { view ->
+        LaunchedEffect(view, initialUrl, webViewRecreationKey, loadTrigger) {
+            if (completed || dismissed || circuitBroken || autoResetInProgress) return@LaunchedEffect
+            val loadKey = System.identityHashCode(view) to loadTrigger
+            if (lastLoadedKeyRef.get() == loadKey) return@LaunchedEffect
+            if (verifying) {
+                MainActivity.sanitizeStaleClearanceCookiesBeforeVerify()
+                val preSnap = BrowserEnvironmentReset.readCloudflareCookieSnapshot()
+                rejectionTracker.seedInitialClearance(preSnap.clearanceTag)
+                if (completed || dismissed || circuitBroken || autoResetInProgress || webViewRef !== view) return@LaunchedEffect
+                if (lastLoadedKeyRef.getAndSet(loadKey) == loadKey) return@LaunchedEffect
+                view.loadUrl(forumUrl)
+            } else if (loadTrigger == 0) {
+                if (lastLoadedKeyRef.getAndSet(loadKey) == loadKey) return@LaunchedEffect
+                view.loadUrl(startUrl)
+            }
         }
     }
 
@@ -5460,89 +5445,90 @@ internal fun AndroidWebLoginModal(
         }
     }
 
-    LaunchedEffect(webViewRef, initialUrl, webViewRecreationKey) {
-        if (!login && !verifying) return@LaunchedEffect
-        val view = webViewRef ?: return@LaunchedEffect
-        fun asset(name: String) = view.context.assets.open(name).bufferedReader().use { it.readText() }
-        val forumDocument = asset("visible-forum-page.js")
-        if (verifying) {
-            val verifyScript = "JSON.stringify(($forumDocument)(document, true, false, true))"
-            while (!completed && !dismissed && webViewRef === view) {
-                var observedEpoch = runCatching { probeEvents.receive() }.getOrNull() ?: break
+    webViewRef?.let { view ->
+        LaunchedEffect(view, initialUrl, webViewRecreationKey) {
+            if (!login && !verifying) return@LaunchedEffect
+            fun asset(name: String) = view.context.assets.open(name).bufferedReader().use { it.readText() }
+            val forumDocument = asset("visible-forum-page.js")
+            if (verifying) {
+                val verifyScript = "JSON.stringify(($forumDocument)(document, true, false, true))"
                 while (!completed && !dismissed && webViewRef === view) {
-                    if (observedEpoch != epochGate.currentEpoch()) break
-                    if (circuitBroken || autoResetInProgress || !epochGate.shouldEvaluateCommittedForum(observedEpoch)) break
-                    val result = CompletableDeferred<String?>()
-                    view.evaluateJavascript(verifyScript) { result.complete(it) }
-                    val raw = withTimeoutOrNull(1_500L) { result.await() }
-                    if (completed || dismissed || webViewRef !== view) return@LaunchedEffect
-                    if (observedEpoch != epochGate.currentEpoch()) break
-                    val obj = decodeJsStringResult(raw)?.let { runCatching { JSONObject(it) }.getOrNull() }
-                    val isChallenge = obj?.optBoolean("challenge") == true
-                    val isForum = obj?.optBoolean("forum") == true
-                    val pageState = when {
-                        isChallenge -> "challenge"
-                        isForum -> "forum"
-                        else -> "waiting"
-                    }
-                    if (isChallenge) sawChallenge = true
-                    reportPageState(pageState, view)
-                    if (epochGate.canCompleteVerification(observedEpoch, isForumDocument = isForum, isChallengeDocument = isChallenge)) {
-                        finishVerification()
-                        return@LaunchedEffect
-                    }
-                    // Never poll while a challenge page is active or once the document finished loading.
-                    // Only re-check at 500ms while a non-challenged linux.do page is still streaming HTML markers.
-                    if (isChallenge || !isLoading || host != "linux.do" || !epochGate.shouldEvaluateCommittedForum(observedEpoch)) {
-                        break
-                    }
-                    val nextEvent = withTimeoutOrNull(500L) { probeEvents.receive() }
-                    if (nextEvent != null) {
-                        observedEpoch = nextEvent
-                    }
-                }
-            }
-            return@LaunchedEffect
-        }
-
-        val loginProbe = asset("visible-login-session.js")
-        fun probeScript() = "($loginProbe)(" + JSONObject.quote(UUID.randomUUID().toString()) + ", $forumDocument)"
-        var script = probeScript()
-        var handledRetry = loginRetry
-        var identityReadySince = 0L
-        while (!completed && !dismissed && webViewRef === view) {
-            val result = CompletableDeferred<String?>()
-            if (handledRetry != loginRetry) {
-                handledRetry = loginRetry
-                script = probeScript()
-            }
-            view.evaluateJavascript(script) { result.complete(it) }
-            val raw = withTimeoutOrNull(1_500L) { result.await() }
-            if (dismissed || view !== webViewRef) return@LaunchedEffect
-            val obj = decodeJsStringResult(raw)?.let { runCatching { JSONObject(it) }.getOrNull() }
-            if (obj != null) {
-                val state = obj.optString("state")
-                canRetryLookup = state in setOf("guest", "lookupChallenge", "denied") || (state == "error" && !obj.has("rateLimitAttempt"))
-                loginHint = when (state) {
-                    "guest" -> "站点尚未确认登录账号，完成网页登录后可重新确认。"
-                    "lookupChallenge" -> "站点要求进一步确认，请按站点页面提示操作，完成后重新确认。"
-                    "denied" -> "站点拒绝了登录状态查询，可重新确认。"
-                    "error" -> if (obj.has("rateLimitAttempt")) "站点暂时限制了登录状态查询，请稍后重试。"
-                        else "暂时无法确认登录状态，可重新确认。"
-                    else -> null
-                }
-                if (state == "ready") {
-                    obj.optJSONObject("user")?.let(::completeWithUserObject)
-                    if (!completed) {
-                        val now = android.os.SystemClock.elapsedRealtime()
-                        if (identityReadySince == 0L) identityReadySince = now
-                        if (now - identityReadySince >= 3_000) {
-                            loginHint = "站点已识别账号，浏览器尚未保存登录会话。可在此页继续等待或关闭后重新登录。"
+                    var observedEpoch = runCatching { probeEvents.receive() }.getOrNull() ?: break
+                    while (!completed && !dismissed && webViewRef === view) {
+                        if (observedEpoch != epochGate.currentEpoch()) break
+                        if (circuitBroken || autoResetInProgress || !epochGate.shouldEvaluateCommittedForum(observedEpoch)) break
+                        val result = CompletableDeferred<String?>()
+                        view.evaluateJavascript(verifyScript) { result.complete(it) }
+                        val raw = withTimeoutOrNull(1_500L) { result.await() }
+                        if (completed || dismissed || webViewRef !== view) return@LaunchedEffect
+                        if (observedEpoch != epochGate.currentEpoch()) break
+                        val obj = decodeJsStringResult(raw)?.let { runCatching { JSONObject(it) }.getOrNull() }
+                        val isChallenge = obj?.optBoolean("challenge") == true
+                        val isForum = obj?.optBoolean("forum") == true
+                        val pageState = when {
+                            isChallenge -> "challenge"
+                            isForum -> "forum"
+                            else -> "waiting"
+                        }
+                        if (isChallenge) sawChallenge = true
+                        reportPageState(pageState, view)
+                        if (epochGate.canCompleteVerification(observedEpoch, isForumDocument = isForum, isChallengeDocument = isChallenge)) {
+                            finishVerification()
+                            return@LaunchedEffect
+                        }
+                        // Never poll while a challenge page is active or once the document finished loading.
+                        // Only re-check at 500ms while a non-challenged linux.do page is still streaming HTML markers.
+                        if (isChallenge || !isLoading || host != "linux.do" || !epochGate.shouldEvaluateCommittedForum(observedEpoch)) {
+                            break
+                        }
+                        val nextEvent = withTimeoutOrNull(500L) { probeEvents.receive() }
+                        if (nextEvent != null) {
+                            observedEpoch = nextEvent
                         }
                     }
-                } else identityReadySince = 0L
+                }
+                return@LaunchedEffect
             }
-            delay(250)
+
+            val loginProbe = asset("visible-login-session.js")
+            fun probeScript() = "($loginProbe)(" + JSONObject.quote(UUID.randomUUID().toString()) + ", $forumDocument)"
+            var script = probeScript()
+            var handledRetry = loginRetry
+            var identityReadySince = 0L
+            while (!completed && !dismissed && webViewRef === view) {
+                val result = CompletableDeferred<String?>()
+                if (handledRetry != loginRetry) {
+                    handledRetry = loginRetry
+                    script = probeScript()
+                }
+                view.evaluateJavascript(script) { result.complete(it) }
+                val raw = withTimeoutOrNull(1_500L) { result.await() }
+                if (dismissed || view !== webViewRef) return@LaunchedEffect
+                val obj = decodeJsStringResult(raw)?.let { runCatching { JSONObject(it) }.getOrNull() }
+                if (obj != null) {
+                    val state = obj.optString("state")
+                    canRetryLookup = state in setOf("guest", "lookupChallenge", "denied") || (state == "error" && !obj.has("rateLimitAttempt"))
+                    loginHint = when (state) {
+                        "guest" -> "站点尚未确认登录账号，完成网页登录后可重新确认。"
+                        "lookupChallenge" -> "站点要求进一步确认，请按站点页面提示操作，完成后重新确认。"
+                        "denied" -> "站点拒绝了登录状态查询，可重新确认。"
+                        "error" -> if (obj.has("rateLimitAttempt")) "站点暂时限制了登录状态查询，请稍后重试。"
+                            else "暂时无法确认登录状态，可重新确认。"
+                        else -> null
+                    }
+                    if (state == "ready") {
+                        obj.optJSONObject("user")?.let(::completeWithUserObject)
+                        if (!completed) {
+                            val now = android.os.SystemClock.elapsedRealtime()
+                            if (identityReadySince == 0L) identityReadySince = now
+                            if (now - identityReadySince >= 3_000) {
+                                loginHint = "站点已识别账号，浏览器尚未保存登录会话。可在此页继续等待或关闭后重新登录。"
+                            }
+                        }
+                    } else identityReadySince = 0L
+                }
+                delay(250)
+            }
         }
     }
 }

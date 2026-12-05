@@ -641,6 +641,18 @@ internal enum class MainTab(
     PROFILE(LinDoFeedCopy.TAB_PROFILE.text, LinDoIcons.UserSelected, LinDoIcons.User)
 }
 
+internal sealed interface MobileDetailReturnSheet {
+    data object GlobalSearch : MobileDetailReturnSheet
+    data object Notifications : MobileDetailReturnSheet
+    data object Activities : MobileDetailReturnSheet
+    data object Bookmarks : MobileDetailReturnSheet
+    data object ReadHistory : MobileDetailReturnSheet
+    data object CloudDrafts : MobileDetailReturnSheet
+    data object Follow : MobileDetailReturnSheet
+    data object PrivateMessages : MobileDetailReturnSheet
+    data class UserProfile(val username: String) : MobileDetailReturnSheet
+}
+
 internal enum class FeedSortFilter(val label: String, val apiPath: String) {
     LATEST(LinDoFeedCopy.SORT_LATEST.text, "latest.json"),
     TOP(LinDoFeedCopy.SORT_TOP.text, "top.json"),
@@ -2014,6 +2026,11 @@ internal fun LinDoApp(
     var pendingEditDraft by remember { mutableStateOf<CloudDraftItem?>(null) }
     var isLoadingDetail by remember { mutableStateOf(false) }
     var mobileShowingDetail by remember { mutableStateOf(false) }
+    var mobileDetailReturnSheet by remember { mutableStateOf<MobileDetailReturnSheet?>(null) }
+    var messagesSubTab by remember { mutableStateOf(MessagesSubTab.NOTIFICATIONS) }
+    var messagesCategoryFilter by remember { mutableStateOf(NotificationCategoryFilter.ALL) }
+    val messagesNotifListState = rememberLazyListState()
+    val messagesPmListState = rememberLazyListState()
     val readerComposerExitInterceptor = remember { ComposerExitInterceptor() }
 
     // 全局官方功能抽屉状态
@@ -2339,6 +2356,30 @@ internal fun LinDoApp(
         inspectedBadge = null
     }
 
+    fun closeMobileTopicDetail() {
+        mobileShowingDetail = false
+        val returnTarget = mobileDetailReturnSheet
+        mobileDetailReturnSheet = null
+        when (returnTarget) {
+            MobileDetailReturnSheet.GlobalSearch -> showGlobalSearchSheet = true
+            MobileDetailReturnSheet.Notifications -> showNotificationsSheet = true
+            MobileDetailReturnSheet.Activities -> showActivitiesSheet = true
+            MobileDetailReturnSheet.Bookmarks -> showBookmarksSheet = true
+            MobileDetailReturnSheet.ReadHistory -> showReadHistorySheet = true
+            MobileDetailReturnSheet.CloudDrafts -> showCloudDraftsSheet = true
+            MobileDetailReturnSheet.Follow -> showFollowSheet = true
+            MobileDetailReturnSheet.PrivateMessages -> {
+                pmInitialRecipient = null
+                pmInitialDraft = null
+                showPrivateMessagesSheet = true
+            }
+            is MobileDetailReturnSheet.UserProfile -> {
+                inspectedUsername = returnTarget.username
+            }
+            null -> Unit
+        }
+    }
+
     fun applyConfirmedFloorToSummary(item: TopicSummary, confirmedFloor: Int?): TopicSummary {
         val localFloor = ScreenTrackEngine.getLocalViewedMaxFloor(item.id)
         val visited = ScreenTrackEngine.isTopicVisitedLocally(item.id)
@@ -2445,6 +2486,9 @@ internal fun LinDoApp(
         pendingEditDraft = null
         inspectedUsername = null
         inspectedBadge = null
+        mobileDetailReturnSheet = null
+        messagesSubTab = MessagesSubTab.NOTIFICATIONS
+        messagesCategoryFilter = NotificationCategoryFilter.ALL
     }
 
     fun syncUnreadNotificationsNow(background: Boolean = true, force: Boolean = false) {
@@ -2688,7 +2732,8 @@ internal fun LinDoApp(
         topic: TopicSummary,
         targetPostNumber: Int? = null,
         isManualRetry: Boolean = false,
-        bypassComposerGuard: Boolean = false
+        bypassComposerGuard: Boolean = false,
+        returnSheet: MobileDetailReturnSheet? = null
     ) {
         if (topic.id <= 0) return
         if (!isAuthorized && topic.categoryId > 0) {
@@ -2716,14 +2761,28 @@ internal fun LinDoApp(
         if (!bypassComposerGuard && activeTopicSummary != null && activeTopicSummary?.id != topic.id) {
             dismissCoveringSheets()
             readerComposerExitInterceptor.guardNavigation {
-                openTopic(topic, targetPostNumber, isManualRetry, bypassComposerGuard = true)
+                openTopic(
+                    topic = topic,
+                    targetPostNumber = targetPostNumber,
+                    isManualRetry = isManualRetry,
+                    bypassComposerGuard = true,
+                    returnSheet = returnSheet
+                )
             }
             return
         }
         val hadDetailError = activeTopicSummary?.id == topic.id && activeTopicDetail?.loadError != null
+        val wasMobileShowingDetail = mobileShowingDetail
         detailLoadJob?.cancel()
         // Dismiss any full-screen overlay sheets so the Topic Reader is never hidden underneath (C5)
         dismissCoveringSheets()
+        if (isWideLayout) {
+            mobileDetailReturnSheet = null
+        } else if (returnSheet != null) {
+            mobileDetailReturnSheet = returnSheet
+        } else if (!wasMobileShowingDetail) {
+            mobileDetailReturnSheet = null
+        }
         val nowOpenMs = System.currentTimeMillis()
         if (!isManualRetry && !hadDetailError && targetPostNumber == null) {
             val cachedEntry = topicDetailUiCache[topic.id]
@@ -2743,7 +2802,7 @@ internal fun LinDoApp(
                 activeTargetPostNumber = null
                 activeTopicDetail = cachedEntry.second
                 isLoadingDetail = false
-                currentTab = MainTab.HOME
+                if (isWideLayout) currentTab = MainTab.HOME
                 mobileShowingDetail = true
                 return
             }
@@ -2755,7 +2814,7 @@ internal fun LinDoApp(
         }
         activeTopicSummary = topic
         activeTargetPostNumber = targetPostNumber
-        currentTab = MainTab.HOME
+        if (isWideLayout) currentTab = MainTab.HOME
         mobileShowingDetail = true
         val prevOpenMs = lastTopicOpenDispatchedAtMs
         lastTopicOpenDispatchedAtMs = nowOpenMs
@@ -2824,17 +2883,27 @@ internal fun LinDoApp(
     fun switchMainTabSafely(targetTab: MainTab) {
         if (currentTab == targetTab) {
             mobileShowingDetail = false
+            mobileDetailReturnSheet = null
             if (isFeedPaneCollapsed) isFeedPaneCollapsed = false
             return
         }
         if (isWideLayout && currentTab == MainTab.HOME) {
             readerComposerExitInterceptor.guardNavigation {
                 mobileShowingDetail = false
+                mobileDetailReturnSheet = null
                 currentTab = targetTab
             }
         } else {
             mobileShowingDetail = false
+            mobileDetailReturnSheet = null
             currentTab = targetTab
+        }
+    }
+
+    LaunchedEffect(isWideLayout) {
+        if (isWideLayout && mobileShowingDetail && activeTopicSummary != null && currentTab != MainTab.HOME) {
+            mobileDetailReturnSheet = null
+            currentTab = MainTab.HOME
         }
     }
 
@@ -3467,7 +3536,12 @@ internal fun LinDoApp(
     fun returnFromUnavailableTopic() {
         val unavailableId = activeTopicSummary?.id
         detailLoadJob?.cancel()
-        mobileShowingDetail = false
+        if (!isWideLayout) {
+            closeMobileTopicDetail()
+        } else {
+            mobileShowingDetail = false
+            mobileDetailReturnSheet = null
+        }
         activeTopicSummary = null
         activeTopicDetail = null
         activeTargetPostNumber = null
@@ -3483,7 +3557,8 @@ internal fun LinDoApp(
         categoryId: Int? = null,
         categoryName: String = "",
         categoryColorHex: String = "",
-        forceRefresh: Boolean = false
+        forceRefresh: Boolean = false,
+        returnSheet: MobileDetailReturnSheet? = null
     ) {
         if (topicId <= 0) return
         val currentSummary = activeTopicSummary?.takeIf { it.id == topicId }
@@ -3491,8 +3566,16 @@ internal fun LinDoApp(
         if (!forceRefresh && currentSummary != null && currentDetail != null && targetPostNumber != null &&
             currentDetail.posts.any { it.postNumber == targetPostNumber }
         ) {
+            val wasMobileShowingDetail = mobileShowingDetail
             dismissCoveringSheets()
-            currentTab = MainTab.HOME
+            if (isWideLayout) {
+                mobileDetailReturnSheet = null
+                currentTab = MainTab.HOME
+            } else if (returnSheet != null) {
+                mobileDetailReturnSheet = returnSheet
+            } else if (!wasMobileShowingDetail) {
+                mobileDetailReturnSheet = null
+            }
             mobileShowingDetail = true
             activeTargetPostNumber = targetPostNumber
             targetFloorJumpNonce++
@@ -3531,7 +3614,7 @@ internal fun LinDoApp(
                 originalPoster = TopicUser(id = 0, username = "linuxdo")
             )
         }
-        openTopic(existing, targetPostNumber)
+        openTopic(existing, targetPostNumber, returnSheet = returnSheet)
     }
 
     fun selectCategoryWithGuestGuard(cid: Int?, navigateToHome: Boolean = false) {
@@ -3551,6 +3634,7 @@ internal fun LinDoApp(
             selectedTag = null
             searchQuery = ""
             mobileShowingDetail = false
+            mobileDetailReturnSheet = null
             currentTab = MainTab.HOME
             loadTopics(currentSort, cid, null, currentTopPeriod)
         } else {
@@ -3569,6 +3653,7 @@ internal fun LinDoApp(
         selectedCategoryId = null
         searchQuery = ""
         mobileShowingDetail = false
+        mobileDetailReturnSheet = null
         currentTab = MainTab.HOME
         loadTopics(currentSort, null, tag, currentTopPeriod)
     }
@@ -3577,7 +3662,7 @@ internal fun LinDoApp(
     var blockedExternalLinkNotice by remember { mutableStateOf<String?>(null) }
 
     // 站内链接原生智能路由：点击帖子内的话题、标签、分类、用户名片链接时直接在 App 原生界面打开，避免跳转 WebView 触发 Cloudflare 验证
-    fun openSmartUrl(rawUrl: String) {
+    fun openSmartUrl(rawUrl: String, returnSheet: MobileDetailReturnSheet? = null) {
         val rawTrimmed = rawUrl.trim()
         if (rawTrimmed.isEmpty()) return
         val trimmed = when {
@@ -3607,7 +3692,7 @@ internal fun LinDoApp(
         val topicTarget = parseSmartTopicUrlTarget(trimmed)
         if (topicTarget != null) {
             val (tid, pnum) = topicTarget
-            openTopicById(tid, LinDoCommonCopy.TOPIC_NUMBER_FALLBACK.format(tid), pnum)
+            openTopicById(tid, LinDoCommonCopy.TOPIC_NUMBER_FALLBACK.format(tid), pnum, returnSheet = returnSheet)
             return
         }
         val shortPostId = parseShortPostPermalink(trimmed)
@@ -3615,7 +3700,7 @@ internal fun LinDoApp(
             scope.launch {
                 val loc = LinuxDoRepository.fetchPostLocationById(shortPostId)
                 if (loc != null) {
-                    openTopicById(loc.first, LinDoCommonCopy.TOPIC_NUMBER_FALLBACK.format(loc.first), loc.second)
+                    openTopicById(loc.first, LinDoCommonCopy.TOPIC_NUMBER_FALLBACK.format(loc.first), loc.second, returnSheet = returnSheet)
                 } else {
                     openWebPage(trimmed)
                 }
@@ -3990,7 +4075,7 @@ internal fun LinDoApp(
                     true
                 }
                 mobileShowingDetail && !isWideLayout -> {
-                    mobileShowingDetail = false
+                    closeMobileTopicDetail()
                     true
                 }
                 isFeedPaneCollapsed && isWideLayout && currentTab == MainTab.HOME -> {
@@ -4682,6 +4767,12 @@ internal fun LinDoApp(
                                         isAuthorized = isAuthorized,
                                         username = fullUserProfile?.username ?: currentUser?.username.orEmpty(),
                                         globalUnreadCount = effectiveUnreadCount,
+                                        selectedSubTab = messagesSubTab,
+                                        onSelectSubTab = { messagesSubTab = it },
+                                        selectedCategoryFilter = messagesCategoryFilter,
+                                        onSelectCategoryFilter = { messagesCategoryFilter = it },
+                                        notifListState = messagesNotifListState,
+                                        pmListState = messagesPmListState,
                                         onRequestLogin = ::showLoginOptions,
                                         onSelectTopicId = { tid, title, postNum ->
                                             currentTab = MainTab.HOME
@@ -4820,7 +4911,7 @@ internal fun LinDoApp(
                                 isLoading = isLoadingDetail,
                                 enableAnimations = enableAnimations,
                                 showBackButton = true,
-                                onBack = { mobileShowingDetail = false },
+                                onBack = ::closeMobileTopicDetail,
                                 onRefresh = { activeTopicSummary?.let { openTopic(it, activeTargetPostNumber, isManualRetry = true) } },
                                 onUnavailable = ::returnFromUnavailableTopic,
                                 onDetailUpdated = ::syncUpdatedTopicDetail,
@@ -4927,6 +5018,12 @@ internal fun LinDoApp(
                                                 isAuthorized = isAuthorized,
                                                 username = fullUserProfile?.username ?: currentUser?.username.orEmpty(),
                                                 globalUnreadCount = effectiveUnreadCount,
+                                                selectedSubTab = messagesSubTab,
+                                                onSelectSubTab = { messagesSubTab = it },
+                                                selectedCategoryFilter = messagesCategoryFilter,
+                                                onSelectCategoryFilter = { messagesCategoryFilter = it },
+                                                notifListState = messagesNotifListState,
+                                                pmListState = messagesPmListState,
                                                 onRequestLogin = ::showLoginOptions,
                                                 onSelectTopicId = { tid, title, postNum -> openTopicById(tid, title, postNum, forceRefresh = true) },
                                                 onSelectMessageTopic = { topic -> openTopic(topic) },
@@ -5018,6 +5115,7 @@ internal fun LinDoApp(
                                     hasUpdate = AppUpdateManager.latestInfo?.hasUpdate == true,
                                     onSelectTab = {
                                         mobileShowingDetail = false
+                                        mobileDetailReturnSheet = null
                                         currentTab = it
                                     },
                                     onPublishClick = {
@@ -5070,7 +5168,7 @@ internal fun LinDoApp(
                         onDismiss = { showGlobalSearchSheet = false },
                         onSelectResult = { tid, title, postNum ->
                             showGlobalSearchSheet = false
-                            openTopicById(tid, title, postNum)
+                            openTopicById(tid, title, postNum, returnSheet = MobileDetailReturnSheet.GlobalSearch)
                         },
                         onInspectUser = { uname ->
                             showGlobalSearchSheet = false
@@ -5092,7 +5190,7 @@ internal fun LinDoApp(
                         },
                         onSelectNotification = { tid, title, postNum ->
                             showNotificationsSheet = false
-                            if (tid > 0) openTopicById(tid, title, postNum, forceRefresh = true)
+                            if (tid > 0) openTopicById(tid, title, postNum, forceRefresh = true, returnSheet = MobileDetailReturnSheet.Notifications)
                         },
                         onInspectUser = { uname ->
                             inspectedUsername = uname
@@ -5108,7 +5206,7 @@ internal fun LinDoApp(
                         },
                         onOpenWebUrl = { url ->
                             showNotificationsSheet = false
-                            openSmartUrl(url)
+                            openSmartUrl(url, returnSheet = MobileDetailReturnSheet.Notifications)
                         },
                         onUnreadCountSynced = { unread ->
                             liveUnreadNotificationCount = unread
@@ -5125,7 +5223,7 @@ internal fun LinDoApp(
                         onDismiss = { showActivitiesSheet = false },
                         onSelectActivity = { tid, title, postNum ->
                             showActivitiesSheet = false
-                            openTopicById(tid, title, postNum)
+                            openTopicById(tid, title, postNum, returnSheet = MobileDetailReturnSheet.Activities)
                         }
                     )
                 }
@@ -5137,7 +5235,7 @@ internal fun LinDoApp(
                         onDismiss = { showBookmarksSheet = false },
                         onSelectBookmark = { tid, title, postNum ->
                             showBookmarksSheet = false
-                            openTopicById(tid, title, postNum)
+                            openTopicById(tid, title, postNum, returnSheet = MobileDetailReturnSheet.Bookmarks)
                         }
                     )
                 }
@@ -5147,7 +5245,7 @@ internal fun LinDoApp(
                         onDismiss = { showReadHistorySheet = false },
                         onSelectTopic = { topic ->
                             showReadHistorySheet = false
-                            openTopic(topic)
+                            openTopic(topic, returnSheet = MobileDetailReturnSheet.ReadHistory)
                         }
                     )
                 }
@@ -5173,7 +5271,12 @@ internal fun LinDoApp(
                                 CloudDraftKind.TOPIC_REPLY -> {
                                     if (draft.topicId > 0) {
                                         pendingReplyDraft = draft
-                                        openTopicById(draft.topicId, draft.title, draft.replyToPostNumber)
+                                        openTopicById(
+                                            draft.topicId,
+                                            draft.title,
+                                            draft.replyToPostNumber,
+                                            returnSheet = MobileDetailReturnSheet.CloudDrafts
+                                        )
                                     } else {
                                         pendingNewTopicDraft = draft
                                         showCreateTopicSheet = true
@@ -5205,7 +5308,7 @@ internal fun LinDoApp(
                         onInspectUser = { targetUser -> inspectedUsername = targetUser },
                         onSelectActivity = { tid, title, postNum ->
                             showFollowSheet = false
-                            openTopicById(tid, title, postNum)
+                            openTopicById(tid, title, postNum, returnSheet = MobileDetailReturnSheet.Follow)
                         }
                     )
                 }
@@ -5295,7 +5398,7 @@ internal fun LinDoApp(
                             pmInitialRecipient = null
                             pmInitialDraft = null
                             inspectedUsername = null
-                            openTopic(topic)
+                            openTopic(topic, returnSheet = MobileDetailReturnSheet.PrivateMessages)
                         }
                     )
                 }
@@ -5450,7 +5553,7 @@ internal fun LinDoApp(
                         },
                         onSelectTopicId = { tid, title, postNum ->
                             inspectedUsername = null
-                            openTopicById(tid, title, postNum)
+                            openTopicById(tid, title, postNum, returnSheet = MobileDetailReturnSheet.UserProfile(uname))
                         },
                         onInspectBadge = { badge ->
                             inspectedBadge = badge
@@ -5460,7 +5563,7 @@ internal fun LinDoApp(
                             badgesCenterUsername = targetUser
                             showBadgesCenterSheet = true
                         },
-                        onOpenWebUrl = ::openSmartUrl
+                        onOpenWebUrl = { url -> openSmartUrl(url, returnSheet = MobileDetailReturnSheet.UserProfile(uname)) }
                     )
                 }
 
@@ -5586,6 +5689,7 @@ internal fun LinDoApp(
                         activeTopicSummary = null
                         activeTargetPostNumber = null
                         mobileShowingDetail = false
+                        mobileDetailReturnSheet = null
                         currentTab = MainTab.HOME
                     })
 
@@ -5661,6 +5765,7 @@ internal fun LinDoApp(
                                         currentTab = MainTab.HOME
                                         LinDoDiagnosticLogger.info(DiagnosticCategory.AUTH, "WebLogin", "已关闭登录页并返回首页")
                                         mobileShowingDetail = false
+                                        mobileDetailReturnSheet = null
                                         activeTopicSummary = null
                                         activeTopicDetail = null
                                         activeTargetPostNumber = null
@@ -14693,6 +14798,12 @@ internal fun CommunityMessagesScreen(
     isAuthorized: Boolean,
     username: String,
     globalUnreadCount: Int = 0,
+    selectedSubTab: MessagesSubTab? = null,
+    onSelectSubTab: ((MessagesSubTab) -> Unit)? = null,
+    selectedCategoryFilter: NotificationCategoryFilter? = null,
+    onSelectCategoryFilter: ((NotificationCategoryFilter) -> Unit)? = null,
+    notifListState: androidx.compose.foundation.lazy.LazyListState = rememberLazyListState(),
+    pmListState: androidx.compose.foundation.lazy.LazyListState = rememberLazyListState(),
     onRequestLogin: () -> Unit,
     onSelectTopicId: (Int, String, Int?) -> Unit,
     onSelectMessageTopic: (TopicSummary) -> Unit,
@@ -14712,8 +14823,18 @@ internal fun CommunityMessagesScreen(
     var showMarkAllConfirm by remember { mutableStateOf(false) }
     var markingAll by remember { mutableStateOf(false) }
     var markAllError by remember { mutableStateOf<String?>(null) }
-    var subTab by remember { mutableStateOf(MessagesSubTab.NOTIFICATIONS) }
-    var categoryFilter by remember { mutableStateOf(NotificationCategoryFilter.ALL) }
+    var internalSubTab by remember { mutableStateOf(MessagesSubTab.NOTIFICATIONS) }
+    val subTab = selectedSubTab ?: internalSubTab
+    fun updateSubTab(target: MessagesSubTab) {
+        internalSubTab = target
+        onSelectSubTab?.invoke(target)
+    }
+    var internalCategoryFilter by remember { mutableStateOf(NotificationCategoryFilter.ALL) }
+    val categoryFilter = selectedCategoryFilter ?: internalCategoryFilter
+    fun updateCategoryFilter(target: NotificationCategoryFilter) {
+        internalCategoryFilter = target
+        onSelectCategoryFilter?.invoke(target)
+    }
     val initialCachedNotifications = remember {
         if (isAuthorized) {
             LinuxDoRepository.getCachedRecentNotifications(
@@ -14760,8 +14881,6 @@ internal fun CommunityMessagesScreen(
     var manualRecoveryRequested by remember { mutableStateOf(false) }
     var lastLoadedMessagesUser by remember { mutableStateOf(username) }
     var isLoading by remember { mutableStateOf(false) }
-    val notifListState = rememberLazyListState()
-    val pmListState = rememberLazyListState()
     var filterAutoFetches by remember(categoryFilter, reloadToken) { mutableIntStateOf(0) }
 
     fun loadMoreNotifications(isManualRetry: Boolean = false) {
@@ -15050,7 +15169,7 @@ internal fun CommunityMessagesScreen(
                         if (target == MessagesSubTab.CHAT) {
                             onOpenWebUrl("https://linux.do/chat")
                         } else {
-                            subTab = target
+                            updateSubTab(target)
                         }
                     }
                 }
@@ -15073,7 +15192,7 @@ internal fun CommunityMessagesScreen(
                             selected = categoryFilter == filter,
                             modifier = Modifier.widthIn(min = 48.dp).testTag("messages_filter_pill_${filter.name.lowercase()}")
                         ) {
-                            categoryFilter = filter
+                            updateCategoryFilter(filter)
                         }
                     }
                 }
@@ -15987,117 +16106,6 @@ internal fun CommunityProfileScreen(
                         title = LinDoMessagesCopy.DIAGNOSTICS_SHEET_TITLE.text,
                         onClick = onOpenDebugDiagnostics
                     )
-
-                    val resetBrowserEnvHandler = PlatformSessionRecovery.resetBrowserEnvironment
-                    if (resetBrowserEnvHandler != null) {
-                        val envResetScope = rememberCoroutineScope()
-                        var showResetEnvDialog by remember { mutableStateOf(false) }
-                        var showDeepResetEnvDialog by remember { mutableStateOf(false) }
-                        var envResetBusy by remember { mutableStateOf(false) }
-                        var envResetError by remember { mutableStateOf<String?>(null) }
-                        var envResetStatus by remember { mutableStateOf<String?>(null) }
-                        LaunchedEffect(envResetStatus) {
-                            if (envResetStatus != null) {
-                                delay(3_000L)
-                                envResetStatus = null
-                            }
-                        }
-                        LinDoSettingRow(
-                            icon = LinDoIcons.Refresh,
-                            title = "重置网页环境（保留登录）",
-                            value = envResetStatus.orEmpty(),
-                            onClick = {
-                                envResetError = null
-                                showResetEnvDialog = true
-                            }
-                        )
-                        if (showResetEnvDialog) {
-                            LinDoConfirmDialog(
-                                title = "重置网页环境？",
-                                confirmLabel = "重置（保留登录）",
-                                detail = "将清空内置浏览器的 Cookie、网页存储和缓存，并保留 linux.do 登录状态。\n\nconnect、credit 等子站可能需要重新登录，操作后需要重新完成一次安全确认。",
-                                busy = envResetBusy,
-                                error = envResetError,
-                                destructive = false,
-                                onDismiss = {
-                                    if (!envResetBusy) {
-                                        showResetEnvDialog = false
-                                        envResetError = null
-                                    }
-                                },
-                                onConfirm = {
-                                    if (!envResetBusy) {
-                                        envResetBusy = true
-                                        envResetError = null
-                                        envResetScope.launch {
-                                            try {
-                                                val ok = resetBrowserEnvHandler(false)
-                                                if (ok) {
-                                                    envResetStatus = "已重置"
-                                                    showResetEnvDialog = false
-                                                } else {
-                                                    envResetError = "当前无法重置网页环境，请稍后重试"
-                                                }
-                                            } catch (ce: CancellationException) {
-                                                throw ce
-                                            } catch (_: Throwable) {
-                                                envResetError = "重置未完成，请重试"
-                                            } finally {
-                                                envResetBusy = false
-                                            }
-                                        }
-                                    }
-                                }
-                            )
-                        }
-                        if (PlatformSessionRecovery.deepBrowserEnvironmentResetSupported) {
-                            LinDoSettingRow(
-                                icon = LinDoIcons.ShieldCheck,
-                                title = "深度重置网页环境（需重启）",
-                                value = "切换新目录",
-                                onClick = {
-                                    envResetError = null
-                                    showDeepResetEnvDialog = true
-                                }
-                            )
-                            if (showDeepResetEnvDialog) {
-                                LinDoConfirmDialog(
-                                    title = "深度重置并重启？",
-                                    confirmLabel = "深度重置并重启",
-                                    detail = "将切换为全新的浏览器数据目录并立即重启 Lindo，清除底层网络持久化状态（Alt-Svc / HSTS 等）。\n\nlinux.do 登录状态会保留，connect、credit 等子站可能需要重新登录，重启后需重新完成一次安全确认。",
-                                    busy = envResetBusy,
-                                    error = envResetError,
-                                    destructive = true,
-                                    onDismiss = {
-                                        if (!envResetBusy) {
-                                            showDeepResetEnvDialog = false
-                                            envResetError = null
-                                        }
-                                    },
-                                    onConfirm = {
-                                        if (!envResetBusy) {
-                                            envResetBusy = true
-                                            envResetError = null
-                                            envResetScope.launch {
-                                                try {
-                                                    val ok = resetBrowserEnvHandler(true)
-                                                    if (!ok) {
-                                                        envResetError = "当前无法执行深度重置，请稍后重试"
-                                                    }
-                                                } catch (ce: CancellationException) {
-                                                    throw ce
-                                                } catch (_: Throwable) {
-                                                    envResetError = "深度重置未完成，请重试"
-                                                } finally {
-                                                    envResetBusy = false
-                                                }
-                                            }
-                                        }
-                                    }
-                                )
-                            }
-                        }
-                    }
 
                     // 平滑检查更新与应用内下载升级入口
                     var updateCheckFeedback by remember { mutableStateOf<String?>(null) }
