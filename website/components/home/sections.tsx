@@ -45,7 +45,7 @@ export function Hero() {
 }
 
 export function Highlights({ release }: { release: ReleaseDownloads }) {
-  const { macArm64 } = release.assets;
+  const { android, macArm64 } = release.assets;
   return (
     <section id="highlights" className="home-wrap home-section" aria-labelledby="highlights-title">
       <div className="section-intro">
@@ -62,7 +62,7 @@ export function Highlights({ release }: { release: ReleaseDownloads }) {
             <IconShieldCheck size={34} strokeWidth={1.6} />
           </span>
           <h3>站点验证</h3>
-          <p>换网后遇到 Cloudflare 验证，可直接在 LinDo 里完成并回到原帖。Android 内置独立 GeckoView 内核，验证更稳定。</p>
+          <p>换网后遇到 Cloudflare 验证，可以直接在 LinDo 里完成，再回到刚才的帖子。</p>
           <Link href="/docs/verification" className="home-text-link mt-2">查看验证指南 <IconArrowRight size={15} /></Link>
         </article>
         <article className="feature-card matte-card">
@@ -90,21 +90,25 @@ export function Highlights({ release }: { release: ReleaseDownloads }) {
 
       <div className="home-footprint matte-card">
         <div className="home-footprint-copy">
-          <h3>双端原生架构</h3>
-          <p>Android 以 Kotlin 与 Compose 构建原生界面，并内置独立 Mozilla GeckoView 浏览器内核以稳定通过站点验证；桌面端基于 Tauri 2 复用系统 WebView，安装包保持轻量。</p>
+          <h3>原生 Android</h3>
+          <p>帖子列表、正文和编辑器使用 Kotlin 与 Compose。</p>
         </div>
-        <div className="footprint-stats">
-          <div className="package-stat">
-            <strong>GeckoView</strong>
-            <span>Android 独立 Firefox 内核</span>
+        {(android || macArm64) && (
+          <div className="footprint-stats">
+            {android && (
+              <div className="package-stat">
+                <strong className="num">{formatMiB(android.bytes)}</strong>
+                <span>Android arm64 APK</span>
+              </div>
+            )}
+            {macArm64 && (
+              <div className="package-stat">
+                <strong className="num">{formatMiB(macArm64.bytes)}</strong>
+                <span>macOS Apple Silicon DMG</span>
+              </div>
+            )}
           </div>
-          {macArm64 && (
-            <div className="package-stat">
-              <strong className="num">{formatMiB(macArm64.bytes)}</strong>
-              <span>macOS 轻量 DMG（Tauri 2）</span>
-            </div>
-          )}
-        </div>
+        )}
       </div>
     </section>
   );

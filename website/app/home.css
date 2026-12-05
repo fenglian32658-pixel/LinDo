@@ -758,7 +758,7 @@ html.dark .home .home-sections-field {
   line-height: 1.65;
 }
 
-/* 双端架构与核心指标横栏 */
+/* 原生架构与包体指标横栏 */
 .home .home-footprint {
   display: flex;
   flex-wrap: wrap;

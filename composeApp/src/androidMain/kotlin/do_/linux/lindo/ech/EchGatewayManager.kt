@@ -6,8 +6,16 @@ import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.Uri
+import android.net.http.SslCertificate
+import android.net.http.SslError
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import androidx.core.content.ContextCompat
+import androidx.webkit.ProxyConfig
+import androidx.webkit.ProxyController
+import androidx.webkit.WebViewFeature
 import do_.linux.lindo.core.diagnostics.DiagnosticCategory
 import do_.linux.lindo.core.diagnostics.LinDoDiagnosticLogger
 import do_.linux.lindo.core.network.EchRoutingMode
@@ -15,11 +23,10 @@ import do_.linux.lindo.core.network.EchRoutingPolicy
 import do_.linux.lindo.core.network.EchRuntimeSnapshot
 import do_.linux.lindo.core.network.decideEchGatewayRoute
 import do_.linux.lindo.core.network.isFakeOrTunIpv4Bytes
-import do_.linux.lindo.gecko.GeckoBridgeEngine
-import do_.linux.lindo.gecko.GeckoRuntimeHost
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
+import java.io.File
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.util.concurrent.Executors
@@ -45,10 +52,12 @@ internal object NativeEchBridge {
         loadError = errMsg
     }
 
-    external fun nativeStartGeckoPassthroughGateway(netHandle: Long, bypassVpn: Boolean): Int
+    external fun nativeGenerateCaJson(): String
+    external fun nativeStartGateway(certPem: String, keyPem: String, netHandle: Long, bypassVpn: Boolean): Int
     external fun nativeStopGateway()
     external fun nativeUpdateNetwork(netHandle: Long, bypassVpn: Boolean)
     external fun nativeCanBindNetwork(netHandle: Long): Boolean
+    external fun nativeVerifyLeafDer(leafDer: ByteArray, host: String): Boolean
     external fun nativeRotateStickyIp()
     external fun nativeGetStatusJson(): String
 }
@@ -56,6 +65,9 @@ internal object NativeEchBridge {
 object EchGatewayManager {
     private const val PREF_NAME = "lindo_auth_prefs"
     private const val PREF_KEY_MODE = "ech_routing_mode"
+    private const val CA_DIR = "ech_ca"
+    private const val CA_CERT_FILE = "ca_cert.pem"
+    private const val CA_KEY_FILE = "ca_key.pem"
 
     private data class PhysicalNetInfo(
         val handle: Long,
@@ -111,6 +123,8 @@ object EchGatewayManager {
     private val notifyRouteOnProxyComplete = AtomicBoolean(false)
     @Volatile
     private var pendingProxyDeferred: CompletableDeferred<Unit>? = null
+    private var cachedCertPem: String = ""
+    private var cachedKeyPem: String = ""
 
     fun initialize(context: Context, onRouteChanged: (() -> Unit)? = null) {
         if (!initialized.compareAndSet(false, true)) {
@@ -144,8 +158,9 @@ object EchGatewayManager {
             EchRoutingMode.SMART_AUTO
         }
 
-        // Zero-MITM GeckoView passthrough never terminates TLS locally; keep leafVerifier unset.
-        EchRoutingPolicy.leafVerifier = null
+        EchRoutingPolicy.leafVerifier = { der, host ->
+            NativeEchBridge.loaded && NativeEchBridge.nativeVerifyLeafDer(der, host)
+        }
         EchRoutingPolicy.onSelectMode = { nextMode ->
             onModeSelected(nextMode)
         }
@@ -153,7 +168,7 @@ object EchGatewayManager {
         connectivityManager = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
         seedInitialNetworkSnapshot()
 
-        // Ensure native passthrough gateway & Gecko proxy/TRR route are reconciled before GeckoSession init.
+        // Ensure native gateway & WebView ProxyController are reconciled synchronously before callbacks or WebView init.
         reconcileSync()
         initialReconcileDone.set(true)
         registerNetworkCallbacks()
@@ -225,6 +240,40 @@ object EchGatewayManager {
                 pending.await()
             }
         }
+    }
+
+    fun verifyWebViewSslError(error: SslError?, urlHost: String?): Boolean {
+        if (error == null || !NativeEchBridge.loaded) {
+            return false
+        }
+        val activeNow = EchRoutingPolicy.snapshot.active
+        val candidateHost = urlHost?.trim()?.takeIf { it.isNotEmpty() }
+            ?: error.url?.let { runCatching { Uri.parse(it).host }.getOrNull() }.orEmpty()
+        val mitmMatch = EchRoutingPolicy.shouldMitmHost(candidateHost)
+        val derBytes = extractDerBytes(error.certificate)
+        val verified = activeNow && mitmMatch && derBytes != null &&
+            EchRoutingPolicy.verifyGatewayLeaf(derBytes, candidateHost)
+        if (!verified) {
+            LinDoDiagnosticLogger.warn(
+                DiagnosticCategory.NETWORK,
+                "EchSslVerify",
+                "Rejected WebView SslError host=$candidateHost active=$activeNow mitm=$mitmMatch derLen=${derBytes?.size ?: -1} primaryErr=${error.primaryError} url=${LinDoDiagnosticLogger.sanitizeUrl(error.url.orEmpty())}"
+            )
+        }
+        return verified
+    }
+
+    private fun extractDerBytes(cert: SslCertificate?): ByteArray? {
+        if (cert == null) return null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            cert.x509Certificate?.let { x509 ->
+                runCatching { x509.encoded }.getOrNull()?.let { return it }
+            }
+        }
+        return runCatching {
+            val saved = SslCertificate.saveState(cert)
+            saved?.getByteArray("x509-certificate")
+        }.getOrNull()
     }
 
     private fun onModeSelected(nextMode: EchRoutingMode) {
@@ -615,9 +664,10 @@ object EchGatewayManager {
         val modeChanged = forceModeRefresh || (initDone && prevMode != null && prevMode != mode)
 
         if (shouldRun) {
+            val (certPem, keyPem) = ensureCaMaterial()
             val needStart = synchronized(stateLock) { activeGatewayPort <= 0 }
             if (needStart) {
-                val port = NativeEchBridge.nativeStartGeckoPassthroughGateway(physHandle, bypassVpn)
+                val port = NativeEchBridge.nativeStartGateway(certPem, keyPem, physHandle, bypassVpn)
                 if (port > 0) {
                     synchronized(stateLock) {
                         activeGatewayPort = port
@@ -626,11 +676,11 @@ object EchGatewayManager {
                         lastAppliedVpn = vpnNow
                     }
                     publishStatusFromNative()
-                    applyGeckoProxyAndTrr(port, bypassVpn = bypassVpn, notifyRouteChanged = initDone)
+                    applyWebViewProxyOverride(port, notifyRouteChanged = initDone)
                     LinDoDiagnosticLogger.info(
                         DiagnosticCategory.NETWORK,
                         "EchGateway",
-                        "Started Zero-MITM Gecko ECH passthrough on 127.0.0.1:$port (mode=${mode.prefValue}, vpn=$vpnNow, bypass=$bypassVpn, iface=${bestPhys?.ifaceName.orEmpty().ifBlank { "default" }})"
+                        "Started BoringSSL ECH gateway on 127.0.0.1:$port (mode=${mode.prefValue}, vpn=$vpnNow, bypass=$bypassVpn, iface=${bestPhys?.ifaceName.orEmpty().ifBlank { "default" }})"
                     )
                     scheduleDelayedStatusRefresh()
                 } else {
@@ -666,21 +716,16 @@ object EchGatewayManager {
                 publishStatusFromNative()
                 val portNow = synchronized(stateLock) { activeGatewayPort }
                 if (portNow > 0 && !proxyOverrideActive) {
-                    applyGeckoProxyAndTrr(portNow, bypassVpn = bypassVpn, notifyRouteChanged = initDone)
-                } else {
-                    if (bypassChanged || modeChanged) {
-                        GeckoRuntimeHost.configureTrrEch(enabled = true, trrOnly = bypassVpn)
-                    }
-                    if (initDone && (bypassChanged || modeChanged)) {
-                        dispatchRouteChangedWhenProxySettled()
-                    }
+                    applyWebViewProxyOverride(portNow, notifyRouteChanged = initDone)
+                } else if (initDone && (bypassChanged || modeChanged)) {
+                    dispatchRouteChangedWhenProxySettled()
                 }
                 if (needNetUpdate || modeChanged) {
                     if (modeChanged) {
                         LinDoDiagnosticLogger.info(
                             DiagnosticCategory.NETWORK,
                             "EchGateway",
-                            "Refreshed Zero-MITM Gecko ECH passthrough on 127.0.0.1:$portNow (mode=${mode.prefValue}, vpn=$vpnNow, bypass=$bypassVpn, iface=${bestPhys?.ifaceName.orEmpty().ifBlank { "default" }})"
+                            "Refreshed BoringSSL ECH gateway on 127.0.0.1:$portNow (mode=${mode.prefValue}, vpn=$vpnNow, bypass=$bypassVpn, iface=${bestPhys?.ifaceName.orEmpty().ifBlank { "default" }})"
                         )
                     }
                     scheduleDelayedStatusRefresh()
@@ -708,17 +753,16 @@ object EchGatewayManager {
                 LinDoDiagnosticLogger.info(
                     DiagnosticCategory.NETWORK,
                     "EchGateway",
-                    "Stopped Zero-MITM Gecko ECH passthrough (mode=${mode.prefValue}, vpn=$vpnNow)"
+                    "Stopped BoringSSL ECH gateway (mode=${mode.prefValue}, vpn=$vpnNow)"
                 )
             }
             if (proxyOverrideActive) {
                 publishStatusFromNative()
-                clearGeckoProxyAndTrr(
+                clearWebViewProxyOverride(
                     stopGatewayAfterClear = wasRunning,
                     notifyRouteChanged = initDone
                 )
             } else {
-                GeckoRuntimeHost.configureTrrEch(enabled = false)
                 if (wasRunning) {
                     NativeEchBridge.nativeStopGateway()
                 }
@@ -727,6 +771,53 @@ object EchGatewayManager {
                     dispatchRouteChangedWhenProxySettled()
                 }
             }
+        }
+    }
+
+    private fun ensureCaMaterial(): Pair<String, String> {
+        synchronized(stateLock) {
+            if (cachedCertPem.isNotBlank() && cachedKeyPem.isNotBlank()) {
+                return cachedCertPem to cachedKeyPem
+            }
+        }
+        val dir = File(appContext.filesDir, CA_DIR).apply { mkdirs() }
+        val certFile = File(dir, CA_CERT_FILE)
+        val keyFile = File(dir, CA_KEY_FILE)
+        if (certFile.isFile && keyFile.isFile) {
+            val existingCert = runCatching { certFile.readText(Charsets.UTF_8) }.getOrDefault("")
+            val existingKey = runCatching { keyFile.readText(Charsets.UTF_8) }.getOrDefault("")
+            if (existingCert.contains("BEGIN CERTIFICATE") && existingKey.contains("PRIVATE KEY")) {
+                synchronized(stateLock) {
+                    cachedCertPem = existingCert
+                    cachedKeyPem = existingKey
+                }
+                return existingCert to existingKey
+            }
+        }
+        val rawJson = NativeEchBridge.nativeGenerateCaJson()
+        val parsed = JSONObject(rawJson)
+        val certPem = parsed.getString("certPem")
+        val keyPem = parsed.getString("keyPem")
+        certFile.writeText(certPem, Charsets.UTF_8)
+        keyFile.writeText(keyPem, Charsets.UTF_8)
+        runCatching {
+            keyFile.setReadable(false, false)
+            keyFile.setReadable(true, true)
+            keyFile.setWritable(false, false)
+            keyFile.setWritable(true, true)
+        }
+        synchronized(stateLock) {
+            cachedCertPem = certPem
+            cachedKeyPem = keyPem
+        }
+        return certPem to keyPem
+    }
+
+    private fun runOnMainSyncOrPost(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            block()
+        } else {
+            mainHandler.post(block)
         }
     }
 
@@ -742,12 +833,13 @@ object EchGatewayManager {
         }
     }
 
-    private fun applyGeckoProxyAndTrr(
-        port: Int,
-        bypassVpn: Boolean,
-        notifyRouteChanged: Boolean = false
-    ) {
-        GeckoRuntimeHost.configureTrrEch(enabled = true, trrOnly = bypassVpn)
+    private fun applyWebViewProxyOverride(port: Int, notifyRouteChanged: Boolean = false) {
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+            if (notifyRouteChanged) {
+                dispatchRouteChangedWhenProxySettled()
+            }
+            return
+        }
         if (lastAppliedPort == port && proxyOverrideActive) {
             if (notifyRouteChanged) {
                 dispatchRouteChangedWhenProxySettled()
@@ -765,20 +857,50 @@ object EchGatewayManager {
         val prevDeferred = pendingProxyDeferred
         val deferred = CompletableDeferred<Unit>()
         pendingProxyDeferred = deferred
-        GeckoBridgeEngine.updateEchProxyRoute(enabled = true, port = port) {
-            deferred.complete(Unit)
-            prevDeferred?.complete(Unit)
-            if (pendingProxyDeferred === deferred && notifyRouteOnProxyComplete.getAndSet(false)) {
-                routeChangedListener?.invoke()
+        val executor = ContextCompat.getMainExecutor(appContext)
+        runOnMainSyncOrPost {
+            runCatching {
+                val cfg = ProxyConfig.Builder()
+                    .addProxyRule("http://127.0.0.1:$port")
+                    .addDirect()
+                    .build()
+                ProxyController.getInstance().setProxyOverride(cfg, executor) {
+                    deferred.complete(Unit)
+                    prevDeferred?.complete(Unit)
+                    if (pendingProxyDeferred === deferred && notifyRouteOnProxyComplete.getAndSet(false)) {
+                        routeChangedListener?.invoke()
+                    }
+                }
+            }.onFailure { err ->
+                proxyOverrideActive = false
+                deferred.complete(Unit)
+                prevDeferred?.complete(Unit)
+                LinDoDiagnosticLogger.warn(
+                    DiagnosticCategory.NETWORK,
+                    "EchGateway",
+                    "WebView ProxyController.setProxyOverride failed: ${err.message ?: err::class.java.simpleName}"
+                )
+                if (pendingProxyDeferred === deferred && notifyRouteOnProxyComplete.getAndSet(false)) {
+                    routeChangedListener?.invoke()
+                }
             }
         }
     }
 
-    private fun clearGeckoProxyAndTrr(
+    private fun clearWebViewProxyOverride(
         stopGatewayAfterClear: Boolean = false,
         notifyRouteChanged: Boolean = false
     ) {
-        GeckoRuntimeHost.configureTrrEch(enabled = false)
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+            if (stopGatewayAfterClear) {
+                NativeEchBridge.nativeStopGateway()
+                publishStatusFromNative()
+            }
+            if (notifyRouteChanged) {
+                dispatchRouteChangedWhenProxySettled()
+            }
+            return
+        }
         if (proxyOverrideActive) {
             routeStackFlipped.set(true)
         }
@@ -790,21 +912,40 @@ object EchGatewayManager {
         val prevDeferred = pendingProxyDeferred
         val deferred = CompletableDeferred<Unit>()
         pendingProxyDeferred = deferred
-        GeckoBridgeEngine.updateEchProxyRoute(enabled = false, port = 0) {
-            deferred.complete(Unit)
-            prevDeferred?.complete(Unit)
-            if (pendingProxyDeferred === deferred && notifyRouteOnProxyComplete.getAndSet(false)) {
-                routeChangedListener?.invoke()
-            }
-            if (stopGatewayAfterClear) {
-                mainHandler.postDelayed({
+        val executor = ContextCompat.getMainExecutor(appContext)
+        runOnMainSyncOrPost {
+            runCatching {
+                ProxyController.getInstance().clearProxyOverride(executor) {
+                    deferred.complete(Unit)
+                    prevDeferred?.complete(Unit)
+                    if (pendingProxyDeferred === deferred && notifyRouteOnProxyComplete.getAndSet(false)) {
+                        routeChangedListener?.invoke()
+                    }
+                    if (stopGatewayAfterClear) {
+                        mainHandler.postDelayed({
+                            reconcileExecutor.execute {
+                                if (synchronized(stateLock) { activeGatewayPort == 0 }) {
+                                    NativeEchBridge.nativeStopGateway()
+                                    publishStatusFromNative()
+                                }
+                            }
+                        }, 350L)
+                    }
+                }
+            }.onFailure {
+                deferred.complete(Unit)
+                prevDeferred?.complete(Unit)
+                if (pendingProxyDeferred === deferred && notifyRouteOnProxyComplete.getAndSet(false)) {
+                    routeChangedListener?.invoke()
+                }
+                if (stopGatewayAfterClear) {
                     reconcileExecutor.execute {
                         if (synchronized(stateLock) { activeGatewayPort == 0 }) {
                             NativeEchBridge.nativeStopGateway()
                             publishStatusFromNative()
                         }
                     }
-                }, 350L)
+                }
             }
         }
     }

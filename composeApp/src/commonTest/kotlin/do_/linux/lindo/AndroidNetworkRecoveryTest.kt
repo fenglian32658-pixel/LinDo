@@ -430,27 +430,127 @@ class AndroidNetworkRecoveryTest {
         }
     }
 
-    @Test fun verificationScrimDismissIgnoresAccidentalEarlyTapsUnder600ms() {
-        assertFalse(do_.linux.lindo.ui.shouldAllowVerificationScrimDismiss(0L))
-        assertFalse(do_.linux.lindo.ui.shouldAllowVerificationScrimDismiss(499L))
-        assertFalse(do_.linux.lindo.ui.shouldAllowVerificationScrimDismiss(599L))
-        assertTrue(do_.linux.lindo.ui.shouldAllowVerificationScrimDismiss(600L))
-        assertTrue(do_.linux.lindo.ui.shouldAllowVerificationScrimDismiss(1_200L))
+    @Test fun cloudflareCookieSnapshotSummarizesTrackedCookiesWithoutLeakingSecrets() {
+        val snapshot = AndroidVerificationEnginePolicy.inspectCloudflareCookieSnapshot(
+            rawCookieHeader = "_t=super_secret_t; _forum_session=super_secret_fs; cf_clearance=secret_cf_1; __cf_bm=secret_bm_1; _cfuvid=secret_uv_1; cf_chl_rc_ni=secret_chl_1",
+            rawCookieInfos = listOf(
+                "cf_clearance=secret_cf_1; Domain=.linux.do; Path=/; Secure; HttpOnly; SameSite=None; Partitioned",
+                "__cf_bm=secret_bm_1; Domain=.linux.do; Path=/; Secure; HttpOnly; SameSite=None",
+                "_cfuvid=secret_uv_1; Domain=.linux.do; Path=/; Secure; HttpOnly; SameSite=None",
+                "cf_chl_rc_ni=secret_chl_1; Domain=linux.do; Path=/; Secure"
+            )
+        )
+        assertEquals(1, snapshot.clearanceCount)
+        assertEquals(1, snapshot.bmCount)
+        assertEquals(1, snapshot.cfuvidCount)
+        assertEquals(1, snapshot.chlCount)
+        assertNotNull(snapshot.clearanceTag)
+        assertTrue(snapshot.clearanceTag!!.startsWith("cf#"))
+        assertTrue("part=true" in snapshot.diagnosticSummary)
+        assertTrue("cf=1[" in snapshot.diagnosticSummary)
+        assertTrue("bm=1[" in snapshot.diagnosticSummary)
+        assertTrue("cfuvid=1[" in snapshot.diagnosticSummary)
+        assertTrue("chl=1[" in snapshot.diagnosticSummary)
+        for (secret in listOf("super_secret_t", "super_secret_fs", "secret_cf_1", "secret_bm_1", "secret_uv_1", "secret_chl_1")) {
+            assertFalse(secret in snapshot.diagnosticSummary, "Diagnostic summary must never leak raw secret: $secret")
+        }
+
+        // Header-only fallback when CookieManagerCompat.getCookieInfo is unavailable
+        val fallback = AndroidVerificationEnginePolicy.inspectCloudflareCookieSnapshot(
+            rawCookieHeader = "_t=secret_t; cf_clearance=fallback_cf_val",
+            rawCookieInfos = emptyList()
+        )
+        assertEquals(1, fallback.clearanceCount)
+        assertEquals(0, fallback.bmCount)
+        assertNotNull(fallback.clearanceTag)
+        assertFalse("fallback_cf_val" in fallback.diagnosticSummary)
     }
 
-    @Test fun verificationEpochGateClearsLateEpoch1PendingErrorOnSubsequent200Ok() {
-        val gate = AndroidVerificationEnginePolicy.VerificationEpochGate()
-        val e1 = gate.onPageStarted("https://linux.do/")
-        gate.onMainFrameFinished(e1)
-        // Late 403 challenge event from epoch 1 arrives after onPageStop(e1) -> buffered as pendingError.
-        gate.onMainFrameHttpError("https://linux.do/", statusCode = 403, challenged = true)
-        // Subsequent clean 200 OK header event arrives before epoch 2 onPageStarted -> clears stale pendingError.
-        gate.onMainFrameHttpError("https://linux.do/", statusCode = 200, challenged = false)
-        val e2 = gate.onPageStarted("https://linux.do/")
-        gate.onMainFrameCommitted(e2)
-        assertFalse(gate.isEpochFailed(e2))
-        assertFalse(gate.isEpochChallenged(e2))
-        assertTrue(gate.shouldEvaluateCommittedForum(e2))
-        assertTrue(gate.canCompleteVerification(e2, isForumDocument = true, isChallengeDocument = false))
+    @Test fun clearanceRejectionTrackerTriggersSingleAutoResetThenCircuitBreaks() {
+        val tracker = AndroidVerificationEnginePolicy.ClearanceRejectionTracker()
+        tracker.seedInitialClearance("cf#pre_existing")
+
+        // 1. Pre-existing unchanged ticket or absent ticket must NOT increment rejection counter.
+        val sameAsSeed = tracker.onChallengedMainFrame("cf#pre_existing", inAutoResetCooldown = false)
+        assertFalse(sameAsSeed.rejectedFreshTicket)
+        assertEquals(0, sameAsSeed.freshRejectionsInPhase)
+        assertEquals(AndroidVerificationEnginePolicy.ClearanceRejectionAction.NONE, sameAsSeed.action)
+
+        val absent = tracker.onChallengedMainFrame(null, inAutoResetCooldown = false)
+        assertFalse(absent.rejectedFreshTicket)
+        assertEquals(0, absent.freshRejectionsInPhase)
+        assertEquals(AndroidVerificationEnginePolicy.ClearanceRejectionAction.NONE, absent.action)
+
+        // 2. First newly minted cf_clearance rejected -> count = 1, no action yet.
+        val r1 = tracker.onChallengedMainFrame("cf#fresh_1", inAutoResetCooldown = false)
+        assertTrue(r1.rejectedFreshTicket)
+        assertEquals(1, r1.freshRejectionsInPhase)
+        assertEquals(AndroidVerificationEnginePolicy.ClearanceRejectionAction.NONE, r1.action)
+
+        // Duplicate observation of the same ticket (e.g. manual reload without new Turnstile solve) must NOT increment.
+        val r1Dup = tracker.onChallengedMainFrame("cf#fresh_1", inAutoResetCooldown = false)
+        assertFalse(r1Dup.rejectedFreshTicket)
+        assertEquals(1, r1Dup.freshRejectionsInPhase)
+        assertEquals(AndroidVerificationEnginePolicy.ClearanceRejectionAction.NONE, r1Dup.action)
+
+        // 3. Second newly minted cf_clearance rejected -> AUTO_RESET_IN_PLACE (once) & phase counter resets.
+        val r2 = tracker.onChallengedMainFrame("cf#fresh_2", inAutoResetCooldown = false)
+        assertTrue(r2.rejectedFreshTicket)
+        assertEquals(0, r2.freshRejectionsInPhase)
+        assertTrue(r2.resetAlreadyPerformed)
+        assertEquals(AndroidVerificationEnginePolicy.ClearanceRejectionAction.AUTO_RESET_IN_PLACE, r2.action)
+        assertFalse(tracker.isCircuitBroken())
+
+        // 4. After reset, 1st fresh rejection -> NONE; 2nd fresh rejection -> CIRCUIT_BREAK.
+        val post1 = tracker.onChallengedMainFrame("cf#post_1", inAutoResetCooldown = true)
+        assertTrue(post1.rejectedFreshTicket)
+        assertEquals(1, post1.freshRejectionsInPhase)
+        assertEquals(AndroidVerificationEnginePolicy.ClearanceRejectionAction.NONE, post1.action)
+
+        val post2 = tracker.onChallengedMainFrame("cf#post_2", inAutoResetCooldown = true)
+        assertTrue(post2.rejectedFreshTicket)
+        assertEquals(2, post2.freshRejectionsInPhase)
+        assertEquals(AndroidVerificationEnginePolicy.ClearanceRejectionAction.CIRCUIT_BREAK, post2.action)
+        assertTrue(tracker.isCircuitBroken())
+
+        // Sticky while circuit-broken.
+        val sticky = tracker.onChallengedMainFrame("cf#post_3", inAutoResetCooldown = true)
+        assertEquals(AndroidVerificationEnginePolicy.ClearanceRejectionAction.CIRCUIT_BREAK, sticky.action)
+
+        // Reaching forum resets circuit break & phase counter.
+        tracker.onForumReached()
+        assertFalse(tracker.isCircuitBroken())
+        val afterForum = tracker.onChallengedMainFrame("cf#later_1", inAutoResetCooldown = false)
+        assertEquals(1, afterForum.freshRejectionsInPhase)
+        assertEquals(AndroidVerificationEnginePolicy.ClearanceRejectionAction.NONE, afterForum.action)
+    }
+
+    @Test fun clearanceRejectionTrackerHonorsCrossModalCooldownAndManualReload() {
+        AndroidVerificationEnginePolicy.resetAutoResetCooldownForTest()
+        try {
+            val t0 = 1_000_000L
+            assertFalse(AndroidVerificationEnginePolicy.isInAutoResetCooldown(t0))
+            AndroidVerificationEnginePolicy.recordAutoReset(t0)
+            assertTrue(AndroidVerificationEnginePolicy.isInAutoResetCooldown(t0 + 60_000L))
+            assertFalse(
+                AndroidVerificationEnginePolicy.isInAutoResetCooldown(
+                    t0 + AndroidVerificationEnginePolicy.AUTO_RESET_COOLDOWN_MS
+                )
+            )
+
+            // Reopened modal within 10-minute cooldown skips auto-reset and circuit-breaks after 2 fresh rejections.
+            val reopened = AndroidVerificationEnginePolicy.ClearanceRejectionTracker()
+            val c1 = reopened.onChallengedMainFrame("cf#reopen_1", inAutoResetCooldown = true)
+            assertEquals(AndroidVerificationEnginePolicy.ClearanceRejectionAction.NONE, c1.action)
+            val c2 = reopened.onChallengedMainFrame("cf#reopen_2", inAutoResetCooldown = true)
+            assertEquals(AndroidVerificationEnginePolicy.ClearanceRejectionAction.CIRCUIT_BREAK, c2.action)
+            assertTrue(reopened.isCircuitBroken())
+
+            // Manual reload clears circuit break for user retry.
+            reopened.onManualReload()
+            assertFalse(reopened.isCircuitBroken())
+        } finally {
+            AndroidVerificationEnginePolicy.resetAutoResetCooldownForTest()
+        }
     }
 }

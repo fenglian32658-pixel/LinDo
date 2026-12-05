@@ -762,6 +762,278 @@ internal object AndroidVerificationEnginePolicy {
                 isForumDocument &&
                 !isChallengeDocument
     }
+
+    const val AUTO_RESET_COOLDOWN_MS: Long = 10L * 60_000L
+
+    @Volatile
+    private var lastAutoResetAtMs: Long = 0L
+
+    fun recordAutoReset(nowMs: Long = System.currentTimeMillis()) {
+        lastAutoResetAtMs = nowMs
+    }
+
+    fun isInAutoResetCooldown(nowMs: Long = System.currentTimeMillis()): Boolean {
+        val last = lastAutoResetAtMs
+        return last > 0L && nowMs >= last && (nowMs - last) < AUTO_RESET_COOLDOWN_MS
+    }
+
+    fun resetAutoResetCooldownForTest() {
+        lastAutoResetAtMs = 0L
+    }
+
+    data class CloudflareCookieEntrySummary(
+        val name: String,
+        val valueTag: String,
+        val domain: String,
+        val path: String,
+        val sameSite: String,
+        val partitioned: Boolean
+    )
+
+    data class CloudflareCookieSnapshot(
+        val clearanceTag: String?,
+        val clearanceCount: Int,
+        val bmCount: Int,
+        val cfuvidCount: Int,
+        val chlCount: Int,
+        val entries: List<CloudflareCookieEntrySummary>,
+        val diagnosticSummary: String
+    )
+
+    private fun isTrackedCloudflareCookie(name: String): Boolean =
+        name == "cf_clearance" || name == "__cf_bm" || name == "_cfuvid" || name.startsWith("cf_chl_")
+
+    private fun cookieTagPrefix(name: String): String = when {
+        name == "cf_clearance" -> "cf"
+        name == "__cf_bm" -> "bm"
+        name == "_cfuvid" -> "uv"
+        name.startsWith("cf_chl_") -> "chl"
+        else -> "ck"
+    }
+
+    /**
+     * Builds a secret-free diagnostic summary of Cloudflare-related cookies (`cf_clearance`, `__cf_bm`,
+     * `_cfuvid`, `cf_chl_*`) combining Chromium `CookieManager.getCookie` and `CookieManagerCompat.getCookieInfo`.
+     * Raw cookie values are NEVER included in the output — only hashed tags and cookie attributes.
+     */
+    fun inspectCloudflareCookieSnapshot(
+        rawCookieHeader: String?,
+        rawCookieInfos: List<String>,
+        secretTag: (prefix: String, rawSecret: String?) -> String = LinDoDiagnosticLogger::secretTag
+    ): CloudflareCookieSnapshot {
+        val headerByName = LinkedHashMap<String, MutableList<String>>()
+        rawCookieHeader.orEmpty().split(';').forEach { segment ->
+            val trimmed = segment.trim()
+            val eq = trimmed.indexOf('=')
+            if (eq > 0) {
+                val name = trimmed.substring(0, eq).trim()
+                val value = trimmed.substring(eq + 1).trim()
+                if (value.isNotEmpty() && isTrackedCloudflareCookie(name)) {
+                    headerByName.getOrPut(name) { mutableListOf() }.add(value)
+                }
+            }
+        }
+
+        val entries = mutableListOf<CloudflareCookieEntrySummary>()
+        val infoNamesSeen = HashSet<String>()
+        for (raw in rawCookieInfos) {
+            val pair = raw.substringBefore(';')
+            val eq = pair.indexOf('=')
+            if (eq <= 0) continue
+            val name = pair.substring(0, eq).trim()
+            val value = pair.substring(eq + 1).trim()
+            if (value.isEmpty() || !isTrackedCloudflareCookie(name)) continue
+            infoNamesSeen += name
+            val attrs = raw.substringAfter(';', "")
+                .split(';')
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+            val domain = attrs.firstOrNull { it.substringBefore('=').trim().equals("domain", ignoreCase = true) }
+                ?.substringAfter('=', "")?.trim().orEmpty().ifEmpty { "host-only" }
+            val path = attrs.firstOrNull { it.substringBefore('=').trim().equals("path", ignoreCase = true) }
+                ?.substringAfter('=', "")?.trim().orEmpty().ifEmpty { "/" }
+            val sameSite = attrs.firstOrNull { it.substringBefore('=').trim().equals("samesite", ignoreCase = true) }
+                ?.substringAfter('=', "")?.trim().orEmpty().ifEmpty { "unspecified" }
+            val partitioned = attrs.any { it.equals("partitioned", ignoreCase = true) }
+            entries += CloudflareCookieEntrySummary(
+                name = name,
+                valueTag = secretTag(cookieTagPrefix(name), value),
+                domain = domain,
+                path = path,
+                sameSite = sameSite,
+                partitioned = partitioned
+            )
+        }
+        // Fallback for any tracked cookie present in header when getCookieInfo is unsupported or omits it.
+        for ((name, values) in headerByName) {
+            if (name !in infoNamesSeen) {
+                for (value in values) {
+                    entries += CloudflareCookieEntrySummary(
+                        name = name,
+                        valueTag = secretTag(cookieTagPrefix(name), value),
+                        domain = "unknown",
+                        path = "unknown",
+                        sameSite = "unknown",
+                        partitioned = false
+                    )
+                }
+            }
+        }
+
+        val cfEntries = entries.filter { it.name == "cf_clearance" }
+        val bmEntries = entries.filter { it.name == "__cf_bm" }
+        val cfuvidEntries = entries.filter { it.name == "_cfuvid" }
+        val chlEntries = entries.filter { it.name.startsWith("cf_chl_") }
+
+        val cfHeaderVals = headerByName["cf_clearance"].orEmpty()
+        val clearanceCount = maxOf(cfHeaderVals.size, cfEntries.size)
+        val bmCount = maxOf(headerByName["__cf_bm"]?.size ?: 0, bmEntries.size)
+        val cfuvidCount = maxOf(headerByName["_cfuvid"]?.size ?: 0, cfuvidEntries.size)
+        val chlCount = maxOf(
+            headerByName.entries.filter { it.key.startsWith("cf_chl_") }.sumOf { it.value.size },
+            chlEntries.size
+        )
+
+        val winningClearanceTag = cfHeaderVals.lastOrNull()?.let { secretTag("cf", it) }
+            ?: cfEntries.lastOrNull()?.valueTag
+
+        fun formatGroup(label: String, count: Int, groupEntries: List<CloudflareCookieEntrySummary>): String {
+            if (count == 0) return "$label=0"
+            val details = groupEntries.joinToString("|") { e ->
+                val namePart = if (label == "chl") "${e.name}:" else ""
+                "$namePart${e.valueTag}(d=${e.domain};p=${e.path};ss=${e.sameSite};part=${e.partitioned})"
+            }
+            return "$label=$count[$details]"
+        }
+
+        val summary = listOf(
+            formatGroup("cf", clearanceCount, cfEntries),
+            formatGroup("bm", bmCount, bmEntries),
+            formatGroup("cfuvid", cfuvidCount, cfuvidEntries),
+            formatGroup("chl", chlCount, chlEntries)
+        ).joinToString(" ")
+
+        return CloudflareCookieSnapshot(
+            clearanceTag = winningClearanceTag,
+            clearanceCount = clearanceCount,
+            bmCount = bmCount,
+            cfuvidCount = cfuvidCount,
+            chlCount = chlCount,
+            entries = entries,
+            diagnosticSummary = summary
+        )
+    }
+
+    enum class ClearanceRejectionAction {
+        NONE,
+        AUTO_RESET_IN_PLACE,
+        CIRCUIT_BREAK
+    }
+
+    data class ClearanceRejectionOutcome(
+        val action: ClearanceRejectionAction,
+        val rejectedFreshTicket: Boolean,
+        val freshRejectionsInPhase: Int,
+        val resetAlreadyPerformed: Boolean,
+        val observedClearanceTag: String?
+    )
+
+    /**
+     * Tracks newly minted `cf_clearance` cookies that are immediately rejected by subsequent challenged
+     * main-frame responses inside the visible verification modal:
+     * - 2 newly minted ticket rejections -> trigger a single Level-1 in-place browser environment reset
+     *   (unless an auto-reset already ran within the 10-minute cross-modal cooldown window, in which case
+     *   circuit-break directly).
+     * - 2 more newly minted ticket rejections after reset -> circuit-break and stop infinite reloading.
+     * - Identical or absent tickets do NOT increment the counter; reaching the forum resets all state.
+     */
+    class ClearanceRejectionTracker(
+        private val rejectionsBeforeAction: Int = 2
+    ) {
+        private var lastObservedClearanceTag: String? = null
+        private var freshRejectionsInPhase: Int = 0
+        private var resetAttemptedInModal: Boolean = false
+        private var circuitBroken: Boolean = false
+
+        @Synchronized
+        fun seedInitialClearance(tag: String?) {
+            lastObservedClearanceTag = tag?.takeIf { it.isNotBlank() && it != "none" }
+        }
+
+        @Synchronized
+        fun onChallengedMainFrame(
+            observedClearanceTag: String?,
+            inAutoResetCooldown: Boolean
+        ): ClearanceRejectionOutcome {
+            val cleanTag = observedClearanceTag?.takeIf { it.isNotBlank() && it != "none" }
+            if (circuitBroken) {
+                return ClearanceRejectionOutcome(
+                    action = ClearanceRejectionAction.CIRCUIT_BREAK,
+                    rejectedFreshTicket = false,
+                    freshRejectionsInPhase = freshRejectionsInPhase,
+                    resetAlreadyPerformed = resetAttemptedInModal || inAutoResetCooldown,
+                    observedClearanceTag = cleanTag
+                )
+            }
+            if (cleanTag == null) {
+                lastObservedClearanceTag = null
+                return ClearanceRejectionOutcome(
+                    action = ClearanceRejectionAction.NONE,
+                    rejectedFreshTicket = false,
+                    freshRejectionsInPhase = freshRejectionsInPhase,
+                    resetAlreadyPerformed = resetAttemptedInModal || inAutoResetCooldown,
+                    observedClearanceTag = null
+                )
+            }
+            if (cleanTag == lastObservedClearanceTag) {
+                return ClearanceRejectionOutcome(
+                    action = ClearanceRejectionAction.NONE,
+                    rejectedFreshTicket = false,
+                    freshRejectionsInPhase = freshRejectionsInPhase,
+                    resetAlreadyPerformed = resetAttemptedInModal || inAutoResetCooldown,
+                    observedClearanceTag = cleanTag
+                )
+            }
+            lastObservedClearanceTag = cleanTag
+            freshRejectionsInPhase += 1
+            val action = if (freshRejectionsInPhase >= rejectionsBeforeAction) {
+                if (!resetAttemptedInModal && !inAutoResetCooldown) {
+                    resetAttemptedInModal = true
+                    freshRejectionsInPhase = 0
+                    lastObservedClearanceTag = null
+                    ClearanceRejectionAction.AUTO_RESET_IN_PLACE
+                } else {
+                    circuitBroken = true
+                    ClearanceRejectionAction.CIRCUIT_BREAK
+                }
+            } else {
+                ClearanceRejectionAction.NONE
+            }
+            return ClearanceRejectionOutcome(
+                action = action,
+                rejectedFreshTicket = true,
+                freshRejectionsInPhase = freshRejectionsInPhase,
+                resetAlreadyPerformed = resetAttemptedInModal || inAutoResetCooldown,
+                observedClearanceTag = cleanTag
+            )
+        }
+
+        @Synchronized
+        fun onForumReached() {
+            lastObservedClearanceTag = null
+            freshRejectionsInPhase = 0
+            circuitBroken = false
+        }
+
+        @Synchronized
+        fun onManualReload() {
+            circuitBroken = false
+            freshRejectionsInPhase = 0
+        }
+
+        @Synchronized
+        fun isCircuitBroken(): Boolean = circuitBroken
+    }
 }
 
 /**

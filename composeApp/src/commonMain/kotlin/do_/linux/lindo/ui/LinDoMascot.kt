@@ -428,7 +428,9 @@ fun LinDoStatePanel(
     showActionIcon: Boolean = true,
     emphasizeAction: Boolean = false,
     isChallenge429: Boolean = false,
-    onVerify: (() -> Unit)? = null
+    onVerify: (() -> Unit)? = null,
+    secondaryActionLabel: String? = null,
+    onSecondaryAction: (() -> Unit)? = null
 ) {
     if (state in setOf(LinDoMascotState.Loading, LinDoMascotState.Refreshing) && onRetry == null) {
         LinDoLoadingIndicator(
@@ -500,6 +502,9 @@ fun LinDoStatePanel(
         showActionIcon && !isPermissionOrAuth && !isSiteVerify -> LinDoIcons.Refresh
         else -> null
     }
+    val effectiveSecondaryLabel = if (offerDualVerifyAndRetry && onRetry != null) actionLabel else secondaryActionLabel
+    val effectiveSecondaryIcon = if (offerDualVerifyAndRetry && onRetry != null && showActionIcon) LinDoIcons.Refresh else null
+    val effectiveSecondaryAction = if (offerDualVerifyAndRetry && onRetry != null) onRetry else onSecondaryAction
     LinDoStatusNotice(
         message = displayMessage,
         icon = resolvedIcon,
@@ -508,10 +513,10 @@ fun LinDoStatePanel(
         actionIcon = resolvedActionIcon,
         emphasizeAction = emphasizeAction || isPermissionOrAuth || isSiteVerify || offerDualVerifyAndRetry,
         onAction = resolvedAction,
-        secondaryActionLabel = if (offerDualVerifyAndRetry && onRetry != null) actionLabel else null,
-        secondaryActionIcon = if (offerDualVerifyAndRetry && onRetry != null && showActionIcon) LinDoIcons.Refresh else null,
+        secondaryActionLabel = effectiveSecondaryLabel,
+        secondaryActionIcon = effectiveSecondaryIcon,
         emphasizeSecondaryAction = false,
-        onSecondaryAction = if (offerDualVerifyAndRetry) onRetry else null,
+        onSecondaryAction = effectiveSecondaryAction,
         modifier = modifier
     )
 }

@@ -12,10 +12,6 @@ import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = "do_.linux.lindo"
-IN_APP_WEB_VIEW_CLASSES = (
-    "org.mozilla.geckoview.GeckoView",
-    "android.webkit.WebView",
-)
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--device", default="emulator-5554")
 parser.add_argument("--output", type=Path, default=ROOT / "build/ui-smoke")
@@ -199,30 +195,25 @@ def animation_switch():
     return {"moving_frames_in_1_4s": moving, "disabled_frames_in_1_4s": still}
 
 
-def find_in_app_web_views(root):
-    return [node for node in root.iter("node") if node.get("class") in IN_APP_WEB_VIEW_CLASSES]
-
-
 def fullscreen_web():
     start("web")
     deadline = time.monotonic() + 20
-    views = []
     while time.monotonic() < deadline:
         root = tree()
-        views = find_in_app_web_views(root)
+        views = [node for node in root.iter("node") if node.get("class") == "android.webkit.WebView"]
         if views:
             break
         time.sleep(0.5)
-    assert views, "No in-app GeckoView/WebView found"
+    assert views, "No native WebView"
     rect = bounds(views[0])
     width, height = map(int, re.findall(r"(\d+)x(\d+)", adb("shell", "wm", "size"))[-1])
-    assert rect[2] - rect[0] >= width * 0.98, "In-app browser view is wrapped in horizontal padding"
-    assert rect[3] - rect[1] >= height * 0.88, "Custom header or transition reduces in-app browser viewport"
+    assert rect[2] - rect[0] >= width * 0.98, "WebView is wrapped in horizontal padding"
+    assert rect[3] - rect[1] >= height * 0.88, "Custom header or transition reduces WebView viewport"
     assert not any("登录成功后自动同步 Connect" in node.get("text", "") for node in root.iter("node"))
     screen("webview-fullscreen")
     adb("shell", "input", "keyevent", "KEYCODE_BACK")
     wait_for("首页")
-    return {"webview_class": views[0].get("class"), "webview_bounds": rect, "screen": [width, height]}
+    return {"webview_bounds": rect, "screen": [width, height]}
 
 
 def web_lifecycle():
@@ -282,7 +273,7 @@ def renderer_recovery():
     assert process_before, "Application process was not running before the renderer crash"
     start("web_crash", cold=False)
     wait_for("网页已停止运行", timeout=22)
-    assert process_before == adb("shell", "pidof", PACKAGE).strip(), "In-app browser content process death killed the application process"
+    assert process_before == adb("shell", "pidof", PACKAGE).strip(), "WebView renderer death killed the application process"
     screen("renderer-recovery")
     adb("shell", "input", "keyevent", "KEYCODE_BACK")
     wait_for("首页")
@@ -331,11 +322,11 @@ def rich_link_navigation():
     tap("链接点击测试")
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
-        if find_in_app_web_views(tree()):
+        if any(n.get("class") == "android.webkit.WebView" for n in tree().iter("node")):
             break
         time.sleep(.5)
     else:
-        raise AssertionError("Rich link did not open the in-app GeckoView/WebView")
+        raise AssertionError("Rich link did not open the in-app WebView")
     screen("rich-link-webview")
     for _ in range(3):
         adb("shell", "input", "keyevent", "KEYCODE_BACK")

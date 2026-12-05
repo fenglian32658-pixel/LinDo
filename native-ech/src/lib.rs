@@ -30,7 +30,6 @@ struct GatewayState {
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 static GATEWAY: OnceLock<Mutex<Option<GatewayState>>> = OnceLock::new();
 static LAST_ERROR: OnceLock<Mutex<String>> = OnceLock::new();
-static EPHEMERAL_PASSTHROUGH_CA: OnceLock<Arc<CaAuthority>> = OnceLock::new();
 
 fn runtime() -> Result<&'static Runtime, String> {
     if let Some(rt) = RUNTIME.get() {
@@ -126,57 +125,6 @@ pub fn start_gateway(
     )
 }
 
-fn ephemeral_passthrough_ca() -> Result<Arc<CaAuthority>, String> {
-    if let Some(ca) = EPHEMERAL_PASSTHROUGH_CA.get() {
-        return Ok(Arc::clone(ca));
-    }
-    let (cert_pem, key_pem) = ca::generate_root_ca_pem()?;
-    let ca = CaAuthority::from_pem(&cert_pem, &key_pem)?;
-    let _ = EPHEMERAL_PASSTHROUGH_CA.set(Arc::clone(&ca));
-    Ok(EPHEMERAL_PASSTHROUGH_CA
-        .get()
-        .map(Arc::clone)
-        .unwrap_or(ca))
-}
-
-/// Starts the gateway in Zero-MITM `GeckoTcpPassthrough` mode (no local TLS termination or CA required).
-pub fn start_gecko_passthrough_gateway(net_handle: u64, bypass_vpn: bool) -> Result<u16, String> {
-    let rt = runtime()?;
-    let ca = ephemeral_passthrough_ca()?;
-    let doh = DohResolver::new()?;
-    let upstream = UpstreamPool::new(Arc::clone(&doh))?;
-
-    let mut guard = gateway_lock().lock();
-    let server = GatewayServer::start_on_runtime(
-        rt.handle(),
-        Arc::clone(&ca),
-        Arc::clone(&doh),
-        Arc::clone(&upstream),
-    )?;
-    server.set_route_mode(proxy::GatewayRouteMode::GeckoTcpPassthrough);
-    net_bind::update_network(net_handle, bypass_vpn);
-    if let Some(mut old) = guard.take() {
-        old.server.stop();
-    }
-    let port = server.listen_port;
-
-    let doh_warm = Arc::clone(&doh);
-    rt.spawn(async move {
-        let _ = doh_warm.get_ech_and_sticky_ip().await;
-    });
-
-    *guard = Some(GatewayState {
-        server,
-        ca,
-        doh,
-        upstream,
-        bypass_vpn,
-        net_handle,
-    });
-    set_last_error("");
-    Ok(port)
-}
-
 pub fn start_gateway_with_mode(
     cert_pem: &str,
     key_pem: &str,
@@ -203,8 +151,8 @@ pub fn start_gateway_with_mode(
     }
     let port = server.listen_port;
 
-    // Warm up DoH ECH + sticky Cloudflare IP asynchronously when starting in ECH-direct or Gecko passthrough mode.
-    if initial_mode.uses_ech_direct_doh() {
+    // Warm up DoH ECH + sticky Cloudflare IP asynchronously ONLY when starting in `EchDirect` mode.
+    if initial_mode == proxy::GatewayRouteMode::EchDirect {
         let doh_warm = Arc::clone(&doh);
         rt.spawn(async move {
             let _ = doh_warm.get_ech_and_sticky_ip().await;
@@ -237,7 +185,7 @@ pub fn update_network(net_handle: u64, bypass_vpn: bool) {
             state.net_handle = net_handle;
             state.bypass_vpn = bypass_vpn;
             state.upstream.clear_h2_pool();
-            if changed && state.server.route_mode().uses_ech_direct_doh() {
+            if changed && state.server.route_mode() == proxy::GatewayRouteMode::EchDirect {
                 Some(Arc::clone(&state.doh))
             } else {
                 None
@@ -265,7 +213,7 @@ pub fn notify_network_changed() {
             (
                 g.net_handle,
                 g.bypass_vpn,
-                g.server.route_mode().uses_ech_direct_doh(),
+                g.server.route_mode() == proxy::GatewayRouteMode::EchDirect,
                 Arc::clone(&g.doh),
                 Arc::clone(&g.upstream),
             )
@@ -308,7 +256,7 @@ pub fn set_gateway_route_mode(mode: proxy::GatewayRouteMode) {
         let guard = gateway_lock().lock();
         if let Some(ref state) = *guard {
             if state.server.route_mode() != mode {
-                let warm_doh = if mode.uses_ech_direct_doh() {
+                let warm_doh = if mode == proxy::GatewayRouteMode::EchDirect {
                     Some(Arc::clone(&state.doh))
                 } else {
                     None
@@ -381,7 +329,7 @@ pub fn rotate_sticky_ip() {
             (
                 g.net_handle,
                 g.bypass_vpn,
-                g.server.route_mode().uses_ech_direct_doh(),
+                g.server.route_mode() == proxy::GatewayRouteMode::EchDirect,
                 Arc::clone(&g.doh),
                 Arc::clone(&g.upstream),
             )
@@ -411,7 +359,7 @@ pub fn get_status_json() -> String {
     let snap_meta = gateway_lock().lock().as_ref().map(|g| {
         (
             g.server.listen_port,
-            g.server.route_mode().uses_ech_direct_doh(),
+            g.server.route_mode() == proxy::GatewayRouteMode::EchDirect,
             Arc::clone(&g.doh),
             g.bypass_vpn,
             g.net_handle,
@@ -499,24 +447,6 @@ pub extern "system" fn Java_do_1_linux_lindo_ech_NativeEchBridge_nativeStartGate
     let handle_u64 = net_handle as u64;
     let bypass = bypass_vpn == JNI_TRUE;
     match start_gateway(&cert, &key, handle_u64, bypass) {
-        Ok(port) => port as jint,
-        Err(err) => {
-            set_last_error(err);
-            -1
-        }
-    }
-}
-
-#[no_mangle]
-pub extern "system" fn Java_do_1_linux_lindo_ech_NativeEchBridge_nativeStartGeckoPassthroughGateway<'local>(
-    _env: JNIEnv<'local>,
-    _cls: JClass<'local>,
-    net_handle: jlong,
-    bypass_vpn: jboolean,
-) -> jint {
-    let handle_u64 = net_handle as u64;
-    let bypass = bypass_vpn == JNI_TRUE;
-    match start_gecko_passthrough_gateway(handle_u64, bypass) {
         Ok(port) => port as jint,
         Err(err) => {
             set_last_error(err);
@@ -2606,65 +2536,5 @@ mod tests {
         assert_eq!(send_one(&mut h2_sender, "/s3").await, "route=system-bridge");
 
         server.stop();
-    }
-
-    #[tokio::test]
-    async fn test_gecko_tcp_passthrough_mode_zero_mitm_and_status() {
-        let _serial = global_test_lock().lock().await;
-        assert!(!proxy::GatewayRouteMode::GeckoTcpPassthrough.uses_local_tls_mitm());
-        assert!(proxy::GatewayRouteMode::GeckoTcpPassthrough.uses_ech_direct_doh());
-        assert!(proxy::is_cloudflare_trr_host("mozilla.cloudflare-dns.com"));
-        assert!(proxy::is_cloudflare_trr_host("CLOUDFLARE-DNS.COM."));
-        assert!(!proxy::is_cloudflare_trr_host("linux.do"));
-
-        let port = start_gecko_passthrough_gateway(0, false).unwrap();
-        assert!(port > 0);
-        assert_eq!(
-            current_gateway_route_mode(),
-            Some(proxy::GatewayRouteMode::GeckoTcpPassthrough)
-        );
-        // Zero-MITM mode must refuse local leaf verification.
-        assert!(!verify_leaf_der(b"dummy-der", "linux.do"));
-
-        let status = get_status_json();
-        assert!(status.contains("\"active\":true"), "unexpected status: {status}");
-        assert!(
-            status.contains(&format!("\"listenPort\":{port}")),
-            "missing listenPort in status: {status}"
-        );
-
-        // Verify raw TCP CONNECT passthrough (no TLS MITM interception).
-        let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let echo_addr = echo_listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let (mut s, _) = echo_listener.accept().await.unwrap();
-            let mut buf = [0u8; 64];
-            let n = s.read(&mut buf).await.unwrap();
-            s.write_all(&buf[..n]).await.unwrap();
-        });
-
-        let proxy_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
-        let mut tun = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
-        tun.write_all(
-            format!("CONNECT 127.0.0.1:{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", echo_addr.port(), echo_addr.port())
-                .as_bytes(),
-        )
-        .await
-        .unwrap();
-        let mut hdr = [0u8; 64];
-        let hn = tun.read(&mut hdr).await.unwrap();
-        assert!(
-            std::str::from_utf8(&hdr[..hn])
-                .unwrap()
-                .contains("200 Connection Established"),
-            "unexpected CONNECT response"
-        );
-        tun.write_all(b"GECKO_RAW_TLS_ECH_BYTES").await.unwrap();
-        let mut echo = [0u8; 64];
-        let en = tun.read(&mut echo).await.unwrap();
-        assert_eq!(&echo[..en], b"GECKO_RAW_TLS_ECH_BYTES");
-
-        stop_gateway();
-        assert_eq!(current_gateway_port(), 0);
     }
 }

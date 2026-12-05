@@ -52,6 +52,9 @@ object PlatformSessionRecovery {
     /** 长时间后台切回前台（>=60s）时，自动收起休眠前遗留的旧网络验证弹窗，避免拿着旧网络状态连续卡盾。 */
     var dismissStaleVerifyModalOnLongResume: (() -> Unit)? = null
     var cancelVerification: (() -> Unit)? = null
+    /** 重置内置浏览器网页环境（deep=false 原地重置保留登录；deep=true 切换数据目录并重启，需手动确认）。 */
+    var resetBrowserEnvironment: (suspend (deep: Boolean) -> Boolean)? = null
+    var deepBrowserEnvironmentResetSupported: Boolean = false
 
     init {
         do_.linux.lindo.core.network.NetworkPolicyEngine.onClearVerifyUiIndicators = {

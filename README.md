@@ -57,7 +57,7 @@ Arch Linux / Omarchy 可用仓库内的 [`PKGBUILD`](packaging/arch/PKGBUILD) �
 | 阅读与回复 | 回到帖子可以接着上次的位置读。点引用能跳到原楼层，写回复时可以预览 Markdown。草稿保存在本机，登录后也可同步到论坛。 |
 | 折叠屏与平板 | 折叠屏合上时用单栏，展开后左边选帖、右边阅读。拖动分隔线可以调宽度，也可以切回单栏。 |
 | 跨设备登录 | 在已登录的设备上生成二维码或口令。手机可以扫码，电脑可以导入二维码截图，两端都能粘贴口令。 |
-| 原生 Android | 帖子列表、正文和编辑器使用 Kotlin 与 Compose；内置独立 Mozilla GeckoView（Firefox）内核承载登录与站点验证，摆脱系统 WebView 差异。零度娘的启动图标可以换表情，图标背景可以跟随系统深浅色。 |
+| 原生 Android | arm64 安装包约 17 MiB。帖子列表、正文和编辑器使用 Kotlin 与 Compose。零度娘的启动图标可以换表情，图标背景可以跟随系统深浅色。 |
 | Connect | 从「我的」或「发现」直接打开 Connect 官网，查看当前账号的保级进度和社区权益。 |
 
 ## 切网与站点验证
@@ -124,7 +124,7 @@ Android Studio 的 [Live Edit](https://developer.android.com/develop/ui/compose/
 python3 scripts/generate-brand-vectors.py
 ```
 
-Android 应用内网页由内置 GeckoView 承载，使用全屏网页与系统返回键，网站自身的登录、验证及加载页面由网站呈现。
+WebView 使用全屏网页与系统返回键，网站自身的登录、验证及加载页面由网站呈现。
 
 ### 自动化 UI 回归
 
@@ -134,7 +134,7 @@ Android 应用内网页由内置 GeckoView 承载，使用全屏网页与系统�
 python3 scripts/android-ui-smoke.py --device emulator-5554
 ```
 
-覆盖欢迎页明暗主题、1.3/1.6 大字体、六种状态、关闭动效、全屏 GeckoView 与返回、重复释放、断网恢复、列表滚动、网页渲染进程恢复、系统图标加载、富文本结构/链接及 8 个入口的网络失败展示，共 22 项。测试会短暂调整系统字体和网络并在结束时恢复，不清除登录数据，不发送帖子、点赞或私信。结果在 `build/ui-smoke/results.json`，同目录保存截图。
+覆盖欢迎页明暗主题、1.3/1.6 大字体、六种状态、关闭动效、全屏 WebView 与返回、重复释放、断网恢复、列表滚动、网页渲染进程恢复、系统图标加载、富文本结构/链接及 8 个入口的网络失败展示，共 22 项。测试会短暂调整系统字体和网络并在结束时恢复，不清除登录数据，不发送帖子、点赞或私信。结果在 `build/ui-smoke/results.json`，同目录保存截图。
 
 Debug 专属预览（不退出当前账号）：
 
@@ -154,7 +154,5 @@ adb shell am start -n do_.linux.lindo/.MainActivity --ez lindo.brand_preview tru
 ## 许可证
 
 LinDo 的项目代码使用 [MIT License](LICENSE)。LINUX DO 的名称、标志和截图中的社区内容，其权利属于各自权利人。
-
-Android 端内置浏览器引擎使用 Mozilla GeckoView，采用 [MPL-2.0](https://www.mozilla.org/en-US/MPL/2.0/) 许可。
 
 徽章内置矢量由 LINUX DO 提供的 Font Awesome Free SVG 转换而来。图标 © Fonticons, Inc.，采用 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) 许可。[Font Awesome Free 许可](https://fontawesome.com/license/free)

@@ -27,15 +27,6 @@ use crate::tls_upstream::{BoxRespBody, UpstreamPool};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GatewayRouteMode {
     EchDirect,
-    /// Zero-MITM raw TCP CONNECT pass-through for Mozilla GeckoView:
-    /// - Forum/CDN hosts (`should_mitm_host`) dial the raced sticky Cloudflare Anycast IP via
-    ///   `net_bind::connect_tcp` (physical NIC when `bypass_vpn` is set) without TLS termination,
-    ///   letting Gecko's NSS perform end-to-end TLS 1.3 + ECH directly.
-    /// - Cloudflare TRR hosts (`mozilla.cloudflare-dns.com`, `cloudflare-dns.com`) dial clean
-    ///   Cloudflare DoH Anycast IPs directly via `net_bind::connect_tcp`.
-    /// - All other hosts (e.g., `challenges.cloudflare.com`) use clean DoH resolution + physical
-    ///   NIC TCP passthrough.
-    GeckoTcpPassthrough,
     /// Terminates local TLS for `should_mitm_host` and connects upstream via BoringSSL TLS 1.3 + HTTP/2
     /// over the host's normal routing table / TUN (including FakeIP) or explicit upstream `http_proxy`,
     /// without DoH ECH override or physical interface `SO_BINDTODEVICE`.
@@ -47,24 +38,6 @@ impl GatewayRouteMode {
     pub fn uses_local_tls_mitm(&self) -> bool {
         matches!(self, Self::EchDirect | Self::SystemTlsBridge { .. })
     }
-
-    pub fn uses_ech_direct_doh(&self) -> bool {
-        matches!(self, Self::EchDirect | Self::GeckoTcpPassthrough)
-    }
-}
-
-/// Clean Cloudflare DoH Anycast IPv4 addresses for `mozilla.cloudflare-dns.com` / `cloudflare-dns.com`
-/// so Gecko TRR never suffers ISP DNS poisoning when tunneled through `GeckoTcpPassthrough`.
-const CLOUDFLARE_TRR_ANYCAST_IPS: &[std::net::Ipv4Addr] = &[
-    std::net::Ipv4Addr::new(104, 16, 248, 249),
-    std::net::Ipv4Addr::new(104, 16, 249, 249),
-    std::net::Ipv4Addr::new(162, 159, 61, 4),
-    std::net::Ipv4Addr::new(172, 64, 41, 4),
-];
-
-pub fn is_cloudflare_trr_host(host: &str) -> bool {
-    let h = normalize_host(host);
-    h == "mozilla.cloudflare-dns.com" || h == "cloudflare-dns.com"
 }
 
 /// Returns `true` ONLY for forum/CDN origins where SNI ECH bypass is required.
@@ -315,9 +288,7 @@ async fn handle_proxy_client(
                             .send_request_via_system(&host_inner, req, http_proxy, listen_port)
                             .await
                     }
-                    GatewayRouteMode::EchDirect | GatewayRouteMode::GeckoTcpPassthrough => {
-                        up_inner.send_request(&host_inner, req).await
-                    }
+                    GatewayRouteMode::EchDirect => up_inner.send_request(&host_inner, req).await,
                 };
                 let res = match send_res {
                     Ok(resp) => resp,
@@ -342,17 +313,13 @@ async fn handle_proxy_client(
             .await;
         Ok(())
     } else {
-        // Transparent tunnel pass-through: GeckoTcpPassthrough (Zero-MITM), Turnstile/third-party host,
-        // or SystemPassThrough mode.
+        // Transparent tunnel pass-through: either Turnstile/third-party host or SystemPassThrough mode.
         let remote = match mode_now {
             GatewayRouteMode::SystemPassThrough { http_proxy }
             | GatewayRouteMode::SystemTlsBridge { http_proxy } => {
                 connect_passthrough_target(&host, port, http_proxy, listen_port).await
             }
             GatewayRouteMode::EchDirect => connect_tunnel_target(&doh, &host, port).await?,
-            GatewayRouteMode::GeckoTcpPassthrough => {
-                connect_gecko_passthrough_target(&doh, &host, port).await?
-            }
         };
         let mut remote_stream = match remote {
             Ok(s) => s,
@@ -452,85 +419,6 @@ async fn tunnel_via_upstream_http_proxy(
     } else {
         Err(format!("upstream proxy rejected CONNECT: {first_line}"))
     }
-}
-
-async fn connect_gecko_passthrough_target(
-    doh: &DohResolver,
-    host: &str,
-    port: u16,
-) -> Result<Result<TcpStream, String>, String> {
-    if port == 443 && should_mitm_host(host) {
-        let mut tried: Vec<std::net::Ipv4Addr> = Vec::with_capacity(6);
-        let mut last_err = format!("gecko passthrough connect failed for {host}:{port}");
-
-        if let Ok((_ech, sticky_ip)) = doh.get_ech_and_sticky_ip().await {
-            tried.push(sticky_ip);
-            let addr = SocketAddr::new(IpAddr::V4(sticky_ip), port);
-            match net_bind::connect_tcp(addr, Duration::from_millis(3500)).await {
-                Ok((stream, _)) => return Ok(Ok(stream)),
-                Err(e) => {
-                    last_err = format!("gecko sticky connect {addr}: {e}");
-                    if let Some(rotated) = doh.rotate_sticky_ip(sticky_ip).await {
-                        if !tried.contains(&rotated) {
-                            tried.push(rotated);
-                            let rot_addr = SocketAddr::new(IpAddr::V4(rotated), port);
-                            match net_bind::connect_tcp(rot_addr, Duration::from_millis(3000)).await
-                            {
-                                Ok((stream, _)) => return Ok(Ok(stream)),
-                                Err(e2) => {
-                                    last_err = format!("gecko rotated connect {rot_addr}: {e2}");
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        for &candidate in crate::doh::CURATED_CF_IPS {
-            if tried.len() >= 4 {
-                break;
-            }
-            if tried.contains(&candidate) {
-                continue;
-            }
-            tried.push(candidate);
-            let addr = SocketAddr::new(IpAddr::V4(candidate), port);
-            match net_bind::connect_tcp(addr, Duration::from_millis(3000)).await {
-                Ok((stream, _)) => {
-                    doh.promote_sticky_ip(candidate).await;
-                    return Ok(Ok(stream));
-                }
-                Err(e) => {
-                    last_err = format!("gecko curated connect {addr}: {e}");
-                }
-            }
-        }
-
-        return match connect_tunnel_target(doh, host, port).await? {
-            Ok(stream) => Ok(Ok(stream)),
-            Err(_) => Ok(Err(last_err)),
-        };
-    }
-
-    if port == 443 && is_cloudflare_trr_host(host) {
-        let mut last_err = format!("gecko TRR connect failed for {host}:{port}");
-        for &ip in CLOUDFLARE_TRR_ANYCAST_IPS {
-            let addr = SocketAddr::new(IpAddr::V4(ip), port);
-            match net_bind::connect_tcp(addr, Duration::from_millis(3000)).await {
-                Ok((stream, _)) => return Ok(Ok(stream)),
-                Err(e) => {
-                    last_err = format!("gecko TRR connect {addr}: {e}");
-                }
-            }
-        }
-        return match connect_tunnel_target(doh, host, port).await? {
-            Ok(stream) => Ok(Ok(stream)),
-            Err(_) => Ok(Err(last_err)),
-        };
-    }
-
-    connect_tunnel_target(doh, host, port).await
 }
 
 async fn connect_tunnel_target(

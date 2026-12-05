@@ -5,13 +5,14 @@ import android.content.Intent
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
+import android.webkit.DownloadListener
+import android.webkit.URLUtil
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -27,168 +28,62 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
-import org.mozilla.geckoview.WebResponse
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import java.io.File
 import java.io.IOException
-import java.io.InputStream
-import java.net.URLDecoder
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.ZipFile
-
-internal fun Map<String, String>.headerIgnoreCase(name: String): String? =
-    entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value
-
-private val MIME_EXTENSION_MAP = mapOf(
-    "application/zip" to "zip",
-    "application/x-zip-compressed" to "zip",
-    "application/pdf" to "pdf",
-    "text/csv" to "csv",
-    "text/plain" to "txt",
-    "application/json" to "json",
-    "image/png" to "png",
-    "image/jpeg" to "jpg",
-    "image/webp" to "webp",
-    "image/gif" to "gif",
-    "application/gzip" to "gz",
-    "application/x-tar" to "tar",
-    "application/vnd.android.package-archive" to "apk"
-)
-
-internal fun guessAttachmentFileName(rawUrl: String, disposition: String?, mime: String?): String {
-    var candidate: String? = null
-    if (!disposition.isNullOrBlank()) {
-        // Prefer RFC 5987 filename*=charset'lang'percent-encoded
-        val extMatch = Regex("""(?i)filename\*\s*=\s*([^;]+)""").find(disposition)
-        if (extMatch != null) {
-            val rawVal = extMatch.groupValues[1].trim().trim('"', '\'')
-            val encodedPart = rawVal.substringAfter("''", rawVal)
-            candidate = runCatching { URLDecoder.decode(encodedPart, "UTF-8") }.getOrDefault(encodedPart)
-        }
-        if (candidate.isNullOrBlank()) {
-            val stdMatch = Regex("""(?i)filename\s*=\s*(?:"([^"]+)"|([^;\s]+))""").find(disposition)
-            if (stdMatch != null) {
-                candidate = stdMatch.groupValues[1].ifBlank { stdMatch.groupValues[2] }
-            }
-        }
-    }
-    if (candidate.isNullOrBlank()) {
-        val cleanPath = rawUrl.substringBefore('#').substringBefore('?').trimEnd('/')
-        val segment = cleanPath.substringAfterLast('/')
-        if (segment.isNotBlank() && !segment.contains(':')) {
-            candidate = runCatching { URLDecoder.decode(segment, "UTF-8") }.getOrDefault(segment)
-        }
-    }
-    var sanitized = candidate.orEmpty()
-        .substringAfterLast('/')
-        .substringAfterLast('\\')
-        .filterNot { it.isISOControl() }
-        .trim()
-        .trimStart('.')
-        .ifEmpty { "download" }
-
-    val normalizedMime = mime?.substringBefore(';')?.trim()?.lowercase().orEmpty()
-    if (!sanitized.contains('.') && normalizedMime.isNotEmpty() && normalizedMime != "application/octet-stream") {
-        MIME_EXTENSION_MAP[normalizedMime]?.let { ext ->
-            sanitized = "$sanitized.$ext"
-        }
-    }
-    return sanitized
-}
 
 internal data class SiteAttachment(val url: HttpUrl, val name: String, val mime: String) {
     companion object {
         fun from(rawUrl: String, disposition: String?, mime: String?): SiteAttachment? {
-            val url = rawUrl.toHttpUrlOrNull()
-                ?.takeIf { it.isHttps && it.username.isEmpty() && it.password.isEmpty() }
-                ?: return null
-            val normalizedMime = mime?.substringBefore(';')?.trim().orEmpty()
-            val specificMime = normalizedMime.takeUnless { it.equals("application/octet-stream", ignoreCase = true) }
-            val filename = guessAttachmentFileName(rawUrl, disposition, specificMime)
-            return SiteAttachment(url, filename, normalizedMime)
-        }
-
-        fun fromWebResponse(response: WebResponse): SiteAttachment? {
-            val disposition = response.headers.headerIgnoreCase("Content-Disposition")
-            val contentType = response.headers.headerIgnoreCase("Content-Type")
-            return from(response.uri, disposition, contentType)
+            val url = rawUrl.toHttpUrlOrNull()?.takeIf { it.isHttps && it.username.isEmpty() && it.password.isEmpty() } ?: return null
+            val specificMime = mime?.takeUnless { it.equals("application/octet-stream", ignoreCase = true) }
+            val filename = URLUtil.guessFileName(rawUrl, disposition, specificMime)
+                .substringAfterLast('/').substringAfterLast('\\')
+                .filterNot { it.isISOControl() }.trim().trimStart('.').ifEmpty { "download" }
+            return SiteAttachment(url, filename, mime.orEmpty())
         }
     }
 }
 
-internal fun SiteAttachment.writeStreamTo(
-    file: File,
-    statusCode: Int,
-    contentType: String?,
-    disposition: String?,
-    body: InputStream?
-) {
-    if (statusCode != 0 && statusCode !in 200..299) {
-        runCatching { body?.close() }
-        throw IOException("站点返回 HTTP $statusCode")
-    }
-    val stream = body ?: throw IOException("站点没有返回文件")
-    val normalizedType = contentType?.substringBefore(';')?.trim()?.lowercase().orEmpty()
-    val explicitAttachment = disposition.orEmpty().substringBefore(';').trim().equals("attachment", ignoreCase = true)
-    if (normalizedType in setOf("text/html", "application/xhtml+xml") && !explicitAttachment) {
-        runCatching { stream.close() }
-        throw IOException("站点返回了网页，请在浏览器中确认下载权限")
-    }
-    val archive = name.endsWith(".zip", ignoreCase = true) || mime.equals("application/zip", ignoreCase = true)
-    stream.use { input ->
+// Resolve first-party login cookies separately for each redirect. Storage hosts receive the signed URL alone.
+internal fun attachmentSession(url: HttpUrl, readCookies: (String) -> String?): String {
+    if (!url.isHttps || url.host != "linux.do" || url.port != 443) return ""
+    return readCookies(url.toString()).orEmpty().split(';').map(String::trim)
+        .filter { it.startsWith("_t=") || it.startsWith("_forum_session=") }.joinToString("; ")
+}
+
+internal fun attachmentClient(readCookies: (String) -> String?): OkHttpClient = OkHttpClient.Builder()
+    .followSslRedirects(false)
+    .retryOnConnectionFailure(false)
+    .addNetworkInterceptor { chain ->
+        val request = chain.request()
+        val session = attachmentSession(request.url, readCookies)
+        val builder = request.newBuilder().removeHeader("Cookie")
+        if (session.isNotEmpty()) builder.header("Cookie", session)
+        chain.proceed(builder.build())
+    }.build()
+
+internal fun SiteAttachment.fetchTo(file: File, client: OkHttpClient) {
+    client.newCall(Request.Builder().url(url).build()).execute().use { response ->
+        if (!response.isSuccessful) throw IOException("站点返回 HTTP ${response.code}")
+        val body = response.body ?: throw IOException("站点没有返回文件")
+        val type = body.contentType()?.let { "${it.type}/${it.subtype}" }
+        if (type in setOf("text/html", "application/xhtml+xml") &&
+            !response.header("Content-Disposition").orEmpty().substringBefore(';').trim().equals("attachment", true)) {
+            throw IOException("站点返回了网页，请在浏览器中确认下载权限")
+        }
+        val source = body.source()
+        val archive = name.endsWith(".zip", true) || mime.equals("application/zip", true)
         if (archive) {
-            val header = ByteArray(4)
-            var offset = 0
-            while (offset < 4) {
-                val read = input.read(header, offset, 4 - offset)
-                if (read < 0) break
-                offset += read
-            }
-            val signature = if (offset == 4) {
-                ((header[0].toInt() and 0xFF) shl 24) or
-                    ((header[1].toInt() and 0xFF) shl 16) or
-                    ((header[2].toInt() and 0xFF) shl 8) or
-                    (header[3].toInt() and 0xFF)
-            } else {
-                0
-            }
-            if (signature !in setOf(0x504b0304, 0x504b0506, 0x504b0708)) {
-                throw IOException("站点没有返回 ZIP 归档")
-            }
-            file.outputStream().use { out ->
-                out.write(header, 0, 4)
-                input.copyTo(out)
-            }
-            try {
-                ZipFile(file).use { /* A truncated ZIP can still have a valid header. */ }
-            } catch (e: Exception) {
-                runCatching { file.writeBytes(ByteArray(0)) }
-                throw IOException("站点没有返回 ZIP 归档", e)
-            }
-        } else {
-            file.outputStream().use { out -> input.copyTo(out) }
+            val signature = if (source.request(4)) source.peek().readInt() else 0
+            if (signature !in setOf(0x504b0304, 0x504b0506, 0x504b0708)) throw IOException("站点没有返回 ZIP 归档")
         }
+        file.outputStream().use { source.inputStream().copyTo(it) }
+        if (archive) ZipFile(file).use { /* A truncated ZIP can still have a valid header. */ }
     }
 }
-
-internal fun SiteAttachment.writeWebResponseTo(file: File, response: WebResponse) {
-    writeStreamTo(
-        file = file,
-        statusCode = response.statusCode,
-        contentType = response.headers.headerIgnoreCase("Content-Type"),
-        disposition = response.headers.headerIgnoreCase("Content-Disposition"),
-        body = response.body
-    )
-}
-
-internal fun interface ExternalDownloadHandler {
-    fun onExternalResponse(response: WebResponse)
-}
-
-private class PendingExternalAttachment(
-    val attachment: SiteAttachment,
-    val response: WebResponse,
-    val consumed: AtomicBoolean = AtomicBoolean(false)
-)
 
 private fun copyAttachmentToDocument(context: Context, staging: File, dest: Uri) {
     val resolver = context.contentResolver
@@ -209,92 +104,52 @@ private fun copyAttachmentToDocument(context: Context, staging: File, dest: Uri)
 }
 
 @Composable
-internal fun SiteAttachmentDownloadControl(onSaved: () -> Unit): ExternalDownloadHandler {
+internal fun SiteAttachmentDownloadControl(client: () -> OkHttpClient, onSaved: () -> Unit): DownloadListener {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val onComplete by rememberUpdatedState(onSaved)
-    var pending by remember { mutableStateOf<PendingExternalAttachment?>(null) }
+    var item by remember { mutableStateOf<SiteAttachment?>(null) }
     var busy by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf<String?>(null) }
     val results = remember { Channel<Uri?>(Channel.CONFLATED) }
-    val activeAttachment = pending?.attachment
-    val contract = remember(activeAttachment?.mime) {
-        ActivityResultContracts.CreateDocument(
-            activeAttachment?.mime?.takeIf { '/' in it } ?: "application/octet-stream"
-        )
+    val contract = remember(item?.mime) {
+        ActivityResultContracts.CreateDocument(item?.mime?.takeIf { '/' in it } ?: "application/octet-stream")
     }
     val picker = rememberLauncherForActivityResult(contract) {
         results.trySend(it)
     }
-
-    fun closeSilentlyAsync(response: WebResponse?) {
-        val body = response?.body ?: return
-        scope.launch(Dispatchers.IO) { runCatching { body.close() } }
-    }
-
-    DisposableEffect(Unit) {
-        onDispose {
-            val stale = pending
-            pending = null
-            if (stale != null && stale.consumed.compareAndSet(false, true)) {
-                runCatching { stale.response.body?.close() }
+    val listener = remember {
+        DownloadListener { url, _, disposition, mime, _ ->
+            if (!busy) {
+                item = SiteAttachment.from(url, disposition, mime)
+                message = if (item == null) "此下载链接暂不支持" else null
             }
         }
     }
-
-    val handler = remember {
-        ExternalDownloadHandler { response ->
-            if (busy) {
-                closeSilentlyAsync(response)
-                return@ExternalDownloadHandler
-            }
-            val previous = pending
-            if (previous != null && previous.consumed.compareAndSet(false, true)) {
-                closeSilentlyAsync(previous.response)
-            }
-            val parsed = SiteAttachment.fromWebResponse(response)
-            if (parsed == null) {
-                closeSilentlyAsync(response)
-                pending = null
-                message = "此下载链接暂不支持"
-            } else {
-                pending = PendingExternalAttachment(parsed, response)
-                message = null
-            }
-        }
-    }
-
     message?.let { Text(it) }
-    pending?.let { entry ->
-        val attachment = entry.attachment
+    item?.let { attachment ->
         Text(attachment.name)
         TextButton(enabled = !busy, onClick = {
             if (busy) return@TextButton
-            if (!entry.consumed.compareAndSet(false, true)) {
-                message = "下载未完成，请重试或在浏览器中打开"
-                return@TextButton
-            }
             busy = true
             message = "正在接收附件…"
+            val transport = client()
             scope.launch {
                 try {
                     // Keep incomplete files private. Ask for the destination only after receiving the whole response.
                     val staging = File.createTempFile("lindo-download-", ".part", context.cacheDir)
                     try {
-                        runInterruptible(Dispatchers.IO) { attachment.writeWebResponseTo(staging, entry.response) }
+                        runInterruptible(Dispatchers.IO) { attachment.fetchTo(staging, transport) }
                         ensureActive()
                         message = "请选择保存位置"
                         picker.launch(attachment.name)
                         val dest = results.receive()
-                        if (dest == null) {
-                            message = null
-                            return@launch
-                        }
+                        if (dest == null) { message = null; return@launch }
                         runInterruptible(Dispatchers.IO) {
                             copyAttachmentToDocument(context, staging, dest)
                         }
                         Toast.makeText(context, "已保存 ${attachment.name}", Toast.LENGTH_LONG).show()
-                        pending = null
+                        item = null
                         message = null
                         onComplete()
                     } finally {
@@ -303,11 +158,7 @@ internal fun SiteAttachmentDownloadControl(onSaved: () -> Unit): ExternalDownloa
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    message = if (e is IOException && e.message?.startsWith("站点") == true) {
-                        e.message
-                    } else {
-                        "下载未完成，请重试或在浏览器中打开"
-                    }
+                    message = if (e is IOException && e.message?.startsWith("站点") == true) e.message else "下载未完成，请重试或在浏览器中打开"
                 } finally {
                     busy = false
                 }
@@ -320,5 +171,5 @@ internal fun SiteAttachmentDownloadControl(onSaved: () -> Unit): ExternalDownloa
             }) { Text("在浏览器中打开") }
         }
     }
-    return handler
+    return listener
 }

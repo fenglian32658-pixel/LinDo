@@ -15988,6 +15988,117 @@ internal fun CommunityProfileScreen(
                         onClick = onOpenDebugDiagnostics
                     )
 
+                    val resetBrowserEnvHandler = PlatformSessionRecovery.resetBrowserEnvironment
+                    if (resetBrowserEnvHandler != null) {
+                        val envResetScope = rememberCoroutineScope()
+                        var showResetEnvDialog by remember { mutableStateOf(false) }
+                        var showDeepResetEnvDialog by remember { mutableStateOf(false) }
+                        var envResetBusy by remember { mutableStateOf(false) }
+                        var envResetError by remember { mutableStateOf<String?>(null) }
+                        var envResetStatus by remember { mutableStateOf<String?>(null) }
+                        LaunchedEffect(envResetStatus) {
+                            if (envResetStatus != null) {
+                                delay(3_000L)
+                                envResetStatus = null
+                            }
+                        }
+                        LinDoSettingRow(
+                            icon = LinDoIcons.Refresh,
+                            title = "重置网页环境（保留登录）",
+                            value = envResetStatus.orEmpty(),
+                            onClick = {
+                                envResetError = null
+                                showResetEnvDialog = true
+                            }
+                        )
+                        if (showResetEnvDialog) {
+                            LinDoConfirmDialog(
+                                title = "重置网页环境？",
+                                confirmLabel = "重置（保留登录）",
+                                detail = "将清空内置浏览器的 Cookie、网页存储和缓存，并保留 linux.do 登录状态。\n\nconnect、credit 等子站可能需要重新登录，操作后需要重新完成一次安全确认。",
+                                busy = envResetBusy,
+                                error = envResetError,
+                                destructive = false,
+                                onDismiss = {
+                                    if (!envResetBusy) {
+                                        showResetEnvDialog = false
+                                        envResetError = null
+                                    }
+                                },
+                                onConfirm = {
+                                    if (!envResetBusy) {
+                                        envResetBusy = true
+                                        envResetError = null
+                                        envResetScope.launch {
+                                            try {
+                                                val ok = resetBrowserEnvHandler(false)
+                                                if (ok) {
+                                                    envResetStatus = "已重置"
+                                                    showResetEnvDialog = false
+                                                } else {
+                                                    envResetError = "当前无法重置网页环境，请稍后重试"
+                                                }
+                                            } catch (ce: CancellationException) {
+                                                throw ce
+                                            } catch (_: Throwable) {
+                                                envResetError = "重置未完成，请重试"
+                                            } finally {
+                                                envResetBusy = false
+                                            }
+                                        }
+                                    }
+                                }
+                            )
+                        }
+                        if (PlatformSessionRecovery.deepBrowserEnvironmentResetSupported) {
+                            LinDoSettingRow(
+                                icon = LinDoIcons.ShieldCheck,
+                                title = "深度重置网页环境（需重启）",
+                                value = "切换新目录",
+                                onClick = {
+                                    envResetError = null
+                                    showDeepResetEnvDialog = true
+                                }
+                            )
+                            if (showDeepResetEnvDialog) {
+                                LinDoConfirmDialog(
+                                    title = "深度重置并重启？",
+                                    confirmLabel = "深度重置并重启",
+                                    detail = "将切换为全新的浏览器数据目录并立即重启 Lindo，清除底层网络持久化状态（Alt-Svc / HSTS 等）。\n\nlinux.do 登录状态会保留，connect、credit 等子站可能需要重新登录，重启后需重新完成一次安全确认。",
+                                    busy = envResetBusy,
+                                    error = envResetError,
+                                    destructive = true,
+                                    onDismiss = {
+                                        if (!envResetBusy) {
+                                            showDeepResetEnvDialog = false
+                                            envResetError = null
+                                        }
+                                    },
+                                    onConfirm = {
+                                        if (!envResetBusy) {
+                                            envResetBusy = true
+                                            envResetError = null
+                                            envResetScope.launch {
+                                                try {
+                                                    val ok = resetBrowserEnvHandler(true)
+                                                    if (!ok) {
+                                                        envResetError = "当前无法执行深度重置，请稍后重试"
+                                                    }
+                                                } catch (ce: CancellationException) {
+                                                    throw ce
+                                                } catch (_: Throwable) {
+                                                    envResetError = "深度重置未完成，请重试"
+                                                } finally {
+                                                    envResetBusy = false
+                                                }
+                                            }
+                                        }
+                                    }
+                                )
+                            }
+                        }
+                    }
+
                     // 平滑检查更新与应用内下载升级入口
                     var updateCheckFeedback by remember { mutableStateOf<String?>(null) }
                     val settingScope = rememberCoroutineScope()

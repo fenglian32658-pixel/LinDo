@@ -44,10 +44,6 @@ import do_.linux.lindo.ui.components.LocalRequestGuestLogin
 internal const val VERIFICATION_CARD_MAX_WIDTH_DP = 460f
 internal const val VERIFICATION_CARD_COMPACT_HEIGHT_DP = 460f
 internal const val VERIFICATION_CARD_EXPANDED_MAX_HEIGHT_DP = 680f
-internal const val VERIFICATION_SCRIM_DISMISS_GUARD_MS = 600L
-
-internal fun shouldAllowVerificationScrimDismiss(elapsedMs: Long): Boolean =
-    elapsedMs >= VERIFICATION_SCRIM_DISMISS_GUARD_MS
 
 internal object VerificationModalTestTags {
     const val SURFACE = "verify_modal_surface"
@@ -59,6 +55,7 @@ internal object VerificationModalTestTags {
     const val RECOVERY_FOOTER = "verify_modal_recovery_footer"
     const val RECOVERY_RELOAD_BUTTON = "verify_modal_recovery_reload_button"
     const val ERROR_OVERLAY = "verify_modal_error_overlay"
+    const val CIRCUIT_BREAKER_DEEP_RESET_DIALOG = "verify_modal_deep_reset_dialog"
 }
 
 /** Unified surface color shared by modal chrome and the native WebView backdrop to prevent white flash. */
@@ -113,7 +110,6 @@ internal fun VerificationPageSurface(
     val scrimColor = Color.Black.copy(alpha = if (palette.isDark) 0.60f else 0.42f)
     val cardBorder = if (palette.isDark) Color.White.copy(alpha = 0.08f) else palette.hairline
     val fontScale = LocalDensity.current.fontScale
-    val openedAtNs = remember { System.nanoTime() }
 
     BoxWithConstraints(
         Modifier
@@ -129,12 +125,7 @@ internal fun VerificationPageSurface(
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
-                    onClick = {
-                        val elapsedMs = (System.nanoTime() - openedAtNs) / 1_000_000L
-                        if (shouldAllowVerificationScrimDismiss(elapsedMs)) {
-                            onDismiss()
-                        }
-                    }
+                    onClick = onDismiss
                 )
         )
         val horizontalInset = computeVerificationCardHorizontalInsetDp(maxWidth.value).dp
@@ -197,6 +188,10 @@ internal fun VerificationModalScaffold(
     expanded: Boolean = false,
     showRecoveryHint: Boolean = false,
     errorMessage: String? = null,
+    errorPrimaryLabel: String = "重新加载",
+    onErrorPrimaryAction: (() -> Unit)? = null,
+    errorSecondaryLabel: String? = null,
+    onErrorSecondaryAction: (() -> Unit)? = null,
     onReload: () -> Unit,
     onDismiss: () -> Unit,
     headerExtraContent: (@Composable ColumnScope.() -> Unit)? = null,
@@ -282,10 +277,13 @@ internal fun VerificationModalScaffold(
                             LinDoStatePanel(
                                 state = LinDoMascotState.NetworkError,
                                 detail = errorMessage,
-                                onRetry = onReload,
-                                actionLabel = "重新加载",
+                                onRetry = onErrorPrimaryAction ?: onReload,
+                                actionLabel = errorPrimaryLabel,
                                 iconOverride = LinDoIcons.InfoCircle,
-                                emphasizeAction = true
+                                showActionIcon = onErrorPrimaryAction == null,
+                                emphasizeAction = true,
+                                secondaryActionLabel = errorSecondaryLabel,
+                                onSecondaryAction = onErrorSecondaryAction
                             )
                         }
                     }

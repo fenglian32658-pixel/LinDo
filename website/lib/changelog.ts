@@ -8,6 +8,15 @@ export type Release = {
 export const CHANGELOG: Release[] = [
   {
     date: "2026-12-05",
+    version: "v1.1.40",
+    items: [
+      "Android 端回退 GeckoView 试验性迁移，回归更轻量的系统 WebView 方案，并围绕 Cloudflare 验证循环问题补齐网页环境重置与熔断保护。",
+      "新增 Android 网页环境两级重置（设置内「重置网页环境（保留登录）」与 Android 9+「深度重置网页环境（需重启）」），并优化验证页防干扰：抑制非标准 X-Requested-With 头、验证期关闭强制深色算法与脚本注入，修复重复触发通行证预检。",
+      "新增无限刷盾拒收追踪与熔断机制：同一验证会话内连续签发新通行证仍被拒收时先自动执行一次原地环境重置，仍失败则立即停止死循环并提供深度重置入口，同时在诊断日志中补充脱敏的 Cloudflare Cookie 与环境快照。",
+    ],
+  },
+  {
+    date: "2026-12-05",
     version: "v1.1.39",
     items: [
       "Android 端彻底告别系统 WebView，全面迁移至独立的 Mozilla GeckoView（Firefox 内核，最低支持 Android 8.0+），根除系统 WebView 请求头与指纹导致的 Cloudflare 无限验证循环。",
