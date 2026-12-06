@@ -37,11 +37,26 @@ function hydrateMediaElement(mediaEl: HTMLMediaElement): void {
   if (mediaEl.dataset.lindoMediaHydrated === "1") return;
   mediaEl.dataset.lindoMediaHydrated = "1";
 
+  const posterAttr = mediaEl.getAttribute("data-lindo-poster-src");
+  if (posterAttr && mediaEl instanceof HTMLVideoElement && needsSameOriginMediaBridge(posterAttr)) {
+    void fetchForumMediaBlobUrl(posterAttr).then((blobUrl) => {
+      if (blobUrl && mediaEl.isConnected) {
+        mediaEl.poster = blobUrl;
+        mediaEl.removeAttribute("data-lindo-poster-src");
+      }
+    });
+  }
+
   const srcAttr = mediaEl.getAttribute("data-lindo-media-src");
   if (srcAttr && needsSameOriginMediaBridge(srcAttr)) {
     void fetchForumMediaBlobUrl(srcAttr).then((blobUrl) => {
       if (blobUrl && mediaEl.isConnected) {
         mediaEl.src = blobUrl;
+        try {
+          mediaEl.load();
+        } catch {
+          // ignore media load errors in headless environments
+        }
       }
     });
   }
@@ -130,6 +145,7 @@ export function observeCookedRichContent(container: HTMLElement | null): () => v
     if (mediaEl.dataset.lindoMediaHydrated === "1") return;
     if (
       mediaEl.hasAttribute("data-lindo-media-src") ||
+      mediaEl.hasAttribute("data-lindo-poster-src") ||
       Boolean(mediaEl.querySelector("source[data-lindo-media-src]"))
     ) {
       mediaEl.dataset.lindoRichRole = "media";

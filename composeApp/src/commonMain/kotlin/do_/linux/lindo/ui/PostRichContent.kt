@@ -1002,7 +1002,9 @@ private fun PostRichContentBody(
                         label = node.label,
                         url = node.url,
                         fallbackUrl = originalUrl,
-                        onOpenExternal = onOpenLink
+                        onOpenExternal = onOpenLink,
+                        posterUrl = node.posterUrl,
+                        mediaKind = mediaKind
                     )
                 }
             }

@@ -1,6 +1,7 @@
 package do_.linux.lindo.ui
 
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -17,9 +18,12 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
@@ -34,8 +38,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import coil3.compose.AsyncImage
 import do_.linux.lindo.core.copy.LinDoCommonCopy
 import do_.linux.lindo.core.copy.LinDoReaderCopy
+import do_.linux.lindo.core.copy.MediaBlockKind
 import do_.linux.lindo.core.copy.TopicNotificationLevel
 import do_.linux.lindo.core.render.CodeSyntaxHighlighter
 import do_.linux.lindo.core.render.DiscourseAstParser
@@ -66,6 +72,9 @@ object PlatformRichMediaBridge {
     var inlineVideoPlayerContent: (@Composable (url: String, onOpenExternal: () -> Unit) -> Unit)? = null
 
     @Volatile
+    var loadVideoPreview: (suspend (url: String) -> VideoPreviewMetadata?)? = null
+
+    @Volatile
     var academicWebPreviewContent: (@Composable (title: String, html: String, onDismiss: () -> Unit) -> Unit)? = null
 
     fun resetForTest() {
@@ -73,7 +82,27 @@ object PlatformRichMediaBridge {
         audioControllerFactory = null
         pickMultipleMedia = null
         inlineVideoPlayerContent = null
+        loadVideoPreview = null
         academicWebPreviewContent = null
+    }
+}
+
+data class VideoPreviewMetadata(
+    val thumbnail: ImageBitmap? = null,
+    val durationMs: Long? = null,
+    val aspectRatio: Float? = null
+)
+
+internal fun formatVideoDurationLabel(durationMs: Long?): String? {
+    if (durationMs == null || durationMs <= 0L) return null
+    val totalSeconds = (durationMs / 1000L).coerceAtLeast(1L)
+    val hours = totalSeconds / 3600L
+    val minutes = (totalSeconds % 3600L) / 60L
+    val seconds = totalSeconds % 60L
+    return if (hours > 0L) {
+        "$hours:${minutes.toString().padStart(2, '0')}:${seconds.toString().padStart(2, '0')}"
+    } else {
+        "${minutes.toString().padStart(2, '0')}:${seconds.toString().padStart(2, '0')}"
     }
 }
 
@@ -762,14 +791,60 @@ internal fun InlineVideoPlayerCard(
     label: String,
     url: String?,
     fallbackUrl: String?,
-    onOpenExternal: (String) -> Unit
+    onOpenExternal: (String) -> Unit,
+    posterUrl: String? = null,
+    mediaKind: MediaBlockKind = MediaBlockKind.VIDEO
 ) {
     val palette = LocalPalette.current
     var playingInline by remember(url) { mutableStateOf(false) }
     val targetUrl = url ?: fallbackUrl
     val inlineRenderer = PlatformRichMediaBridge.inlineVideoPlayerContent
+    val previewLoader = PlatformRichMediaBridge.loadVideoPreview
+    val isDirectVideo = mediaKind == MediaBlockKind.VIDEO &&
+        url != null &&
+        (url.startsWith("https://", ignoreCase = true) || url.startsWith("http://", ignoreCase = true))
 
-    Column(
+    var posterFailed by remember(url, posterUrl) { mutableStateOf(false) }
+    var posterLoaded by remember(url, posterUrl) { mutableStateOf(false) }
+    val effectivePosterUrl = posterUrl?.takeIf { it.isNotBlank() && !posterFailed }
+
+    var previewMeta by remember(url) { mutableStateOf<VideoPreviewMetadata?>(null) }
+    var loadingPreview by remember(url) { mutableStateOf(false) }
+
+    LaunchedEffect(url, effectivePosterUrl, playingInline, isDirectVideo, previewLoader) {
+        if (playingInline || !isDirectVideo || previewLoader == null) {
+            loadingPreview = false
+            return@LaunchedEffect
+        }
+        val directVideoUrl = url ?: return@LaunchedEffect
+        // Only run MediaMetadataRetriever extraction when HTML did not provide a usable poster image.
+        if (effectivePosterUrl != null || previewMeta?.thumbnail != null) {
+            loadingPreview = false
+            return@LaunchedEffect
+        }
+        loadingPreview = true
+        try {
+            previewMeta = previewLoader(directVideoUrl)
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (_: Throwable) {
+            // Best-effort preview; playback remains unaffected.
+        } finally {
+            loadingPreview = false
+        }
+    }
+
+    val hasVisualPreview = (effectivePosterUrl != null && posterLoaded) || previewMeta?.thumbnail != null
+    val durationLabel = remember(previewMeta?.durationMs) { formatVideoDurationLabel(previewMeta?.durationMs) }
+    val previewAspectRatio = (previewMeta?.aspectRatio ?: (16f / 9f)).coerceIn(0.85f, 2.2f)
+    val footerLabel = when {
+        playingInline -> "正在内嵌播放"
+        durationLabel != null -> "视频 · $durationLabel"
+        label.isNotBlank() && label != LinDoReaderCopy.AST_VIDEO_OR_EMBED.text -> label
+        else -> "视频预览"
+    }
+
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("inline_video_player_card")
@@ -777,47 +852,128 @@ internal fun InlineVideoPlayerCard(
             .background(Color(0xFF111318))
             .border(0.6.dp, palette.hairline, RoundedCornerShape(12.dp))
     ) {
-        if (playingInline && url != null && inlineRenderer != null) {
-            Box(modifier = Modifier.fillMaxWidth().height(220.dp)) {
-                inlineRenderer(url) { targetUrl?.let(onOpenExternal) }
-            }
-        } else {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(176.dp)
-                    .pointerHoverIcon(PointerIcon.Hand)
-                    .clickable(enabled = targetUrl != null) {
-                        if (url != null && inlineRenderer != null) {
-                            playingInline = true
-                        } else if (targetUrl != null) {
-                            onOpenExternal(targetUrl)
+        val previewHeight = (maxWidth / previewAspectRatio).coerceIn(180.dp, 260.dp)
+        Column(modifier = Modifier.fillMaxWidth()) {
+            if (playingInline && url != null && inlineRenderer != null) {
+                Box(modifier = Modifier.fillMaxWidth().height(previewHeight.coerceAtLeast(220.dp))) {
+                    inlineRenderer(url) { targetUrl?.let(onOpenExternal) }
+                }
+            } else {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(previewHeight)
+                        .pointerHoverIcon(PointerIcon.Hand)
+                        .clickable(enabled = targetUrl != null) {
+                            if (isDirectVideo && inlineRenderer != null) {
+                                playingInline = true
+                            } else if (targetUrl != null) {
+                                onOpenExternal(targetUrl)
+                            }
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                if (effectivePosterUrl != null) {
+                    AsyncImage(
+                        model = effectivePosterUrl,
+                        contentDescription = label.ifBlank { "视频封面" },
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                        onSuccess = { posterLoaded = true },
+                        onError = {
+                            posterLoaded = false
+                            posterFailed = true
                         }
-                    },
-                contentAlignment = Alignment.Center
-            ) {
+                    )
+                } else {
+                    previewMeta?.thumbnail?.let { frameBitmap ->
+                        Image(
+                            bitmap = frameBitmap,
+                            contentDescription = label.ifBlank { "视频首帧预览" },
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                }
+
+                // Subtle bottom-weighted scrim keeps the play button and duration badge legible on bright frames.
+                if (hasVisualPreview) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(
+                                Brush.verticalGradient(
+                                    colors = listOf(
+                                        Color.Black.copy(alpha = 0.08f),
+                                        Color.Black.copy(alpha = 0.16f),
+                                        Color.Black.copy(alpha = 0.42f)
+                                    )
+                                )
+                            )
+                    )
+                }
+
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(50.dp)
+                            .size(54.dp)
                             .clip(CircleShape)
-                            .background(Color.White.copy(alpha = 0.2f))
-                            .border(1.dp, Color.White.copy(alpha = 0.45f), CircleShape),
+                            .background(
+                                if (hasVisualPreview) Color.Black.copy(alpha = 0.52f)
+                                else Color.White.copy(alpha = 0.2f)
+                            )
+                            .border(
+                                width = if (hasVisualPreview) 1.2.dp else 1.dp,
+                                color = Color.White.copy(alpha = if (hasVisualPreview) 0.85f else 0.45f),
+                                shape = CircleShape
+                            ),
                         contentAlignment = Alignment.Center
                     ) {
-                        Text("▶", fontSize = 18.sp, color = Color.White, fontWeight = FontWeight.Bold)
+                        Text(
+                            text = "▶",
+                            fontSize = 18.sp,
+                            color = Color.White,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(start = 2.dp)
+                        )
                     }
-                    Text(
-                        text = label.ifBlank { "视频内容" },
-                        fontSize = 12.5.sp,
-                        color = Color.White.copy(alpha = 0.9f),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(horizontal = 16.dp)
-                    )
+                    if (!hasVisualPreview) {
+                        val fallbackCaption = when {
+                            loadingPreview -> "正在加载视频首帧…"
+                            label.isNotBlank() && label != LinDoReaderCopy.AST_VIDEO_OR_EMBED.text -> label
+                            isDirectVideo -> "点击播放视频"
+                            else -> label.ifBlank { "视频内容" }
+                        }
+                        Text(
+                            text = fallbackCaption,
+                            fontSize = 12.5.sp,
+                            color = Color.White.copy(alpha = if (loadingPreview) 0.72f else 0.9f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 16.dp)
+                        )
+                    }
+                }
+
+                if (durationLabel != null) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(10.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(Color.Black.copy(alpha = 0.68f))
+                            .padding(horizontal = 7.dp, vertical = 3.dp)
+                    ) {
+                        Text(
+                            text = durationLabel,
+                            fontSize = 11.5.sp,
+                            color = Color.White,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
                 }
             }
         }
@@ -829,9 +985,11 @@ internal fun InlineVideoPlayerCard(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = if (playingInline) "正在内嵌播放" else "视频预览",
+                text = footerLabel,
                 fontSize = 11.8.sp,
                 color = palette.inkSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
             )
             if (targetUrl != null) {
@@ -842,6 +1000,7 @@ internal fun InlineVideoPlayerCard(
                     Text("全屏 / 外部播放", fontSize = 12.sp, color = palette.activeChipText)
                 }
             }
+        }
         }
     }
 }

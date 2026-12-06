@@ -4152,11 +4152,29 @@ impl BridgeEngine {
     }
 
     fn verify_poll_interval(loading: bool, origin_committed: bool, needs_user: bool) -> Duration {
-        if !needs_user && (loading || origin_committed) {
+        Self::verify_poll_interval_for_state(loading, origin_committed, needs_user, false)
+    }
+
+    fn verify_poll_interval_for_state(
+        loading: bool,
+        origin_committed: bool,
+        needs_user: bool,
+        challenge_active: bool,
+    ) -> Duration {
+        if !needs_user && challenge_active && !loading {
+            // While an interactive Cloudflare challenge is stationary on screen, back off polling
+            // to minimize JS probes (especially on Windows WebView2 pageWorld); `verify_event_notify`
+            // still wakes the loop immediately when Turnstile commits a navigation to the forum.
+            Duration::from_millis(650)
+        } else if !needs_user && (loading || origin_committed) {
             Duration::from_millis(100)
         } else {
             Duration::from_millis(200)
         }
+    }
+
+    fn should_skip_verify_evaluate(status: &Value, needs_user: bool) -> bool {
+        !needs_user && Self::main_frame_status_blocks_verification(status)
     }
 
     fn build_post_verify_finalize_script(
@@ -4242,6 +4260,7 @@ impl BridgeEngine {
         let check = format!("window.__lindoLeavingNonce === {} ? null : ({probe})", json!(leaving));
         let mut identity_ready_since = None;
         let mut reported_cookie_wait = false;
+        let mut challenge_active = false;
         let mut next_poll_delay = Self::verify_poll_interval(true, false, needs_user);
         emit_diag(app, "INFO", "AUTH", "SiteWindow", "已打开站点页面，等待用户完成操作", None);
         let deadline = Instant::now() + Duration::from_secs(300);
@@ -4254,12 +4273,22 @@ impl BridgeEngine {
             let closed = status["cancelled"] == true;
             let loading = status["loading"] == true;
             let origin_committed = status["originCommitted"] == true;
-            next_poll_delay = Self::verify_poll_interval(loading, origin_committed, needs_user);
+            if loading {
+                challenge_active = false;
+            }
             if closed && needs_user { return Ok(false); }
             if !loading && status["error"].as_str().is_some_and(|error| !error.is_empty()) {
                 if closed { return Ok(false); }
                 return Err("站点页面未能加载，请检查连接后重试".into());
             }
+            // Zero JS injection while the native bridge already knows the main frame is an HTTP 4xx/5xx or CF challenge.
+            if Self::should_skip_verify_evaluate(&status, needs_user) {
+                challenge_active = true;
+                next_poll_delay = Self::verify_poll_interval_for_state(loading, origin_committed, needs_user, true);
+                if closed { return Ok(false); }
+                continue;
+            }
+            next_poll_delay = Self::verify_poll_interval_for_state(loading, origin_committed, needs_user, challenge_active);
             let page = match native_call("evaluate", json!({ "isolated": true, "script": check }), 5).await {
                 Ok(page) => page,
                 Err(_) if closed => return Ok(false),
@@ -4299,6 +4328,10 @@ impl BridgeEngine {
                     _ => continue,
                 }
             } else {
+                challenge_active = page["challenge"] == true;
+                if challenge_active && !loading {
+                    next_poll_delay = Self::verify_poll_interval_for_state(false, origin_committed, false, true);
+                }
                 // Even after a close, inspect the current document once. A forum page may
                 // already be ready on the first poll, without an intermediate challenge.
                 match Self::verification_result_with_status(&page, &status, closed) {
@@ -5987,6 +6020,31 @@ mod tests {
         let script_no_stop =
             BridgeEngine::build_post_verify_finalize_script("win-456", "__anon__", false);
         assert!(!script_no_stop.contains("window.stop()"));
+
+        assert!(BridgeEngine::should_skip_verify_evaluate(
+            &json!({ "mainFrameChallenge": true, "mainFrameStatus": 403 }),
+            false
+        ));
+        assert!(BridgeEngine::should_skip_verify_evaluate(
+            &json!({ "mainFrameChallenge": false, "mainFrameStatus": 429 }),
+            false
+        ));
+        assert!(!BridgeEngine::should_skip_verify_evaluate(
+            &json!({ "mainFrameChallenge": false, "mainFrameStatus": 200 }),
+            false
+        ));
+        assert!(!BridgeEngine::should_skip_verify_evaluate(
+            &json!({ "mainFrameChallenge": true, "mainFrameStatus": 403 }),
+            true
+        ));
+        assert_eq!(
+            BridgeEngine::verify_poll_interval_for_state(false, true, false, true),
+            Duration::from_millis(650)
+        );
+        assert_eq!(
+            BridgeEngine::verify_poll_interval_for_state(true, false, false, true),
+            Duration::from_millis(100)
+        );
     }
 
     #[tokio::test]

@@ -171,6 +171,24 @@ describe("prepareCookedHtml — Discourse rich content & regressions", () => {
     expect(doc.querySelector("script")).toBeNull();
   });
 
+  it("bridges same-origin video posters via data-lindo-poster-src while keeping external posters intact", () => {
+    const html = `
+      <video src="/uploads/default/original/demo.mp4" poster="/uploads/default/original/poster.jpg"></video>
+      <video src="https://cdn.example.com/clip.mp4" poster="https://cdn.example.com/cover.jpg"></video>
+    `;
+    const out = prepareCookedHtml(html);
+    const doc = new DOMParser().parseFromString(out, "text/html");
+    const videos = doc.querySelectorAll("video");
+
+    expect(videos[0]?.getAttribute("data-lindo-media-src")).toBe("https://linux.do/uploads/default/original/demo.mp4");
+    expect(videos[0]?.getAttribute("data-lindo-poster-src")).toBe("https://linux.do/uploads/default/original/poster.jpg");
+    expect(videos[0]?.hasAttribute("poster")).toBe(false);
+
+    expect(videos[1]?.getAttribute("src")).toBe("https://cdn.example.com/clip.mp4");
+    expect(videos[1]?.getAttribute("poster")).toBe("https://cdn.example.com/cover.jpg");
+    expect(videos[1]?.hasAttribute("data-lindo-poster-src")).toBe(false);
+  });
+
   it("wraps bare tables in horizontal-scroll wrapper without double-wrapping .md-table", () => {
     const html = `
       <table><tr><th>A</th><th>B</th></tr><tr><td>1</td><td>2</td></tr></table>

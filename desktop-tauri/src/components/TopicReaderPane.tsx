@@ -1989,6 +1989,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
           ) : showBackButton ? (
             <button
               type="button"
+              aria-label="返回列表"
               onClick={onBack}
               className="lindo-no-drag lindo-interactive -ml-1.5 flex h-8 w-8 items-center justify-center rounded-full"
               style={{ color: "var(--ink-primary)" }}

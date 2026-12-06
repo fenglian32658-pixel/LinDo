@@ -341,6 +341,16 @@ export const App: React.FC = () => {
   const isWideLayout = windowWidth >= 860;
   const inMainApp = isAuthorized || isGuestMode;
 
+  // Resizing from narrow overlay reader into wide split-pane keeps the open topic visible in the right pane.
+  const prevWideLayoutRef = useRef(isWideLayout);
+  useEffect(() => {
+    const wasNarrow = !prevWideLayoutRef.current;
+    prevWideLayoutRef.current = isWideLayout;
+    if (wasNarrow && isWideLayout && narrowShowingReader && activeSummary && currentTab !== "HOME") {
+      setCurrentTab("HOME");
+    }
+  }, [isWideLayout, narrowShowingReader, activeSummary, currentTab]);
+
   useLayoutEffect(() => {
     setApiDarkTheme(isDark);
     applyPaletteToDocument(isDark, preferences.themeOption, preferences.fontScale);
@@ -1083,14 +1093,14 @@ export const App: React.FC = () => {
   const openTopicById = useCallback(
     (topicId: number, fallbackTitle: string, postNumber?: number, forceRefresh = false) => {
       const summary = makeSummaryById(topicId, fallbackTitle, postNumber);
-      setCurrentTab("HOME");
+      if (isWideLayout) setCurrentTab("HOME");
       openTopic(summary, {
         floor: postNumber ?? null,
         highlightFloor: Boolean(postNumber && postNumber > 1),
         forceRefresh,
       });
     },
-    [makeSummaryById, openTopic]
+    [isWideLayout, makeSummaryById, openTopic]
   );
 
   const openMessageTopicById = useCallback(
@@ -1098,7 +1108,6 @@ export const App: React.FC = () => {
       const summary = makeSummaryById(topicId, fallbackTitle, postNumber);
       const shouldFlash = Boolean(postNumber && postNumber > 1);
       if (!isWideLayout) {
-        setCurrentTab("HOME");
         openTopic(summary, { floor: postNumber ?? null, highlightFloor: shouldFlash, forceRefresh });
       } else {
         openMessageTopic(summary, {
@@ -1293,12 +1302,13 @@ export const App: React.FC = () => {
       await openMessageTopic(msgSummary, { floor: msgTargetFloor, inPlace: true, onlyOp: msgOnlyOp, summary: msgSummaryFilter, forceRefresh: true });
       return;
     }
-    if (currentTab !== "HOME") return;
+    const narrowReaderOverlay = !isWideLayout && narrowShowingReader;
+    if (currentTab !== "HOME" && !narrowReaderOverlay) return;
     const reads: Promise<unknown>[] = [];
     if (readerVisible && blocked.reader && activeSummary && readerError && !readerLoading) {
       reads.push(openTopic(activeSummary, { floor: targetFloor, inPlace: true, onlyOp: onlyOpFilter, summary: summaryFilter, forceRefresh: true, trackVisit: false }));
     }
-    if (isWideLayout || !narrowShowingReader) {
+    if (currentTab === "HOME" && (isWideLayout || !narrowShowingReader)) {
       if (blocked.feed && feedError && !feedLoading) {
         reads.push(loadFeed({ silent: topics.length > 0, reason: "verification" }));
       } else if (blocked.more && loadMoreError) {
@@ -1780,7 +1790,7 @@ export const App: React.FC = () => {
       } else if (mod && e.key.toLowerCase() === "r" && inMainApp) {
         e.preventDefault();
         loadFeed();
-        if (currentTab === "HOME" && activeSummary) {
+        if ((currentTab === "HOME" || (!isWideLayout && narrowShowingReader)) && activeSummary) {
           openTopic(activeSummary, { floor: targetFloor, forceRefresh: true });
         } else if (currentTab === "MESSAGES" && msgSummary) {
           openMessageTopic(msgSummary, { floor: msgTargetFloor, forceRefresh: true });
@@ -1806,6 +1816,8 @@ export const App: React.FC = () => {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
     inMainApp,
+    isWideLayout,
+    narrowShowingReader,
     isAuthorized,
     selectedCategoryId,
     loadFeed,
@@ -2329,7 +2341,8 @@ export const App: React.FC = () => {
                 categories={categories}
                 isAuthorized={isAuthorized}
                 onSelectTopic={(t) => {
-                  setCurrentTab("HOME");
+                  setHomeReaderHistory([]);
+                  if (isWideLayout) setCurrentTab("HOME");
                   openTopic(t);
                 }}
                 onSelectCategoryInHome={(catId) => {
@@ -2385,6 +2398,7 @@ export const App: React.FC = () => {
                 onOpenInAppUrl={handleOpenInAppUrl}
                 onRequestLogout={() => setShowLogoutConfirm(true)}
                 onOpenTopicById={(tid, title, floor) => {
+                  setHomeReaderHistory([]);
                   openTopicById(tid, title, floor, true);
                 }}
                 onResumeComposerDraft={(req) => launchOrAppendComposer(req)}
@@ -2399,7 +2413,10 @@ export const App: React.FC = () => {
                   setUpdateError(null);
                   void update.checkManually();
                 }}
-                onOpenMessages={() => setCurrentTab("MESSAGES")}
+                onOpenMessages={() => {
+                  setNarrowShowingReader(false);
+                  setCurrentTab("MESSAGES");
+                }}
               />
             ) : isWideLayout ? (
               <>
@@ -2525,7 +2542,10 @@ export const App: React.FC = () => {
                         })
                       }
                       onOpenSearch={() => setShowGlobalSearch(true)}
-                      onOpenNotifications={() => setCurrentTab("MESSAGES")}
+                      onOpenNotifications={() => {
+                        setNarrowShowingReader(false);
+                        setCurrentTab("MESSAGES");
+                      }}
                       onOpenAuth={() => requestGuestLogin()}
                       onTriggerVerify={handleReactiveVerify}
                     />
@@ -2734,6 +2754,7 @@ export const App: React.FC = () => {
                 initialComposeRecipient={pendingPmRecipient}
                 onConsumeInitialRecipient={() => setPendingPmRecipient(null)}
                 onOpenNotificationTopic={(tid, title, postNum) => {
+                  setHomeReaderHistory([]);
                   openTopicById(tid, title, postNum, true);
                 }}
                 onUnreadCleared={() => {
@@ -2758,109 +2779,6 @@ export const App: React.FC = () => {
                 onTriggerVerify={handleReactiveVerify}
                 cfAttentionNeeded={cfAttentionNeeded && !cfAttentionDismissed}
                 lastVerifiedAtMs={lastVerifiedAtMs}
-              />
-            ) : narrowShowingReader && activeSummary ? (
-              <TopicReaderPane
-                summary={activeSummary}
-                detail={activeDetail}
-                isLoading={readerLoading}
-                isFilterSwitching={readerFilterLoading}
-                filterSettledNonce={filterSettledNonce}
-                errorMessage={readerError}
-                errorIsChallenge429={readerErrorIsChallenge429}
-                retryAt={readerRetryAt}
-                targetFloor={targetFloor}
-                highlightTargetFloor={targetFloorHighlight}
-                targetJumpNonce={targetJumpNonce}
-                onlyOpFilter={onlyOpFilter}
-                summaryFilter={summaryFilter}
-                isAuthorized={isAuthorized}
-                currentUser={currentUser}
-                confirmedReadFloor={Math.max(
-                  activeDetail?.lastReadPostNumber ?? 0,
-                  activeSummary ? readFloors[String(activeSummary.id)] ?? 0 : 0
-                )}
-                showBackButton={true}
-                canGoBackHistory={homeReaderHistory.length > 0}
-                previousTopicTitle={
-                  homeReaderHistory[homeReaderHistory.length - 1]?.summary.title ?? null
-                }
-                onGoBackHistory={goBackInReaderHistory}
-                onBack={() => setNarrowShowingReader(false)}
-                onRefresh={(opts) => {
-                  markManualRetryIntent();
-                  return openTopic(activeSummary, {
-                    floor: opts?.currentFloor ?? targetFloor,
-                    onlyOp: onlyOpFilter,
-                    summary: summaryFilter,
-                    forceRefresh: true,
-                    inPlace: opts?.inPlace ?? true,
-                  });
-                }}
-                onToggleOnlyOp={() =>
-                  openTopic(activeSummary, {
-                    onlyOp: !onlyOpFilter,
-                    summary: false,
-                    filterSwitch: true,
-                  })
-                }
-                onToggleSummaryFilter={() =>
-                  openTopic(activeSummary, {
-                    onlyOp: false,
-                    summary: !summaryFilter,
-                    filterSwitch: true,
-                  })
-                }
-                onAppendPosts={(incoming, position) => {
-                  setActiveDetail((prev) => {
-                    if (!prev) return prev;
-                    if (position === "replace") return { ...prev, posts: incoming };
-                    const map = new Map(prev.posts.map((p) => [p.id, p]));
-                    for (const item of incoming) {
-                      map.set(item.id, mergePostPreservingBadges(map.get(item.id), item));
-                    }
-                    return {
-                      ...prev,
-                      posts: Array.from(map.values()).sort(
-                        (a, b) => a.postNumber - b.postNumber
-                      ),
-                    };
-                  });
-                }}
-                onUpdateDetail={(updater) => {
-                  setActiveDetail((prev) => (prev ? updater(prev) : prev));
-                }}
-                onRemovePost={(postId) => {
-                  setActiveDetail((prev) =>
-                    prev
-                      ? {
-                          ...prev,
-                          postsCount: Math.max(1, prev.postsCount - 1),
-                          posts: prev.posts.filter((p) => p.id !== postId),
-                        }
-                      : prev
-                  );
-                }}
-                onOpenComposer={(req) => launchOrAppendComposer(req)}
-                onInspectUser={(uname) => setInspectedUsername(uname)}
-                onInspectBadge={(b) => setInspectedBadge(b)}
-                onOpenImageLightbox={(src, gallery) =>
-                  setLightboxState({
-                    src,
-                    images: gallery?.images,
-                    index: gallery?.index,
-                  })
-                }
-                onNavigateTopicLink={navigateTopicLinkInReader}
-                onSelectCategory={handleSelectCategoryFromReader}
-                onSelectTag={handleSelectTagFromReader}
-                onOpenInAppUrl={handleOpenInAppUrl}
-                onPmArchiveChanged={() => setPmRefreshNonce((n) => n + 1)}
-                onRequestGuestLogin={requestGuestLogin}
-                onTriggerVerify={handleReactiveVerify}
-                cfAttentionNeeded={cfAttentionNeeded && !cfAttentionDismissed}
-                onDismissCfAttention={() => setCfAttentionDismissed(true)}
-                onFloorSeen={handleFloorSeen}
               />
             ) : (
               <HomeFeedPane
@@ -2900,10 +2818,122 @@ export const App: React.FC = () => {
                   updatePreferences({ ...preferences, compactFeed: !preferences.compactFeed })
                 }
                 onOpenSearch={() => setShowGlobalSearch(true)}
-                onOpenNotifications={() => setCurrentTab("MESSAGES")}
+                onOpenNotifications={() => {
+                  setNarrowShowingReader(false);
+                  setCurrentTab("MESSAGES");
+                }}
                 onOpenAuth={() => requestGuestLogin()}
                 onTriggerVerify={handleReactiveVerify}
               />
+            )}
+            {!isWideLayout && narrowShowingReader && activeSummary && (
+              <div
+                className="absolute inset-0 z-20 flex min-w-0 h-full"
+                style={{ backgroundColor: "var(--canvas)" }}
+              >
+                <TopicReaderPane
+                  summary={activeSummary}
+                  detail={activeDetail}
+                  isLoading={readerLoading}
+                  isFilterSwitching={readerFilterLoading}
+                  filterSettledNonce={filterSettledNonce}
+                  errorMessage={readerError}
+                  errorIsChallenge429={readerErrorIsChallenge429}
+                  retryAt={readerRetryAt}
+                  targetFloor={targetFloor}
+                  highlightTargetFloor={targetFloorHighlight}
+                  targetJumpNonce={targetJumpNonce}
+                  onlyOpFilter={onlyOpFilter}
+                  summaryFilter={summaryFilter}
+                  isAuthorized={isAuthorized}
+                  currentUser={currentUser}
+                  confirmedReadFloor={Math.max(
+                    activeDetail?.lastReadPostNumber ?? 0,
+                    activeSummary ? readFloors[String(activeSummary.id)] ?? 0 : 0
+                  )}
+                  showBackButton={true}
+                  canGoBackHistory={homeReaderHistory.length > 0}
+                  previousTopicTitle={
+                    homeReaderHistory[homeReaderHistory.length - 1]?.summary.title ?? null
+                  }
+                  onGoBackHistory={goBackInReaderHistory}
+                  onBack={() => setNarrowShowingReader(false)}
+                  onRefresh={(opts) => {
+                    markManualRetryIntent();
+                    return openTopic(activeSummary, {
+                      floor: opts?.currentFloor ?? targetFloor,
+                      onlyOp: onlyOpFilter,
+                      summary: summaryFilter,
+                      forceRefresh: true,
+                      inPlace: opts?.inPlace ?? true,
+                    });
+                  }}
+                  onToggleOnlyOp={() =>
+                    openTopic(activeSummary, {
+                      onlyOp: !onlyOpFilter,
+                      summary: false,
+                      filterSwitch: true,
+                    })
+                  }
+                  onToggleSummaryFilter={() =>
+                    openTopic(activeSummary, {
+                      onlyOp: false,
+                      summary: !summaryFilter,
+                      filterSwitch: true,
+                    })
+                  }
+                  onAppendPosts={(incoming, position) => {
+                    setActiveDetail((prev) => {
+                      if (!prev) return prev;
+                      if (position === "replace") return { ...prev, posts: incoming };
+                      const map = new Map(prev.posts.map((p) => [p.id, p]));
+                      for (const item of incoming) {
+                        map.set(item.id, mergePostPreservingBadges(map.get(item.id), item));
+                      }
+                      return {
+                        ...prev,
+                        posts: Array.from(map.values()).sort(
+                          (a, b) => a.postNumber - b.postNumber
+                        ),
+                      };
+                    });
+                  }}
+                  onUpdateDetail={(updater) => {
+                    setActiveDetail((prev) => (prev ? updater(prev) : prev));
+                  }}
+                  onRemovePost={(postId) => {
+                    setActiveDetail((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            postsCount: Math.max(1, prev.postsCount - 1),
+                            posts: prev.posts.filter((p) => p.id !== postId),
+                          }
+                        : prev
+                    );
+                  }}
+                  onOpenComposer={(req) => launchOrAppendComposer(req)}
+                  onInspectUser={(uname) => setInspectedUsername(uname)}
+                  onInspectBadge={(b) => setInspectedBadge(b)}
+                  onOpenImageLightbox={(src, gallery) =>
+                    setLightboxState({
+                      src,
+                      images: gallery?.images,
+                      index: gallery?.index,
+                    })
+                  }
+                  onNavigateTopicLink={navigateTopicLinkInReader}
+                  onSelectCategory={handleSelectCategoryFromReader}
+                  onSelectTag={handleSelectTagFromReader}
+                  onOpenInAppUrl={handleOpenInAppUrl}
+                  onPmArchiveChanged={() => setPmRefreshNonce((n) => n + 1)}
+                  onRequestGuestLogin={requestGuestLogin}
+                  onTriggerVerify={handleReactiveVerify}
+                  cfAttentionNeeded={cfAttentionNeeded && !cfAttentionDismissed}
+                  onDismissCfAttention={() => setCfAttentionDismissed(true)}
+                  onFloorSeen={handleFloorSeen}
+                />
+              </div>
             )}
           </div>
         </>
@@ -3045,6 +3075,7 @@ export const App: React.FC = () => {
             setActiveDetail(null);
             setMsgSummary(null);
             setMsgDetail(null);
+            setNarrowShowingReader(false);
             setCurrentTab("HOME");
             await syncFromRustState();
           }}
@@ -3061,6 +3092,7 @@ export const App: React.FC = () => {
           onInspectUser={(uname) => setInspectedUsername(uname)}
           onSelectTag={(tg) => {
             setSelectedTag(tg);
+            setNarrowShowingReader(false);
             setCurrentTab("HOME");
           }}
           onClose={() => setShowGlobalSearch(false)}
@@ -3078,6 +3110,7 @@ export const App: React.FC = () => {
           currentUsername={currentUser?.username}
           onStartPm={(recipient) => {
             setPendingPmRecipient(recipient);
+            setNarrowShowingReader(false);
             setCurrentTab("MESSAGES");
           }}
           onOpenTopic={(tid, title, floor) => openTopicById(tid, title, floor, false)}
@@ -3158,9 +3191,6 @@ export const App: React.FC = () => {
             cfAttentionNeeded &&
             !cfAttentionDismissed &&
             (Boolean(composerReq) ||
-              currentTab === "DISCOVER" ||
-              currentTab === "PROFILE" ||
-              currentTab === "MESSAGES" ||
               !narrowShowingReader ||
               !activeSummary))) &&
         !authCompleting &&

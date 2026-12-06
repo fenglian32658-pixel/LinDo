@@ -1691,14 +1691,18 @@ class MainActivity : ComponentActivity() {
                 multiMediaPickerLauncher.launch(mimeType.ifBlank { "image/*" })
             }
         }
+        val appContext = applicationContext
         do_.linux.lindo.ui.PlatformRichMediaBridge.saveImageToGallery = { url, fileName ->
-            saveImageToAndroidGallery(applicationContext, url, fileName)
+            saveImageToAndroidGallery(appContext, url, fileName)
         }
         do_.linux.lindo.ui.PlatformRichMediaBridge.audioControllerFactory = {
-            AndroidMediaPlayerAudioController(applicationContext)
+            AndroidMediaPlayerAudioController(appContext)
         }
         do_.linux.lindo.ui.PlatformRichMediaBridge.inlineVideoPlayerContent = { url, onOpenExternal ->
             AndroidInlineVideoPlayer(url = url, onOpenExternal = onOpenExternal)
+        }
+        do_.linux.lindo.ui.PlatformRichMediaBridge.loadVideoPreview = { url ->
+            AndroidVideoPreviewCache.load(appContext, url)
         }
         PlatformMediaPicker.webViewBinaryUploadExecutor = { fileName, mimeType, rawBytes ->
             AccountSessionGate.read { executeMultipartUploadViaWebViewBridge(fileName, mimeType, rawBytes) }

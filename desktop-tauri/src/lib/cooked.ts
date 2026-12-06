@@ -827,11 +827,17 @@ export function prepareCookedHtml(
         const rawPoster = (el.getAttribute("poster") || "").trim();
         if (rawPoster) {
           const resolvedPoster = resolveForumAssetUrl(rawPoster);
-          const cachedPoster = needsSameOriginMediaBridge(resolvedPoster)
-            ? getCachedForumMediaBlobUrl(resolvedPoster)
-            : resolvedPoster;
-          if (cachedPoster) el.setAttribute("poster", cachedPoster);
-          else el.removeAttribute("poster");
+          if (needsSameOriginMediaBridge(resolvedPoster)) {
+            const cachedPoster = getCachedForumMediaBlobUrl(resolvedPoster);
+            if (cachedPoster) {
+              el.setAttribute("poster", cachedPoster);
+            } else {
+              el.removeAttribute("poster");
+              el.setAttribute("data-lindo-poster-src", resolvedPoster);
+            }
+          } else {
+            el.setAttribute("poster", resolvedPoster);
+          }
         }
       }
       const rawSrc = (el.getAttribute("src") || "").trim();

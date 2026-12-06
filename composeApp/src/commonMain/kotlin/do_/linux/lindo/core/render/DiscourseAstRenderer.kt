@@ -59,7 +59,12 @@ sealed interface PostBlockNode {
         val heights: List<Int?> = emptyList()
     ) : PostBlockNode
     data class Table(val rows: List<List<List<PostBlockNode>>>, val headerRows: Set<Int>) : PostBlockNode
-    data class Media(val label: String, val url: String?, val kind: String) : PostBlockNode {
+    data class Media(
+        val label: String,
+        val url: String?,
+        val kind: String,
+        val posterUrl: String? = null
+    ) : PostBlockNode {
         val kindEnum: MediaBlockKind get() = MediaBlockKind.fromKey(kind)
     }
     data class OneboxCard(
@@ -514,15 +519,44 @@ object DiscourseAstParser {
                         )
                     }
                 }
+                tag == "div" && node.hasClass("video-placeholder-container") && node.attr("data-video-src").isNotBlank() -> {
+                    flush()
+                    val resolved = safeUrl(node.attr("data-video-src"), allowMailto = false)
+                    val resolvedPoster = safeUrl(
+                        node.attr("data-thumbnail-src").ifBlank { node.attr("data-poster") },
+                        allowMailto = false
+                    )
+                    result += PostBlockNode.Media(
+                        label = friendlyMediaLabel(resolved, MediaBlockKind.VIDEO, node.attr("title").trim()),
+                        url = resolved,
+                        kind = MediaBlockKind.VIDEO.wireKey,
+                        posterUrl = resolvedPoster
+                    )
+                }
                 tag in mediaTagNames -> {
                     flush()
                     val mediaKind = MediaBlockKind.fromKey(tag)
                     val raw = node.attr("src").ifBlank { node.attr("data") }.ifBlank { node.selectFirst("source")?.attr("src").orEmpty() }
                     val resolved = safeUrl(raw, allowMailto = false)
+                    val rawPoster = if (mediaKind == MediaBlockKind.VIDEO) {
+                        node.attr("poster")
+                            .ifBlank { node.attr("data-poster") }
+                            .ifBlank { node.attr("data-thumbnail-src") }
+                            .ifBlank {
+                                node.parent()
+                                    ?.takeIf { it.hasClass("video-container") || it.hasClass("video-placeholder-container") }
+                                    ?.let { parent -> parent.attr("data-thumbnail-src").ifBlank { parent.attr("data-poster") } }
+                                    .orEmpty()
+                            }
+                    } else {
+                        ""
+                    }
+                    val resolvedPoster = safeUrl(rawPoster, allowMailto = false)
                     result += PostBlockNode.Media(
-                        friendlyMediaLabel(resolved, mediaKind, node.attr("title").trim()),
-                        resolved,
-                        mediaKind.wireKey
+                        label = friendlyMediaLabel(resolved, mediaKind, node.attr("title").trim()),
+                        url = resolved,
+                        kind = mediaKind.wireKey,
+                        posterUrl = resolvedPoster
                     )
                 }
                 tag == "input" && node.attr("type").equals("checkbox", ignoreCase = true) -> {

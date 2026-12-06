@@ -101,4 +101,29 @@ class RichContentAndLoadingTest {
         val firstItemText = (list.itemBlocks[0].single() as PostBlockNode.Paragraph).text
         assertEquals("我的帖子已经打上 #开源推广 标签：是", firstItemText)
     }
+
+    @Test fun videoTagsAndPlaceholdersExtractPosterUrlAndFormatDuration() {
+        val html = """
+            <div class="video-container">
+              <video preload="metadata" poster="/uploads/default/poster.jpg" controls>
+                <source src="/uploads/default/demo.mp4">
+              </video>
+            </div>
+            <div class="video-placeholder-container" data-video-src="/uploads/default/clip.mp4" data-thumbnail-src="/uploads/default/thumb.jpg"></div>
+        """.trimIndent()
+        val mediaNodes = DiscourseAstParser.parseCookedHtml(html).filterIsInstance<PostBlockNode.Media>()
+        assertEquals(2, mediaNodes.size)
+        assertEquals("video", mediaNodes[0].kind)
+        assertEquals("https://linux.do/uploads/default/demo.mp4", mediaNodes[0].url)
+        assertEquals("https://linux.do/uploads/default/poster.jpg", mediaNodes[0].posterUrl)
+        assertEquals("video", mediaNodes[1].kind)
+        assertEquals("https://linux.do/uploads/default/clip.mp4", mediaNodes[1].url)
+        assertEquals("https://linux.do/uploads/default/thumb.jpg", mediaNodes[1].posterUrl)
+
+        assertNull(do_.linux.lindo.ui.formatVideoDurationLabel(null))
+        assertNull(do_.linux.lindo.ui.formatVideoDurationLabel(0L))
+        assertEquals("01:35", do_.linux.lindo.ui.formatVideoDurationLabel(95_000L))
+        assertEquals("19:48", do_.linux.lindo.ui.formatVideoDurationLabel(1_188_000L))
+        assertEquals("1:02:05", do_.linux.lindo.ui.formatVideoDurationLabel(3_725_000L))
+    }
 }

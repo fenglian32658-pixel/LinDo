@@ -209,3 +209,116 @@ it.each(["topic", "reply"])("returns the %s submission to the author after verif
   await expect(submit()).resolves.toMatchObject({ pendingReview: true });
   expect(invoke.mock.calls).toHaveLength(2);
 });
+
+it("narrow window returns from a message topic back to Messages without resetting its sub-tab", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("IntersectionObserver", class { observe() {} unobserve() {} disconnect() {} });
+  const originalInnerWidth = window.innerWidth;
+  Object.defineProperty(window, "innerWidth", { value: 720, configurable: true, writable: true });
+  clearTopicDetailCache();
+
+  invoke.mockReset().mockImplementation(async (cmd: string, args) => {
+    if (cmd === "bootstrap_state") {
+      return { platform: "macos", isAuthorized: true, state: { currentUser: { id: 1, username: "reader" } } };
+    }
+    if (cmd === "site_request") {
+      const path = new URL(args.url).pathname;
+      if (path === "/latest.json") {
+        return { status: 200, body: JSON.stringify({ topic_list: { topics: [{ id: 10, title: "首页热门帖子", posts_count: 1 }] } }) };
+      }
+      if (path === "/notifications.json") {
+        return {
+          status: 200,
+          body: JSON.stringify({
+            notifications: [
+              {
+                id: 501,
+                notification_type: 2,
+                read: false,
+                topic_id: 909,
+                post_number: 2,
+                fancy_title: "消息来源验证帖",
+                data: { display_username: "bob", topic_title: "消息来源验证帖" },
+              },
+            ],
+          }),
+        };
+      }
+      if (path.startsWith("/topics/private-messages/")) {
+        return {
+          status: 200,
+          body: JSON.stringify({
+            users: [{ id: 2, username: "bob", name: "Bob", avatar_template: "" }],
+            topic_list: {
+              topics: [
+                {
+                  id: 991,
+                  title: "私信来源对话",
+                  slug: "pm-origin",
+                  posts_count: 2,
+                  archetype: "private_message",
+                  posters: [{ user_id: 2 }],
+                },
+              ],
+            },
+          }),
+        };
+      }
+      if (path.startsWith("/t/991")) {
+        return {
+          status: 200,
+          body: JSON.stringify({
+            id: 991,
+            title: "私信来源对话",
+            slug: "pm-origin",
+            archetype: "private_message",
+            posts_count: 1,
+            post_stream: {
+              stream: [1001],
+              posts: [{ id: 1001, post_number: 1, username: "bob", cooked: "<p>私信正文内容</p>", created_at: "2026-12-05T10:00:00Z" }],
+            },
+          }),
+        };
+      }
+      return { status: 200, body: "{}" };
+    }
+    return {};
+  });
+
+  const node = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(node);
+  const buttonContaining = (label: string) =>
+    [...node.querySelectorAll("button")].find((el) => el.textContent?.includes(label));
+
+  try {
+    await act(async () => root.render(React.createElement(App)));
+    const messagesTab = buttonContaining("消息");
+    expect(messagesTab).toBeDefined();
+    await act(async () => messagesTab!.click());
+
+    // Switch to 私信 sub-tab inside MessagesView
+    const pmSubTab = buttonContaining("私信");
+    expect(pmSubTab).toBeDefined();
+    await act(async () => pmSubTab!.click());
+    expect(node.textContent).toContain("私信来源对话");
+
+    // Open the PM topic in narrow overlay reader
+    const pmRow = buttonContaining("私信来源对话");
+    expect(pmRow).toBeDefined();
+    await act(async () => pmRow!.click());
+    expect(node.textContent).toContain("私信正文内容");
+
+    // Click Back in TopicReaderPane -> must return directly to Messages > 私信 (not HOME)
+    const backBtn = node.querySelector<HTMLButtonElement>('button[aria-label="返回列表"]');
+    expect(backBtn).toBeTruthy();
+    await act(async () => backBtn!.click());
+    expect(node.textContent).toContain("私信来源对话");
+    expect(node.textContent).not.toContain("首页热门帖子");
+  } finally {
+    Object.defineProperty(window, "innerWidth", { value: originalInnerWidth, configurable: true, writable: true });
+    await act(async () => root.unmount());
+    node.remove();
+    clearTopicDetailCache();
+    vi.unstubAllGlobals();
+  }
+});

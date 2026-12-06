@@ -1247,4 +1247,53 @@ class Wave2ParityUiRegressionTest {
                 runCatching { slowImageThread.interrupt() }
             }
         }
+
+    @Test
+    fun inlineVideoPlayerCardRendersExtractedFirstFrameAndDurationBadge() =
+        runDesktopComposeUiTest(width = 430, height = 760) {
+            val previewRequests = CopyOnWriteArrayList<String>()
+            val startedInlineUrls = CopyOnWriteArrayList<String>()
+            val syntheticFrame = androidx.compose.ui.graphics.ImageBitmap(32, 18)
+
+            PlatformRichMediaBridge.loadVideoPreview = { url ->
+                previewRequests.add(url)
+                VideoPreviewMetadata(
+                    thumbnail = syntheticFrame,
+                    durationMs = 1_188_000L,
+                    aspectRatio = 16f / 9f
+                )
+            }
+            PlatformRichMediaBridge.inlineVideoPlayerContent = { url, _ ->
+                LaunchedEffect(url) { startedInlineUrls.add(url) }
+                androidx.compose.material3.Text("INLINE_PLAYER_MOUNTED")
+            }
+
+            val videoUrl = "https://linux.do/uploads/default/original/demo_video.mp4"
+            setContent {
+                TestTheme {
+                    InlineVideoPlayerCard(
+                        label = LinDoReaderCopy.AST_VIDEO_OR_EMBED.text,
+                        url = videoUrl,
+                        fallbackUrl = videoUrl,
+                        onOpenExternal = {}
+                    )
+                }
+            }
+
+            waitForText("19:48")
+            waitForText("视频 · 19:48")
+            assertEquals(listOf(videoUrl), previewRequests.toList())
+            edt {
+                onNodeWithText("19:48").assertIsDisplayed()
+                onNodeWithText("视频 · 19:48").assertIsDisplayed()
+                assertTrue(
+                    onAllNodesWithText(LinDoReaderCopy.AST_VIDEO_OR_EMBED.text).fetchSemanticsNodes().isEmpty(),
+                    "Extracted video first frame must not be obscured by placeholder label"
+                )
+                onNodeWithText("▶").performClick()
+            }
+            waitForText("INLINE_PLAYER_MOUNTED")
+            waitForText("正在内嵌播放")
+            assertEquals(listOf(videoUrl), startedInlineUrls.toList())
+        }
 }
