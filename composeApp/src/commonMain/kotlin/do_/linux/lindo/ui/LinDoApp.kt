@@ -2184,6 +2184,7 @@ internal fun LinDoApp(
     }
     LaunchedEffect(authVersion) {
         topicDetailUiCache.clear()
+        PlatformSessionRecovery.preferredVerifyPageUrl = null
     }
 
     fun openWebPage(url: String) {
@@ -2205,10 +2206,14 @@ internal fun LinDoApp(
             PlatformSessionRecovery.verifyPillVisible = false
         }
         if (isExplicitVerifyTarget) {
-            // The renderer opens the affected topic in the active browser profile.
+            // Preserve the affected topic/page URL for the verification renderer while keeping
+            // activeWebLoginUrl canonical so single-flight modal guards stay invariant.
+            PlatformSessionRecovery.preferredVerifyPageUrl =
+                do_.linux.lindo.core.network.AndroidVerificationEnginePolicy.resolveExplicitVerifyPageUrl(trimmed)
             pendingVerifyTargetUrl = "https://linux.do/challenge#lindo-verify"
             showSiteVerifySheet = true
         } else if (isSiteRecovery) {
+            PlatformSessionRecovery.preferredVerifyPageUrl = null
             pendingVerifyTargetUrl = "https://linux.do/challenge#lindo-verify"
             showSiteVerifySheet = true
         } else if (hasEmbeddedWebLogin) {
@@ -3136,16 +3141,17 @@ internal fun LinDoApp(
 
     LaunchedEffect(siteVerificationRestoreVersion) {
         if (siteVerificationRestoreVersion == 0) return@LaunchedEffect
-        if ((!isAuthorized && !isGuestMode) || LinuxDoRepository.hasActiveServerRateLimitWait() || currentTab != MainTab.HOME) return@LaunchedEffect
+        if ((!isAuthorized && !isGuestMode) || LinuxDoRepository.hasActiveServerRateLimitWait()) return@LaunchedEffect
         val summary = activeTopicSummary
         val detailNeedsReload = activeTopicDetail?.let { detail ->
             detail.loadError.isVerificationRecoverableError(detail.loadErrorIsChallenge429)
         } == true
         val feedNeedsReload = feedError.isVerificationRecoverableError(feedErrorIsChallenge429)
         val loadMoreNeedsReload = loadMoreErrorMessage.isVerificationRecoverableError(loadMoreErrorIsChallenge429)
-        val reloadDetail = (mobileShowingDetail || isWideLayout) && summary != null && !isLoadingDetail && detailNeedsReload
-        val reloadFeed = (isWideLayout || !mobileShowingDetail) && !isLoadingTopics && feedNeedsReload
-        val reloadLoadMore = !reloadFeed && (isWideLayout || !mobileShowingDetail) && loadMoreError && !isLoadingMoreTopics && loadMoreNeedsReload
+        val detailVisible = (mobileShowingDetail && !isWideLayout) || (isWideLayout && currentTab == MainTab.HOME)
+        val reloadDetail = detailVisible && summary != null && !isLoadingDetail && detailNeedsReload
+        val reloadFeed = currentTab == MainTab.HOME && (isWideLayout || !mobileShowingDetail) && !isLoadingTopics && feedNeedsReload
+        val reloadLoadMore = currentTab == MainTab.HOME && !reloadFeed && (isWideLayout || !mobileShowingDetail) && loadMoreError && !isLoadingMoreTopics && loadMoreNeedsReload
         if (reloadDetail) {
             openTopic(summary!!, activeTargetPostNumber, isManualRetry = true)
         }
@@ -5628,6 +5634,7 @@ internal fun LinDoApp(
 
                 if (showSiteVerifySheet && !authCompleting) {
                     SiteVerificationSheet(
+                        restoreVersionProvider = { siteVerificationRestoreVersion },
                         onOpenBrowserVerify = {
                             showSiteVerifySheet = false
 
@@ -5638,8 +5645,9 @@ internal fun LinDoApp(
                                 UserApiKeyAuthManager.startBrowserOneClickAuth()
                             }
                         },
-                        onRetryVerified = {
+                        onRetryVerified = { versionBeforeVerify ->
                             showSiteVerifySheet = false
+                            PlatformSessionRecovery.preferredVerifyPageUrl = null
 
                             PlatformWebLoginHost.armOneShotForceRefresh(false)
                             PlatformSessionRecovery.verifying = false
@@ -5650,13 +5658,14 @@ internal fun LinDoApp(
                             LinuxDoRepository.clearLocalChallengeRateLimitCooldown()
                             lastSiteVerifiedAtMs = System.currentTimeMillis()
                             verificationFeedbackNotice = "安全验证已刷新"
-                            if (!hasEmbeddedWebLogin) {
+                            if (!hasEmbeddedWebLogin || siteVerificationRestoreVersion == versionBeforeVerify) {
                                 finishVerifyWaiters(VerificationDialogResult.Passed)
                                 siteVerificationRestoreVersion++
                             }
                         },
                         onDismiss = {
                             showSiteVerifySheet = false
+                            PlatformSessionRecovery.preferredVerifyPageUrl = null
                             if (!hasEmbeddedWebLogin) finishVerifyWaiters(VerificationDialogResult.Dismissed)
                             PlatformSessionRecovery.verifying = false
                             do_.linux.lindo.core.network.NetworkPolicyEngine.recordUserDismissedVerify()
@@ -17053,19 +17062,22 @@ private fun UserApiKeyAuthSheet(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun SiteVerificationSheet(
+    restoreVersionProvider: () -> Int,
     onOpenBrowserVerify: () -> Unit,
-    onRetryVerified: () -> Unit,
+    onRetryVerified: (Int) -> Unit,
     onDismiss: () -> Unit
 ) {
+    val getRestoreVersion by rememberUpdatedState(restoreVersionProvider)
     val verified by rememberUpdatedState(onRetryVerified)
     val dismiss by rememberUpdatedState(onDismiss)
     val openWeb by rememberUpdatedState(onOpenBrowserVerify)
     LaunchedEffect(Unit) {
         PlatformSessionRecovery.verificationMessage = null
+        val versionBeforeVerify = getRestoreVersion()
         try {
             val handler = PlatformSessionRecovery.verifySession
             if (handler == null) openWeb()
-            else if (handler()) verified()
+            else if (handler()) verified(versionBeforeVerify)
             else { dismiss() }
         } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
         catch (_: Exception) { PlatformSessionRecovery.verificationMessage = "连接未完成，请重试"; dismiss() }

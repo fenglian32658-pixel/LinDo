@@ -541,6 +541,42 @@ internal object AndroidVerificationEnginePolicy {
         return raw
     }
 
+    private val canonicalTopicVerifyPath = Regex("""^/t/topic/(\d+)(?:/.*)?$""", RegexOption.IGNORE_CASE)
+
+    /**
+     * Resolves an explicit `#lindo-verify` target URL (such as `https://linux.do/t/topic/3065931#lindo-verify`)
+     * into a specific non-root `https://linux.do/...` page URL, or `null` when it maps to the generic forum root.
+     */
+    fun resolveExplicitVerifyPageUrl(verifyUrl: String?): String? {
+        val resolved = resolveVerificationStartUrl(verifyUrl)
+        if (resolved == DEFAULT_FORUM_URL) return null
+        val parsed = runCatching { java.net.URI(resolved) }.getOrNull() ?: return resolved
+        val topicId = canonicalTopicVerifyPath.matchEntire(parsed.rawPath.orEmpty())?.groupValues?.get(1)
+        return if (topicId != null) "https://linux.do/t/$topicId" else resolved
+    }
+
+    /**
+     * When visible verification targets a sub-path (e.g. a restricted or deleted topic `/t/3304843`) and
+     * Discourse origin returns a non-challenge HTTP 404 after Cloudflare lets the request through, redirect
+     * once to the forum root so verification still completes only on a genuine 200 OK Discourse document.
+     */
+    fun shouldFallbackSubpathHttpErrorToForumRoot(
+        url: String?,
+        statusCode: Int,
+        challenged: Boolean,
+        alreadyFallbackAttempted: Boolean
+    ): Boolean {
+        if (alreadyFallbackAttempted || challenged || statusCode != 404) return false
+        val raw = url?.trim().orEmpty().substringBefore('#')
+        if (raw.isEmpty()) return false
+        val parsed = runCatching { java.net.URI(raw) }.getOrNull() ?: return false
+        if (!parsed.scheme.equals("https", ignoreCase = true)) return false
+        if (!parsed.host.equals("linux.do", ignoreCase = true)) return false
+        if (parsed.port != -1 && parsed.port != 443) return false
+        val path = parsed.rawPath.orEmpty().trimEnd('/')
+        return path.isNotEmpty()
+    }
+
     fun shouldAllowModalNavigation(
         isForMainFrame: Boolean,
         scheme: String?,
@@ -3984,10 +4020,13 @@ object LinuxDoRepository {
                     var candidate = callWebView()
                     if (candidate != null && !isSessionProbeUrl && isDiscourseNotLoggedInResponse(candidate.first, candidate.second)) {
                         scheduleAuthVerificationIfNeeded()
-                        if (isReadMethod && mergedHeaders.containsKey("Discourse-Logged-In")) {
+                        if (isReadMethod && mergedHeaders.containsKey("Discourse-Logged-In") && !isAuthOnlyReadUrl(url)) {
                             val guestHeaders = mergedHeaders.toMutableMap().apply { remove("Discourse-Logged-In") }
                             val strippedRetry = callWebView(guestHeaders)
-                            if (strippedRetry != null) {
+                            // Only adopt the guest-header fallback when stripping Discourse-Logged-In actually
+                            // recovers a public read; keep the original 403 not_logged_in on restricted endpoints
+                            // instead of overwriting it with 403 invalid_access.
+                            if (strippedRetry != null && isExpectedResponse(strippedRetry.first, strippedRetry.second)) {
                                 candidate = strippedRetry
                             }
                         }
@@ -4141,22 +4180,31 @@ object LinuxDoRepository {
                             if (isForegroundRequest && status != 429 && looksLikeCloudflareChallenge(text)) noteChallengeHit()
                         }
                     }
-                    // 若携带 Discourse-Logged-In 头遭遇非 Cloudflare 403（例如 Cookie 过期被 Discourse check_xhr 拦截），剥离该头自动重试一次并异步复核会话
-                    if (status == 403 && !looksLikeCloudflareChallenge(text) && requestHeaders.containsKey("Discourse-Logged-In") && method.equals("GET", true)) {
+                    // 若携带 Discourse-Logged-In 头遭遇非 Cloudflare 403（例如 Cookie 过期被 Discourse check_xhr 拦截），
+                    // 仅对允许游客访问的公开只读接口剥离该头重试一次，避免对鉴权接口（如 /notifications.json）连发必败请求触发 Cloudflare 429。
+                    if (status == 403 && !looksLikeCloudflareChallenge(text) &&
+                        requestHeaders.containsKey("Discourse-Logged-In") &&
+                        method.equals("GET", true) &&
+                        !isAuthOnlyReadUrl(url)
+                    ) {
                         if (!isSessionProbeUrl && isDiscourseNotLoggedInResponse(status, text)) {
                             scheduleAuthVerificationIfNeeded()
                         }
-                        requestHeaders.remove("Discourse-Logged-In")
-                        response = executeApiRequest(clientOverride, url, method, formParams, requestHeaders)
-                        response.headers.getAll("Set-Cookie")?.forEach { setCookie ->
+                        val guestHeaders = requestHeaders.toMutableMap().apply { remove("Discourse-Logged-In") }
+                        val retryResponse = executeApiRequest(clientOverride, url, method, formParams, guestHeaders)
+                        retryResponse.headers.getAll("Set-Cookie")?.forEach { setCookie ->
                             ingestSetCookieHeader(setCookie, domain = "linux.do")
                         }
-                        status = response.status.value
-                        val decorated = decorateOkHttpChallengeBody(status, response.headers, response.bodyAsText())
-                        text = decorated.first
-                        cfMitigated = decorated.second
-                        cfRay = decorated.third
-                        if (isForegroundRequest && status != 429 && looksLikeCloudflareChallenge(text)) noteChallengeHit()
+                        val retryStatus = retryResponse.status.value
+                        val retryDecorated = decorateOkHttpChallengeBody(retryStatus, retryResponse.headers, retryResponse.bodyAsText())
+                        if (isForegroundRequest && retryStatus != 429 && looksLikeCloudflareChallenge(retryDecorated.first)) noteChallengeHit()
+                        if (isExpectedResponse(retryStatus, retryDecorated.first)) {
+                            response = retryResponse
+                            status = retryStatus
+                            text = retryDecorated.first
+                            cfMitigated = retryDecorated.second
+                            cfRay = retryDecorated.third
+                        }
                     }
                     if (!isSessionProbeUrl && isDiscourseNotLoggedInResponse(status, text)) {
                         scheduleAuthVerificationIfNeeded()
@@ -5102,6 +5150,41 @@ object LinuxDoRepository {
         newIds to fetched
     }
 
+    internal fun isAuthOnlyReadUrl(url: String): Boolean {
+        val afterScheme = if ("://" in url) url.substringAfter("://") else url
+        val pathStart = afterScheme.indexOf('/')
+        val rawPath = if ("://" in url) {
+            if (pathStart >= 0) afterScheme.substring(pathStart) else "/"
+        } else {
+            if (url.startsWith("/")) url else "/$url"
+        }
+        val path = rawPath.substringBefore('?').substringBefore('#').lowercase()
+        return path == "/notifications" ||
+            path == "/notifications.json" ||
+            path.startsWith("/notifications/") ||
+            path == "/drafts" ||
+            path == "/drafts.json" ||
+            path.startsWith("/drafts/") ||
+            path == "/bookmarks" ||
+            path == "/bookmarks.json" ||
+            path.startsWith("/bookmarks/") ||
+            path.startsWith("/topics/private-messages") ||
+            path == "/chat" ||
+            path == "/chat.json" ||
+            path.startsWith("/chat/") ||
+            path.startsWith("/my/") ||
+            path == "/unread.json" ||
+            path == "/new.json" ||
+            path == "/read.json" ||
+            path == "/posted.json" ||
+            path == "/session/current.json" ||
+            (path.startsWith("/u/") && (
+                path.endsWith("/bookmarks.json") ||
+                    path.contains("/preferences/") ||
+                    path.endsWith("/emails.json")
+                ))
+    }
+
     internal fun isDiscourseNotLoggedInResponse(status: Int, rawBody: String?): Boolean {
         if (rawBody.isNullOrBlank() || looksLikeCloudflareChallenge(rawBody)) return false
         if (status == 401) return true
@@ -5128,7 +5211,8 @@ object LinuxDoRepository {
                 errorType == DiscourseErrorType.NOT_LOGGED_IN ||
                 errorType == DiscourseErrorType.INVALID_ACCESS
             status == 404 -> root.containsKey("errors") || rawErrorType.isNotEmpty()
-            status == 403 -> errorType == DiscourseErrorType.NOT_LOGGED_IN
+            status == 403 -> errorType == DiscourseErrorType.NOT_LOGGED_IN ||
+                errorType == DiscourseErrorType.INVALID_ACCESS
             status in 200..299 -> {
                 if (!root.containsKey("current_user")) false
                 else {

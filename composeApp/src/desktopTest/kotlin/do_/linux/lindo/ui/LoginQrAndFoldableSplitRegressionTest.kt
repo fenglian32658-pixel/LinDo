@@ -688,6 +688,107 @@ class LoginQrAndFoldableSplitRegressionTest {
             }
         }
 
+    @Test
+    fun mobileMessagesTopicAutoReloadsAfterChallenge429VerificationAndRecentPass() =
+        runDesktopComposeUiTest(width = 390, height = 840) {
+            isAndroidRuntimeOverrideForTest = true
+            SavedAccounts.configure(null) {}
+            UserApiKeyAuthManager.onSessionAuthenticated(
+                AuthenticatedUserProfile(userId = 42, username = "lucas", displayName = "Lucas", trustLevel = 3),
+                rawCookies = "_t=valid_session_cookie"
+            )
+
+            val topicFetchAttempts = java.util.concurrent.atomic.AtomicInteger(0)
+            val blockTopicWithChallenge429 = java.util.concurrent.atomic.AtomicBoolean(true)
+            val embeddedVerifyOpens = java.util.concurrent.atomic.AtomicInteger(0)
+            val useRecentPassShortCircuit = java.util.concurrent.atomic.AtomicBoolean(false)
+            val baseExecutor = UserApiKeyAuthManager.webViewHttpExecutor!!
+            UserApiKeyAuthManager.webViewHttpExecutor = { url, method, formParams, headers ->
+                val path = URI(url).path ?: "/"
+                if (path.startsWith("/t/901")) {
+                    topicFetchAttempts.incrementAndGet()
+                    if (blockTopicWithChallenge429.get()) {
+                        429 to "${do_.linux.lindo.core.network.CF_MITIGATED_CHALLENGE_PREFIX}<html><title>Just a moment...</title></html>"
+                    } else {
+                        baseExecutor(url, method, formParams, headers)
+                    }
+                } else {
+                    baseExecutor(url, method, formParams, headers)
+                }
+            }
+
+            var completeEmbeddedVerify: (() -> Unit)? = null
+            PlatformWebLoginHost.webLoginRenderer = { _, _, onSuccess ->
+                androidx.compose.runtime.LaunchedEffect(Unit) {
+                    embeddedVerifyOpens.incrementAndGet()
+                    completeEmbeddedVerify = onSuccess
+                }
+                androidx.compose.material3.Text("EMBEDDED_VERIFY_WEBVIEW")
+            }
+            PlatformSessionRecovery.verifySession = {
+                if (useRecentPassShortCircuit.get()) {
+                    // Simulate VerifyJoin.RecentPass returning true without reopening activeWebLoginUrl.
+                    true
+                } else {
+                    val done = kotlinx.coroutines.CompletableDeferred<Boolean>()
+                    val detach = PlatformSessionRecovery.openEmbeddedVerifyModal?.invoke { res ->
+                        done.complete(res == VerificationDialogResult.Passed)
+                    }
+                    try {
+                        done.await()
+                    } finally {
+                        detach?.invoke()
+                    }
+                }
+            }
+
+            setContent { LinDoApp(systemAnimationsEnabled = false) }
+            waitForText("折叠屏沉浸阅读测试主帖")
+
+            // 1. Open topic 901 from Messages tab so currentTab == MainTab.MESSAGES (not HOME).
+            edt { onNodeWithText("消息").performClick() }
+            waitForText("来自消息页的通知回复主帖")
+            edt { onNodeWithText("来自消息页的通知回复主帖").performClick() }
+            waitForText("站点安全检查返回 HTTP 429，请稍后再试")
+            val attemptsBeforeVerify = topicFetchAttempts.get()
+            assertTrue(attemptsBeforeVerify >= 1)
+
+            // 2. Tap 「去验证」 -> interactive WebView verify passes -> topic MUST auto-reload despite currentTab == MESSAGES!
+            edt { onNodeWithText("去验证").performClick() }
+            waitForText("EMBEDDED_VERIFY_WEBVIEW")
+            assertEquals(1, embeddedVerifyOpens.get())
+            assertEquals(
+                "https://linux.do/t/901",
+                PlatformSessionRecovery.preferredVerifyPageUrl,
+                "Manual [去验证] from a topic error card must preserve the canonical topic verification target"
+            )
+            blockTopicWithChallenge429.set(false)
+            edt { completeEmbeddedVerify?.invoke() }
+            waitForText("这是用于验证宽屏分栏与沉浸阅读收折控制的正文内容。", substring = true)
+            assertEquals(null, PlatformSessionRecovery.preferredVerifyPageUrl, "Preferred verify target must clear after verification completes")
+            assertTrue(
+                topicFetchAttempts.get() > attemptsBeforeVerify,
+                "Passing verification while viewing a topic opened from Messages must immediately reload the topic"
+            )
+
+            // 3. Return to Messages, re-enter topic under challenge-429, and verify RecentPass (no WebView reopen) ALSO reloads!
+            assertTrue(edt { BackNavigationBridge.dispatchBack() })
+            waitForText("来自消息页的通知回复主帖")
+            blockTopicWithChallenge429.set(true)
+            useRecentPassShortCircuit.set(true)
+            edt { onNodeWithText("来自消息页的通知回复主帖").performClick() }
+            waitForText("站点安全检查返回 HTTP 429，请稍后再试")
+            val attemptsBeforeRecentPass = topicFetchAttempts.get()
+            blockTopicWithChallenge429.set(false)
+            edt { onNodeWithText("去验证").performClick() }
+            waitForText("这是用于验证宽屏分栏与沉浸阅读收折控制的正文内容。", substring = true)
+            assertEquals(1, embeddedVerifyOpens.get(), "RecentPass path should not have reopened embedded WebView")
+            assertTrue(
+                topicFetchAttempts.get() > attemptsBeforeRecentPass,
+                "RecentPass verification completion on Android must still increment restore version and reload the topic"
+            )
+        }
+
     private fun handleHttp(
         rawUrl: String,
         method: String,

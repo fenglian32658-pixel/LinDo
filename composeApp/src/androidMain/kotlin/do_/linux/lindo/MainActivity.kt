@@ -1619,6 +1619,8 @@ class MainActivity : ComponentActivity() {
                     )
                 }
                 val remainingCookies = CookieSentinel.buildCookieHeader(targetHost = "linux.do")
+                verificationPage = null
+                do_.linux.lindo.ui.PlatformSessionRecovery.preferredVerifyPageUrl = null
                 clearTempPreVerifyCfBackup()
                 prefs.edit().apply {
                     remove("api_key")
@@ -1646,13 +1648,21 @@ class MainActivity : ComponentActivity() {
         PlatformWebLoginHost.webLoginRenderer = { initialUrl, onDismiss, onLoginSuccess ->
             val window = remember(initialUrl) { MainActivity.nextModalSessionNonce() }
             val verifying = webPagePurpose(initialUrl) == WebPagePurpose.VERIFICATION
+            val effectiveVerifyPageUrl = remember(window) {
+                do_.linux.lindo.ui.PlatformSessionRecovery.preferredVerifyPageUrl
+                    ?: verificationPage?.takeIf { it.first == UserApiKeyAuthManager.sessionGeneration }?.second
+            }
             AndroidWebLoginModal(initialUrl, onDismiss = {
-                if (verifying) verificationPage = null
+                if (verifying) {
+                    verificationPage = null
+                    do_.linux.lindo.ui.PlatformSessionRecovery.preferredVerifyPageUrl = null
+                }
                 onDismiss()
             }, onLoginSuccess = { view ->
                 if (verifying) {
                     lastCompletedVerificationWindow = window
                     verificationPage = null
+                    do_.linux.lindo.ui.PlatformSessionRecovery.preferredVerifyPageUrl = null
                 }
                 replySessionTrace.windowCompleted(window, view)
                 val cm = MainActivity.currentWebViewCookieManager()
@@ -1666,7 +1676,7 @@ class MainActivity : ComponentActivity() {
                 }
                 passedWebSession = window
                 onLoginSuccess()
-            }, onLaunchFileChooser = ::launchWebFileChooser, verifyPageUrl = verificationPage?.takeIf { it.first == UserApiKeyAuthManager.sessionGeneration }?.second)
+            }, onLaunchFileChooser = ::launchWebFileChooser, verifyPageUrl = effectiveVerifyPageUrl)
         }
 
         // 6. 注册异步 Promise 级 WebView HTTP 执行器与 JSON 兜底器 + 媒体文件选择器与 Multipart 上传器
@@ -3310,15 +3320,22 @@ class MainActivity : ComponentActivity() {
                     ) {
                         ForegroundChallenge429Action.Ignore -> Unit
                         is ForegroundChallenge429Action.ShortCooldown -> {
+                            val read = AndroidForumRead.fromRequest(url, method, headers)
+                            val topic = if (isReply) formParams?.get("topic_id")?.toLongOrNull()?.takeIf { it > 0 } else null
+                            val page = topic?.let { "https://linux.do/t/$it" } ?: read?.pageUrl()
+                            if (page != null && (topic != null || read?.topic != null || verificationPage?.first != requestAccount)) {
+                                verificationPage = requestAccount to page
+                            }
                             LinuxDoRepository.noteForegroundChallenge429ShortCooldown(action.cooldownMs)
                             LinDoDiagnosticLogger.info(DiagnosticCategory.NETWORK, "SiteVerify",
                                 "Foreground challenge-429 protected healthy incumbent with short cooldown (${action.cooldownMs}ms, method=$method, streak=${NetworkPolicyEngine.cf429Classifier.currentConsecutiveHits()})")
                         }
                         ForegroundChallenge429Action.EscalatePassiveAttention -> {
+                            val read = AndroidForumRead.fromRequest(url, method, headers)
                             val topic = if (isReply) formParams?.get("topic_id")?.toLongOrNull()?.takeIf { it > 0 } else null
-                            val page = topic?.let { "https://linux.do/t/$it" } ?: AndroidForumRead.fromRequest(url, method, headers)?.pageUrl()
-                            if (topic != null || verificationPage?.first != requestAccount) {
-                                verificationPage = page?.let { requestAccount to it }
+                            val page = topic?.let { "https://linux.do/t/$it" } ?: read?.pageUrl()
+                            if (page != null && (topic != null || read?.topic != null || verificationPage?.first != requestAccount)) {
+                                verificationPage = requestAccount to page
                             }
                             LinDoDiagnosticLogger.info(DiagnosticCategory.NETWORK, "SiteVerify",
                                 "Foreground challenge-429 escalated to passive verify attention (method=$method, streak=${NetworkPolicyEngine.cf429Classifier.currentConsecutiveHits()}, autoPopup=false)")
@@ -3335,10 +3352,11 @@ class MainActivity : ComponentActivity() {
                     }
                     dispatchedClearances.forEach { CfClearanceAuthority.noteChallenged(it) }
                     ScreenTrackEngine.pauseAndDropForSiteVerification()
+                    val read = AndroidForumRead.fromRequest(url, method, headers)
                     val topic = if (isReply) formParams?.get("topic_id")?.toLongOrNull()?.takeIf { it > 0 } else null
-                    val page = topic?.let { "https://linux.do/t/$it" } ?: AndroidForumRead.fromRequest(url, method, headers)?.pageUrl()
-                    if (topic != null || verificationPage?.first != requestAccount) {
-                        verificationPage = page?.let { requestAccount to it }
+                    val page = topic?.let { "https://linux.do/t/$it" } ?: read?.pageUrl()
+                    if (page != null && (topic != null || read?.topic != null || verificationPage?.first != requestAccount)) {
+                        verificationPage = requestAccount to page
                     }
                     NetworkPolicyEngine.updateVerifyAttentionNeeded(true)
                     LinDoDiagnosticLogger.info(DiagnosticCategory.NETWORK, "SiteVerify",
@@ -4899,6 +4917,7 @@ internal fun AndroidWebLoginModal(
     var circuitBroken by remember(initialUrl) { mutableStateOf(false) }
     var confirmingDeepReset by remember(initialUrl) { mutableStateOf(false) }
     var autoResetInProgress by remember(initialUrl) { mutableStateOf(false) }
+    var fallbackToRootAttempted by remember(initialUrl) { mutableStateOf(false) }
     val onClose by androidx.compose.runtime.rememberUpdatedState(onDismiss)
     val onSuccess by androidx.compose.runtime.rememberUpdatedState(onLoginSuccess)
 
@@ -4989,6 +5008,7 @@ internal fun AndroidWebLoginModal(
         circuitBroken = false
         confirmingDeepReset = false
         autoResetInProgress = false
+        fallbackToRootAttempted = false
         rejectionTracker.onManualReload()
         pageError = null
         isLoading = true
@@ -5304,6 +5324,26 @@ internal fun AndroidWebLoginModal(
                                     "SiteVerify",
                                     "Visible page HTTP error (status=${response.statusCode}, challenge=$challenged, responses=$responseCountSnapshot, ray=${ray ?: "none"})"
                                 )
+                                if (!completed && !dismissed && !circuitBroken && !autoResetInProgress &&
+                                    AndroidVerificationEnginePolicy.shouldFallbackSubpathHttpErrorToForumRoot(
+                                        url = request.url.toString(),
+                                        statusCode = response.statusCode,
+                                        challenged = challenged,
+                                        alreadyFallbackAttempted = fallbackToRootAttempted
+                                    )
+                                ) {
+                                    fallbackToRootAttempted = true
+                                    LinDoDiagnosticLogger.info(
+                                        DiagnosticCategory.NETWORK,
+                                        "SiteVerify",
+                                        "Sub-path returned non-challenge HTTP ${response.statusCode}; redirecting verification to forum root"
+                                    )
+                                    v.post {
+                                        if (webViewRef === v && !completed && !dismissed && !circuitBroken && !autoResetInProgress) {
+                                            v.loadUrl(AndroidVerificationEnginePolicy.DEFAULT_FORUM_URL)
+                                        }
+                                    }
+                                }
                                 if (challenged && (response.statusCode == 403 || response.statusCode == 429) &&
                                     !completed && !dismissed && !circuitBroken && !autoResetInProgress
                                 ) {

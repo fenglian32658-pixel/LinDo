@@ -245,6 +245,95 @@ class AndroidNetworkRecoveryTest {
         assertEquals("https://linux.do/", AndroidVerificationEnginePolicy.resolveVerificationStartUrl("https://evil.example/t/1"))
         assertEquals("https://linux.do/t/3298139", AndroidVerificationEnginePolicy.resolveVerificationStartUrl("https://linux.do/t/3298139#lindo-verify"))
         assertEquals("https://linux.do/latest", AndroidVerificationEnginePolicy.resolveVerificationStartUrl("https://linux.do/latest"))
+
+        // Explicit manual verify target preserves canonical topic path and ignores generic /challenge or root.
+        assertEquals("https://linux.do/t/3065931", AndroidVerificationEnginePolicy.resolveExplicitVerifyPageUrl("https://linux.do/t/topic/3065931#lindo-verify"))
+        assertEquals("https://linux.do/t/3065931", AndroidVerificationEnginePolicy.resolveExplicitVerifyPageUrl("https://linux.do/t/topic/3065931/12#lindo-verify"))
+        assertEquals("https://linux.do/t/3065931", AndroidVerificationEnginePolicy.resolveExplicitVerifyPageUrl("https://linux.do/t/3065931#lindo-verify"))
+        assertEquals(null, AndroidVerificationEnginePolicy.resolveExplicitVerifyPageUrl("https://linux.do/challenge#lindo-verify"))
+        assertEquals(null, AndroidVerificationEnginePolicy.resolveExplicitVerifyPageUrl("https://linux.do/#lindo-verify"))
+        assertEquals(null, AndroidVerificationEnginePolicy.resolveExplicitVerifyPageUrl("https://evil.example/t/topic/1#lindo-verify"))
+    }
+
+    @Test fun subpathNonChallenge404FallsBackOnceToForumRootWithoutWeakeningEpochGate() {
+        assertTrue(
+            AndroidVerificationEnginePolicy.shouldFallbackSubpathHttpErrorToForumRoot(
+                url = "https://linux.do/t/3304843",
+                statusCode = 404,
+                challenged = false,
+                alreadyFallbackAttempted = false
+            )
+        )
+        assertFalse(
+            AndroidVerificationEnginePolicy.shouldFallbackSubpathHttpErrorToForumRoot(
+                url = "https://linux.do/t/3304843",
+                statusCode = 404,
+                challenged = false,
+                alreadyFallbackAttempted = true
+            )
+        )
+        assertFalse(
+            AndroidVerificationEnginePolicy.shouldFallbackSubpathHttpErrorToForumRoot(
+                url = "https://linux.do/",
+                statusCode = 404,
+                challenged = false,
+                alreadyFallbackAttempted = false
+            )
+        )
+        assertFalse(
+            AndroidVerificationEnginePolicy.shouldFallbackSubpathHttpErrorToForumRoot(
+                url = "https://linux.do/t/3304843",
+                statusCode = 403,
+                challenged = false,
+                alreadyFallbackAttempted = false
+            )
+        )
+        assertFalse(
+            AndroidVerificationEnginePolicy.shouldFallbackSubpathHttpErrorToForumRoot(
+                url = "https://linux.do/t/3304843",
+                statusCode = 429,
+                challenged = true,
+                alreadyFallbackAttempted = false
+            )
+        )
+        assertFalse(
+            AndroidVerificationEnginePolicy.shouldFallbackSubpathHttpErrorToForumRoot(
+                url = "https://linux.do/t/3304843",
+                statusCode = 404,
+                challenged = true,
+                alreadyFallbackAttempted = false
+            )
+        )
+        assertFalse(
+            AndroidVerificationEnginePolicy.shouldFallbackSubpathHttpErrorToForumRoot(
+                url = "https://evil.example/t/3304843",
+                statusCode = 404,
+                challenged = false,
+                alreadyFallbackAttempted = false
+            )
+        )
+
+        // End-to-end epoch gate trace: /t/3304843 gets 429 challenge -> user solves Turnstile ->
+        // origin returns non-challenge 404 on /t/3304843 -> fallback redirects to https://linux.do/ (200 OK) -> completes cleanly.
+        val gate = AndroidVerificationEnginePolicy.VerificationEpochGate()
+        gate.onMainFrameHttpError("https://linux.do/t/3304843", statusCode = 429, challenged = true)
+        val e1 = gate.onPageStarted("https://linux.do/t/3304843")
+        gate.onMainFrameCommitted(e1)
+        assertFalse(gate.canCompleteVerification(e1, isForumDocument = true, isChallengeDocument = false))
+        gate.onMainFrameFinished(e1)
+
+        // Post-Turnstile Discourse 404 on restricted topic /t/3304843 blocks completion on its own:
+        gate.onMainFrameHttpError("https://linux.do/t/3304843", statusCode = 404, challenged = false)
+        val e2 = gate.onPageStarted("https://linux.do/t/3304843")
+        gate.onMainFrameCommitted(e2)
+        assertTrue(gate.isEpochFailed(e2))
+        assertFalse(gate.canCompleteVerification(e2, isForumDocument = true, isChallengeDocument = false))
+
+        // Fallback navigation to forum root https://linux.do/ (200 OK) cleanly completes verification:
+        val e3 = gate.onPageStarted("https://linux.do/")
+        gate.onMainFrameCommitted(e3)
+        assertFalse(gate.isEpochFailed(e3))
+        assertTrue(gate.canCompleteVerification(e3, isForumDocument = true, isChallengeDocument = false))
     }
 
     @Test fun clearanceHygieneDetectsDuplicateOrChallengedTicketsWithoutTouchingAuthOrBotCookies() {

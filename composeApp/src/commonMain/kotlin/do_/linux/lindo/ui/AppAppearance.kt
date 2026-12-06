@@ -47,6 +47,8 @@ object PlatformSessionRecovery {
     var onExpandVerifyPill: (() -> Unit)? = null
     /** Register a waiter on the visible dialog. Its owner detaches on timeout or cancellation. */
     var openEmbeddedVerifyModal: (((VerificationDialogResult) -> Unit) -> (() -> Unit))? = null
+    /** Explicit non-root forum page requested by a user's manual `[去验证]` tap (e.g. `https://linux.do/t/3065931`). */
+    @Volatile var preferredVerifyPageUrl: String? = null
     /** 平台静默过盾成功：UI 自动重试当前因站点验证失败的视图。 */
     var onSilentVerifyPassed: (() -> Unit)? = null
     /** 长时间后台切回前台（>=60s）时，自动收起休眠前遗留的旧网络验证弹窗，避免拿着旧网络状态连续卡盾。 */

@@ -189,4 +189,94 @@ class SessionRetentionRegressionTest {
         assertEquals(DiscourseSessionPage.Unknown, readDiscourseSessionPage(200, "<script id='data-preloaded'>broken</script>"))
         assertEquals(DiscourseSessionPage.Unknown, readDiscourseSessionPage(503, guestPage))
     }
+
+    @Test fun authOnlyReadNotLoggedInSurvivesGuestFallbackAndSession403InvalidAccessTriggersGuestCheck() = runTest {
+        login()
+        // 1. Auth-only /notifications.json returning 403 not_logged_in MUST NOT fire a redundant guest retry
+        //    (which previously burned Cloudflare quota and tripped 429 bursts) and MUST preserve Authentication.
+        var notifCalls = 0
+        UserApiKeyAuthManager.webViewHttpExecutor = { url, _, _, headers ->
+            when {
+                url.contains("/notifications.json") -> {
+                    notifCalls++
+                    if (headers.containsKey("Discourse-Logged-In")) {
+                        403 to """{"errors":["You need to be logged in to do that."],"error_type":"not_logged_in"}"""
+                    } else {
+                        403 to """{"errors":["You are not permitted to view the requested resource."],"error_type":"invalid_access"}"""
+                    }
+                }
+                else -> 200 to "{}"
+            }
+        }
+        val notifErr = assertFailsWith<ApiReadException> {
+            LinuxDoRepository.fetchUserNotifications(offset = 0)
+        }
+        assertEquals(ApiFailureKind.Authentication, notifErr.kind)
+        assertEquals(1, notifCalls, "Auth-only /notifications.json must not fire a redundant guest retry after 403 not_logged_in")
+
+        // Verify auth-only URL classification: auth-only endpoints skip guest fallback, public feeds/topics keep it.
+        assertTrue(LinuxDoRepository.isAuthOnlyReadUrl("https://linux.do/notifications.json?offset=0&limit=60&silent=true"))
+        assertTrue(LinuxDoRepository.isAuthOnlyReadUrl("https://linux.do/drafts.json"))
+        assertTrue(LinuxDoRepository.isAuthOnlyReadUrl("https://linux.do/u/reader/bookmarks.json?page=0"))
+        assertTrue(LinuxDoRepository.isAuthOnlyReadUrl("https://linux.do/topics/private-messages/reader.json"))
+        assertTrue(LinuxDoRepository.isAuthOnlyReadUrl("https://linux.do/unread.json"))
+        assertFalse(LinuxDoRepository.isAuthOnlyReadUrl("https://linux.do/latest.json?no_definitions=true"))
+        assertFalse(LinuxDoRepository.isAuthOnlyReadUrl("https://linux.do/t/3065931.json?track_visit=true"))
+        assertFalse(LinuxDoRepository.isAuthOnlyReadUrl("https://linux.do/u/reader.json"))
+
+        // Restricted topic (/t/3304843.json) returning 403 not_logged_in with Discourse-Logged-In and
+        // 403 invalid_access without it MUST still keep 403 not_logged_in rather than clobbering with invalid_access.
+        val topicHeadersSeen = mutableListOf<Boolean>()
+        UserApiKeyAuthManager.webViewHttpExecutor = { url, _, _, headers ->
+            when {
+                url.contains("/t/3304843.json") -> {
+                    val hasLoggedIn = headers.containsKey("Discourse-Logged-In")
+                    topicHeadersSeen += hasLoggedIn
+                    if (hasLoggedIn) {
+                        403 to """{"errors":["You need to be logged in to do that."],"error_type":"not_logged_in"}"""
+                    } else {
+                        403 to """{"errors":["You are not permitted to view the requested resource."],"error_type":"invalid_access"}"""
+                    }
+                }
+                else -> 200 to "{}"
+            }
+        }
+        val restrictedTopic = LinuxDoRepository.fetchTopicDetail(3304843)
+        assertEquals(listOf(true, false), topicHeadersSeen)
+        assertEquals(
+            do_.linux.lindo.core.copy.LinDoNetworkCopy.AUTH_EXPIRED_SHORT.text,
+            restrictedTopic?.loadError,
+            "Restricted topic must preserve auth-expired signal over guest invalid_access"
+        )
+
+        // 2. /session/current.json returning 403 invalid_access confirms against forum HTML before expiring session:
+        //    - Authenticated HTML keeps the session alive;
+        //    - Explicit Guest HTML expires the invalid session cleanly.
+        UserApiKeyAuthManager.webViewHttpExecutor = { url, _, _, _ ->
+            when {
+                url.endsWith("/session/current.json") ->
+                    403 to """{"errors":["You are not permitted to view the requested resource."],"error_type":"invalid_access"}"""
+                url == "https://linux.do/" ->
+                    200 to """<script id="data-preloaded" type="application/json">{"currentUser":$userJson}</script>"""
+                else -> 200 to "{}"
+            }
+        }
+        assertNotNull(LinuxDoRepository.fetchCurrentUserProfile())
+        assertTrue(UserApiKeyAuthManager.isAuthorized())
+
+        val requests = mutableListOf<String>()
+        UserApiKeyAuthManager.webViewHttpExecutor = { url, _, _, _ ->
+            requests += url
+            when {
+                url.endsWith("/session/current.json") ->
+                    403 to """{"errors":["You are not permitted to view the requested resource."],"error_type":"invalid_access"}"""
+                url == "https://linux.do/" -> 200 to guestPage
+                else -> 200 to "{}"
+            }
+        }
+        assertNull(LinuxDoRepository.fetchCurrentUserProfile())
+        assertEquals(listOf("https://linux.do/session/current.json", "https://linux.do/session/current.json", "https://linux.do/"), requests)
+        assertFalse(UserApiKeyAuthManager.isAuthorized())
+        assertTrue(SavedAccounts.accounts.single().needsLogin)
+    }
 }
