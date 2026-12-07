@@ -7,6 +7,15 @@ export type Release = {
 
 export const CHANGELOG: Release[] = [
   {
+    date: "2026-12-07",
+    version: "v1.1.44",
+    items: [
+      "全面加固移动端与桌面端稳定性及安全性：隔离媒体跨站重定向 Cookie、修复退登/切号与 Keystore 瞬态异常下的会话竞态、桌面端启用严格 CSP。",
+      "桌面端全面对齐站点安全验证与会话过期检测（支持空 404 / 403 invalid_access、子路径 403/404/410 回落首页、全页面/弹窗验证恢复），并完善 Windows PAC/SOCKS5/域名代理、WebView2/WebKitGTK 原生域 Cookie 清理与 MSI/NSIS 升级匹配。",
+      "优化移动端游客逛帖登录后保留当前话题、全局搜索返回态保留、内嵌视频与扫码关闭稳定性、Android 7–9 相册保存及主线程 I/O 流畅度。",
+    ],
+  },
+  {
     date: "2026-12-06",
     version: "v1.1.43",
     items: [
