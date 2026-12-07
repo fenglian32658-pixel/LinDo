@@ -174,8 +174,11 @@ const FeedTopicRow: React.FC<FeedTopicRowProps> = React.memo(
                   )}
                   <span className="truncate">{topic.title}</span>
                   {topic.hasAcceptedAnswer && (
-                    <span title="已采纳最佳解答" className="shrink-0">
-                      <LinDoIcons.CheckCircleFilled size={13.5} style={{ color: "#10B981" }} />
+                    <span
+                      title="已采纳最佳解答"
+                      className={`shrink-0 transition-opacity ${isReadDimmed && !selected ? "opacity-65" : "opacity-92"}`}
+                    >
+                      <LinDoIcons.CheckCircleFilled size={12.5} style={{ color: "var(--solved-fg)" }} />
                     </span>
                   )}
                   {isUnread && (
@@ -242,10 +245,13 @@ const FeedTopicRow: React.FC<FeedTopicRowProps> = React.memo(
                 )}
                 <span>{topic.title}</span>
                 {topic.hasAcceptedAnswer && (
-                  <span title="已采纳最佳解答" className="ml-1 inline-block align-[-2px]">
+                  <span
+                    title="已采纳最佳解答"
+                    className={`ml-1 inline-block align-[-1.5px] transition-opacity ${isReadDimmed && !selected ? "opacity-65" : "opacity-92"}`}
+                  >
                     <LinDoIcons.CheckCircleFilled
-                      size={13.5}
-                      style={{ color: "#10B981" }}
+                      size={13}
+                      style={{ color: "var(--solved-fg)" }}
                     />
                   </span>
                 )}

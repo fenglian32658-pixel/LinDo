@@ -234,6 +234,9 @@ export function applyPaletteToDocument(isDark: boolean, optionKey: string, fontS
     root.style.setProperty("--publish-btn-fg", "#111827");
     root.style.setProperty("--hover-overlay", "rgba(218, 219, 223, 0.05)");
     root.style.setProperty("--press-overlay", "rgba(218, 219, 223, 0.088)");
+    root.style.setProperty("--solved-fg", "#34D399");
+    root.style.setProperty("--solved-bg", "rgba(52, 211, 153, 0.13)");
+    root.style.setProperty("--solved-rail", "rgba(52, 211, 153, 0.62)");
   } else {
     root.style.setProperty("--canvas", "#F4F6F8");
     root.style.setProperty("--grouped-canvas", "#F4F6F8");
@@ -264,6 +267,9 @@ export function applyPaletteToDocument(isDark: boolean, optionKey: string, fontS
     root.style.setProperty("--publish-btn-fg", opt.key === "OFFICIAL_GOLD" ? "#111827" : "#FFFFFF");
     root.style.setProperty("--hover-overlay", "rgba(15, 23, 42, 0.044)");
     root.style.setProperty("--press-overlay", "rgba(15, 23, 42, 0.078)");
+    root.style.setProperty("--solved-fg", "#059669");
+    root.style.setProperty("--solved-bg", "rgba(5, 150, 105, 0.10)");
+    root.style.setProperty("--solved-rail", "rgba(5, 150, 105, 0.55)");
   }
 }
 

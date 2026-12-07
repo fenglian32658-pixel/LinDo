@@ -2037,14 +2037,18 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
             <button
               type="button"
               onClick={() => jumpToFloor(detail.acceptedAnswerPostNumber!)}
-              className="lindo-no-drag ml-1 inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold tabular-nums cursor-pointer"
+              title={`跳转到最佳解答 #${detail.acceptedAnswerPostNumber}`}
+              className="lindo-no-drag ml-1 inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium tabular-nums transition-opacity hover:opacity-85 cursor-pointer"
               style={{
-                backgroundColor: "rgba(16, 185, 129, 0.14)",
-                color: "#10B981",
+                backgroundColor: "var(--solved-bg)",
+                color: "var(--solved-fg)",
               }}
             >
-              <LinDoIcons.CheckCircleFilled size={12} />
+              <LinDoIcons.CheckCircleFilled size={11.5} />
               <span>已解答 · #{detail.acceptedAnswerPostNumber}</span>
+              <span className="text-[10px] leading-none opacity-70" aria-hidden="true">
+                ↓
+              </span>
             </button>
           )}
         </div>
@@ -3003,11 +3007,8 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
 
                       {post.acceptedAnswer && (
                         <span
-                          className="inline-flex items-center gap-0.5 rounded-full px-2 py-[0.5px] text-[10.5px] font-bold"
-                          style={{
-                            backgroundColor: "rgba(16, 185, 129, 0.14)",
-                            color: "#10B981",
-                          }}
+                          className="inline-flex items-center gap-1 text-[11.5px] font-semibold leading-none"
+                          style={{ color: "var(--solved-fg)" }}
                         >
                           <LinDoIcons.CheckCircleFilled size={11.5} />
                           <span>最佳解答</span>
@@ -4180,14 +4181,14 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                                     className="lindo-interactive flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[12.8px]"
                                     style={{
                                       color: post.acceptedAnswer
-                                        ? "#10B981"
+                                        ? "var(--solved-fg)"
                                         : "var(--ink-primary)",
                                     }}
                                   >
                                     {post.acceptedAnswer ? (
                                       <LinDoIcons.CheckCircleFilled
                                         size={15}
-                                        style={{ color: "#10B981" }}
+                                        style={{ color: "var(--solved-fg)" }}
                                       />
                                     ) : (
                                       <LinDoIcons.CheckCircle
@@ -4615,7 +4616,10 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                   {middleGapBanner}
                   <article
                     data-floor={post.postNumber}
+                    data-accepted-answer={post.acceptedAnswer ? "true" : undefined}
                     className={`${isReplyFloor ? "py-2.5 transition-opacity duration-150" : "py-3.5"}${
+                      post.acceptedAnswer ? " lindo-accepted-floor" : ""
+                    }${
                       Math.abs(post.postNumber - currentVisibleFloor) > 3
                         ? " lindo-offscreen-floor"
                         : ""

@@ -8616,7 +8616,8 @@ private fun CommunityTopicItem(
         palette.inkPrimary
     }
     val solvedGreen = if (palette.isDark) Color(0xFF34D399) else Color(0xFF059669)
-    val hasStatusPrefix = topic.closed || topic.archived || topic.hasAcceptedAnswer
+    val solvedBadgeBg = solvedGreen.copy(alpha = if (isReadDimmed) 0.65f else 0.92f)
+    val hasStatusPrefix = topic.closed || topic.archived
     var showUnreadDotSlot by remember(topic.id) { mutableStateOf(isTopicUnread) }
     if (isTopicUnread && !showUnreadDotSlot) {
         showUnreadDotSlot = true
@@ -8635,17 +8636,51 @@ private fun CommunityTopicItem(
         }
     }
     val unreadDotColor = palette.brandGold
-    val titleAnnotated = remember(topic.title, showUnreadDotSlot) {
+    val hasRelaxedInlineBadges = topic.hasAcceptedAnswer || showUnreadDotSlot
+    val titleAnnotated = remember(topic.title, topic.hasAcceptedAnswer, showUnreadDotSlot) {
         buildAnnotatedString {
             append(topic.title)
+            if (topic.hasAcceptedAnswer) {
+                append(" ")
+                appendInlineContent("solved_check", "✓")
+            }
             if (showUnreadDotSlot) {
                 append("  ")
                 appendInlineContent("unread_dot", "●")
             }
         }
     }
-    val titleInlineContent = remember(unreadDotColor) {
+    val titleInlineContent = remember(unreadDotColor, solvedBadgeBg, rowBgColor, topic.id) {
         mapOf(
+            "solved_check" to InlineTextContent(
+                Placeholder(
+                    width = 16.sp,
+                    height = 16.sp,
+                    placeholderVerticalAlign = PlaceholderVerticalAlign.Center
+                )
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .testTag("topic_solved_icon_${topic.id}"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(13.dp)
+                            .clip(CircleShape)
+                            .background(solvedBadgeBg),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = LinDoIcons.Check,
+                            contentDescription = "已解答",
+                            tint = rowBgColor,
+                            modifier = Modifier.size(8.5.dp)
+                        )
+                    }
+                }
+            },
             "unread_dot" to InlineTextContent(
                 Placeholder(
                     width = 12.sp,
@@ -8688,24 +8723,6 @@ private fun CommunityTopicItem(
                     contentDescription = if (topic.archived) "已归档" else "已关闭",
                     tint = palette.inkTertiary,
                     modifier = Modifier.size(12.5.dp)
-                )
-            }
-        }
-        if (topic.hasAcceptedAnswer) {
-            Box(
-                modifier = Modifier
-                    .padding(top = topPadding)
-                    .size(15.dp)
-                    .testTag("topic_solved_icon_${topic.id}")
-                    .clip(CircleShape)
-                    .background(solvedGreen.copy(alpha = 0.16f)),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = LinDoIcons.Check,
-                    contentDescription = "已解答",
-                    tint = solvedGreen,
-                    modifier = Modifier.size(10.dp)
                 )
             }
         }
@@ -8773,30 +8790,46 @@ private fun CommunityTopicItem(
                     if (hasStatusPrefix) {
                         TopicStatusLeadingBadges(topPadding = 0.dp)
                     }
+                    Text(
+                        text = topic.title,
+                        fontSize = LinDoTokens.CompactHeadline,
+                        lineHeight = 21.sp,
+                        letterSpacing = if (palette.isDark) 0.14.sp else 0.08.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = resolvedTitleColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false).testTag("topic_title_${topic.id}")
+                    )
+                    if (topic.hasAcceptedAnswer) {
+                        Box(
+                            modifier = Modifier
+                                .size(13.dp)
+                                .testTag("topic_solved_icon_${topic.id}")
+                                .clip(CircleShape)
+                                .background(solvedBadgeBg),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = LinDoIcons.Check,
+                                contentDescription = "已解答",
+                                tint = rowBgColor,
+                                modifier = Modifier.size(8.5.dp)
+                            )
+                        }
+                    }
                     if (showUnreadDotSlot) {
-                        Text(
-                            text = titleAnnotated,
-                            inlineContent = titleInlineContent,
-                            fontSize = LinDoTokens.CompactHeadline,
-                            lineHeight = 21.sp,
-                            letterSpacing = if (palette.isDark) 0.14.sp else 0.08.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = resolvedTitleColor,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f).testTag("topic_title_${topic.id}")
-                        )
-                    } else {
-                        Text(
-                            text = topic.title,
-                            fontSize = LinDoTokens.CompactHeadline,
-                            lineHeight = 21.sp,
-                            letterSpacing = if (palette.isDark) 0.14.sp else 0.08.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = resolvedTitleColor,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f).testTag("topic_title_${topic.id}")
+                        Box(
+                            modifier = Modifier
+                                .size(7.5.dp)
+                                .graphicsLayer {
+                                    alpha = topicUnreadDotAlpha
+                                    val s = 0.85f + 0.15f * topicUnreadDotAlpha
+                                    scaleX = s
+                                    scaleY = s
+                                }
+                                .clip(CircleShape)
+                                .background(unreadDotColor)
                         )
                     }
                 }
@@ -8904,7 +8937,7 @@ private fun CommunityTopicItem(
                     if (hasStatusPrefix) {
                         TopicStatusLeadingBadges(topPadding = 4.dp)
                     }
-                    if (showUnreadDotSlot) {
+                    if (hasRelaxedInlineBadges) {
                         Text(
                             text = titleAnnotated,
                             inlineContent = titleInlineContent,
@@ -10818,29 +10851,49 @@ internal fun CommunityTopicReaderPane(
                             val solvedTint = if (palette.isDark) Color(0xFF34D399) else Color(0xFF059669)
                             Row(
                                 modifier = Modifier
+                                    .height(22.dp)
                                     .testTag("topic_accepted_answer_pill")
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(solvedTint.copy(alpha = if (palette.isDark) 0.16f else 0.11f))
-                                    .border(0.6.dp, solvedTint.copy(alpha = 0.42f), RoundedCornerShape(6.dp))
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .background(solvedTint.copy(alpha = if (palette.isDark) 0.13f else 0.10f))
                                     .pointerHoverIcon(PointerIcon.Hand)
                                     .clickable(onClickLabel = "跳转到最佳解答 #$acceptedNum") {
                                         jumpToFloor(acceptedNum)
                                     }
-                                    .padding(horizontal = 8.dp, vertical = 3.dp),
+                                    .padding(horizontal = 6.5.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                horizontalArrangement = Arrangement.spacedBy(3.5.dp)
                             ) {
-                                Icon(
-                                    imageVector = LinDoIcons.Check,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(12.dp),
-                                    tint = solvedTint
-                                )
+                                Box(
+                                    modifier = Modifier
+                                        .size(12.dp)
+                                        .clip(CircleShape)
+                                        .background(solvedTint),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = LinDoIcons.Check,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(8.dp),
+                                        tint = palette.cardSurface
+                                    )
+                                }
                                 Text(
                                     text = "已解答 · #$acceptedNum",
-                                    fontSize = 11.8.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = solvedTint
+                                    fontSize = 11.5.sp,
+                                    lineHeight = 14.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = solvedTint,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                                Text(
+                                    text = "↓",
+                                    fontSize = 10.sp,
+                                    lineHeight = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = solvedTint.copy(alpha = 0.72f),
+                                    maxLines = 1,
+                                    softWrap = false
                                 )
                             }
                         }
@@ -12765,10 +12818,33 @@ internal fun CommunityPostFloor(
         return
     }
 
+    val solvedRailColor = if (palette.isDark) {
+        Color(0xFF34D399).copy(alpha = 0.62f)
+    } else {
+        Color(0xFF059669).copy(alpha = 0.55f)
+    }
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .background(if (isJumpTarget) palette.accent.copy(alpha = 0.09f) else palette.cardSurface)
+            .then(
+                if (post.acceptedAnswer) {
+                    Modifier.drawBehind {
+                        val railW = 2.5.dp.toPx()
+                        val insetY = 8.dp.toPx()
+                        if (size.height > insetY * 2f) {
+                            drawRoundRect(
+                                color = solvedRailColor,
+                                topLeft = androidx.compose.ui.geometry.Offset(0f, insetY),
+                                size = androidx.compose.ui.geometry.Size(railW, size.height - insetY * 2f),
+                                cornerRadius = androidx.compose.ui.geometry.CornerRadius(railW, railW)
+                            )
+                        }
+                    }
+                } else {
+                    Modifier
+                }
+            )
             .padding(horizontal = 16.dp, vertical = 10.dp)
     ) {
         // 昵称和楼层信息在首行，账号、头衔及设备合并为次行。
@@ -12911,25 +12987,28 @@ internal fun CommunityPostFloor(
                         if (post.acceptedAnswer) {
                             val solvedTint = if (palette.isDark) Color(0xFF34D399) else Color(0xFF059669)
                             Row(
-                                modifier = Modifier
-                                    .testTag("post_accepted_answer_badge_${post.postNumber}")
-                                    .clip(RoundedCornerShape(5.dp))
-                                    .background(solvedTint.copy(alpha = if (palette.isDark) 0.18f else 0.11f))
-                                    .border(0.6.dp, solvedTint.copy(alpha = 0.42f), RoundedCornerShape(5.dp))
-                                    .padding(horizontal = 5.5.dp, vertical = 1.5.dp),
+                                modifier = Modifier.testTag("post_accepted_answer_badge_${post.postNumber}"),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(3.dp)
                             ) {
-                                Icon(
-                                    imageVector = LinDoIcons.Check,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(10.5.dp),
-                                    tint = solvedTint
-                                )
+                                Box(
+                                    modifier = Modifier
+                                        .size(12.dp)
+                                        .clip(CircleShape)
+                                        .background(solvedTint),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = LinDoIcons.Check,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(8.dp),
+                                        tint = palette.cardSurface
+                                    )
+                                }
                                 Text(
                                     text = "最佳解答",
-                                    fontSize = 10.5.sp,
-                                    lineHeight = 12.sp,
+                                    fontSize = 12.sp,
+                                    lineHeight = 14.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     color = solvedTint,
                                     maxLines = 1,

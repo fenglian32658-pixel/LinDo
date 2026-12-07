@@ -54,12 +54,18 @@
   --error-fg: #f87171;
   --error-bg: rgba(248, 113, 113, 0.11);
   --error-border: rgba(248, 113, 113, 0.68);
+  --solved-fg: #34d399;
+  --solved-bg: rgba(52, 211, 153, 0.13);
+  --solved-rail: rgba(52, 211, 153, 0.62);
 }
 
 html:not(.dark) {
   --reading-tracking: 0.008em;
   --feed-title-tracking: 0.006em;
   --headline-tracking: 0em;
+  --solved-fg: #059669;
+  --solved-bg: rgba(5, 150, 105, 0.1);
+  --solved-rail: rgba(5, 150, 105, 0.55);
 }
 
 html[data-platform="windows"] {
@@ -1700,4 +1706,24 @@ html:not(.dark) .lindo-diff-body del {
 
 .lindo-reduce-motion .lindo-floor-flash {
   animation-duration: 0.75s;
+}
+
+.lindo-accepted-floor {
+  position: relative;
+}
+
+.lindo-accepted-floor::before {
+  content: "";
+  position: absolute;
+  left: -10px;
+  top: 10px;
+  bottom: 10px;
+  width: 2.5px;
+  border-radius: 9999px;
+  background-color: var(--solved-rail);
+  pointer-events: none;
+}
+
+.lindo-accepted-floor.lindo-floor-flash::before {
+  left: 0;
 }
