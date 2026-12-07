@@ -89,6 +89,11 @@ object LinDoDiagnosticLogger {
     )
 
     private val lock = Any()
+    private val diskIoLock = Any()
+    private val diskIoExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "lindo-diag-io").apply { isDaemon = true }
+    }
+    private val clearGeneration = AtomicLong(0L)
     private val nextId = AtomicLong(1L)
     private val crashHandlerInstalled = AtomicBoolean(false)
     private val entries = ArrayDeque<DiagnosticLogEntry>(MAX_MEMORY_ENTRIES)
@@ -99,6 +104,9 @@ object LinDoDiagnosticLogger {
 
     @Volatile
     private var logDir: File? = null
+
+    @Volatile
+    private var cachedPersistedSizeBytes: Long = 0L
 
     @Volatile
     private var platformSummary: String = buildDefaultPlatformSummary()
@@ -192,19 +200,72 @@ object LinDoDiagnosticLogger {
         return channelId
     }
 
-    fun configurePersistence(directory: File, platformInfo: String? = null) {
+    private fun drainDiskIo(timeoutMs: Long = 2_000L) {
+        runCatching {
+            diskIoExecutor.submit {}.get(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+        }
+    }
+
+    internal fun flushPendingDiskWritesForTest() {
+        drainDiskIo()
+    }
+
+    private fun computePersistedDirBytesLocked(dir: File): Long {
+        val f1 = activeLogFileLocked(dir).takeIf { it.isFile }?.length() ?: 0L
+        val f2 = backupLogFileLocked(dir).takeIf { it.isFile }?.length() ?: 0L
+        return f1 + f2
+    }
+
+    fun configurePersistence(directory: File, platformInfo: String? = null, loadAsync: Boolean = false) {
+        if (!loadAsync) {
+            drainDiskIo()
+        }
+        val loadTask: Runnable
         synchronized(lock) {
             messageBus404FoldMap.clear()
             if (!platformInfo.isNullOrBlank()) {
                 platformSummary = platformInfo.trim()
             }
-            runCatching {
-                if (!directory.exists()) directory.mkdirs()
-                logDir = directory
-                loadPersistedEntriesLocked(directory)
+            logDir = directory
+            cachedPersistedSizeBytes = 0L
+            val gen = clearGeneration.get()
+            loadTask = Runnable {
+                val loadedAndSize = synchronized(diskIoLock) {
+                    if (clearGeneration.get() != gen || logDir != directory) return@synchronized null
+                    runCatching {
+                        if (!directory.exists()) directory.mkdirs()
+                        val loaded = readPersistedEntriesFromDiskLocked(directory)
+                        val bytes = computePersistedDirBytesLocked(directory)
+                        loaded to bytes
+                    }.getOrNull()
+                } ?: return@Runnable
+                val (loaded, bytes) = loadedAndSize
+                synchronized(lock) {
+                    if (clearGeneration.get() != gen || logDir != directory) return@synchronized
+                    if (loaded.isNotEmpty()) {
+                        val existing = entries.toList()
+                        entries.clear()
+                        val combined = ArrayList<DiagnosticLogEntry>(loaded.size + existing.size)
+                        combined.addAll(loaded)
+                        combined.addAll(existing)
+                        val tail = if (combined.size > MAX_MEMORY_ENTRIES) {
+                            combined.takeLast(MAX_MEMORY_ENTRIES)
+                        } else {
+                            combined
+                        }
+                        entries.addAll(tail)
+                    }
+                    cachedPersistedSizeBytes = bytes
+                }
+                bumpVersion()
+            }
+            if (loadAsync) {
+                runCatching { diskIoExecutor.execute(loadTask) }
             }
         }
-        bumpVersion()
+        if (!loadAsync) {
+            loadTask.run()
+        }
     }
 
     fun installUncaughtExceptionHandler() {
@@ -423,6 +484,9 @@ object LinDoDiagnosticLogger {
             .getOrDefault(now.toString())
         val cleanTag = tag.replace('|', '/').trim().ifBlank { "App" }
         val mbChannelKey = extractMessageBus404ChannelKey(summary)
+        val entryToPersist: DiagnosticLogEntry
+        val targetDir: File?
+        val targetGen: Long
         synchronized(lock) {
             var effectiveSummary = summary
             if (mbChannelKey != null) {
@@ -470,7 +534,20 @@ object LinDoDiagnosticLogger {
                 entries.removeFirst()
             }
             entries.addLast(entry)
-            persistEntryLocked(entry, forceSyncDisk)
+            entryToPersist = entry
+            targetDir = logDir
+            targetGen = clearGeneration.get()
+            if (targetDir != null && !forceSyncDisk) {
+                runCatching {
+                    diskIoExecutor.execute {
+                        persistEntryToDisk(targetDir, targetGen, entryToPersist, forceSyncDisk = false)
+                    }
+                }
+            }
+        }
+        if (targetDir != null && forceSyncDisk) {
+            drainDiskIo(timeoutMs = 800L)
+            persistEntryToDisk(targetDir, targetGen, entryToPersist, forceSyncDisk = true)
         }
         bumpVersion()
     }
@@ -478,47 +555,57 @@ object LinDoDiagnosticLogger {
     private fun activeLogFileLocked(dir: File): File = File(dir, "lindo_diagnostic.log")
     private fun backupLogFileLocked(dir: File): File = File(dir, "lindo_diagnostic.log.1")
 
-    private fun persistEntryLocked(entry: DiagnosticLogEntry, forceSyncDisk: Boolean) {
-        val dir = logDir ?: return
-        runCatching {
-            if (!dir.exists()) dir.mkdirs()
-            val primary = activeLogFileLocked(dir)
-            if (primary.isFile && primary.length() >= MAX_SINGLE_LOG_FILE_BYTES) {
-                val backup = backupLogFileLocked(dir)
-                runCatching { if (backup.exists()) backup.delete() }
-                runCatching { primary.renameTo(backup) }
-            }
-            val serialized = buildString {
-                append(LOG_RECORD_HEADER_PREFIX)
-                append(' ')
-                append(entry.timestampMs)
-                append(" | ")
-                append(entry.timestampIso)
-                append(" | ")
-                append(entry.level.name)
-                append(" | ")
-                append(entry.category.name)
-                append(" | ")
-                append(entry.tag)
-                append(" | ")
-                appendLine(entry.summary.replace('\n', ' ').replace('\r', ' '))
-                if (!entry.detail.isNullOrBlank()) {
-                    appendLine(entry.detail.trimEnd())
+    private fun persistEntryToDisk(
+        dir: File,
+        expectedGen: Long,
+        entry: DiagnosticLogEntry,
+        forceSyncDisk: Boolean
+    ) {
+        synchronized(diskIoLock) {
+            if (clearGeneration.get() != expectedGen || logDir != dir) return
+            runCatching {
+                if (!dir.exists()) dir.mkdirs()
+                val primary = activeLogFileLocked(dir)
+                if (primary.isFile && primary.length() >= MAX_SINGLE_LOG_FILE_BYTES) {
+                    val backup = backupLogFileLocked(dir)
+                    runCatching { if (backup.exists()) backup.delete() }
+                    runCatching { primary.renameTo(backup) }
                 }
-            }
-            FileOutputStream(primary, true).use { fos ->
-                fos.write(serialized.toByteArray(Charsets.UTF_8))
-                fos.flush()
-                if (forceSyncDisk) {
-                    runCatching { fos.fd.sync() }
+                val serialized = buildString {
+                    append(LOG_RECORD_HEADER_PREFIX)
+                    append(' ')
+                    append(entry.timestampMs)
+                    append(" | ")
+                    append(entry.timestampIso)
+                    append(" | ")
+                    append(entry.level.name)
+                    append(" | ")
+                    append(entry.category.name)
+                    append(" | ")
+                    append(entry.tag)
+                    append(" | ")
+                    appendLine(entry.summary.replace('\n', ' ').replace('\r', ' '))
+                    if (!entry.detail.isNullOrBlank()) {
+                        appendLine(entry.detail.trimEnd())
+                    }
+                }
+                FileOutputStream(primary, true).use { fos ->
+                    fos.write(serialized.toByteArray(Charsets.UTF_8))
+                    fos.flush()
+                    if (forceSyncDisk) {
+                        runCatching { fos.fd.sync() }
+                    }
+                }
+                if (clearGeneration.get() == expectedGen && logDir == dir) {
+                    cachedPersistedSizeBytes = computePersistedDirBytesLocked(dir)
                 }
             }
         }
     }
 
-    private fun loadPersistedEntriesLocked(dir: File) {
+    private fun readPersistedEntriesFromDiskLocked(dir: File): List<DiagnosticLogEntry> {
         val files = listOf(backupLogFileLocked(dir), activeLogFileLocked(dir)).filter { it.isFile }
-        if (files.isEmpty()) return
+        if (files.isEmpty()) return emptyList()
         val loaded = ArrayList<DiagnosticLogEntry>(MAX_MEMORY_ENTRIES)
         for (file in files) {
             val lines = runCatching { file.readLines(Charsets.UTF_8) }.getOrNull() ?: continue
@@ -569,9 +656,7 @@ object LinDoDiagnosticLogger {
             }
             flushCurrent()
         }
-        entries.clear()
-        val tail = if (loaded.size > MAX_MEMORY_ENTRIES) loaded.takeLast(MAX_MEMORY_ENTRIES) else loaded
-        entries.addAll(tail)
+        return if (loaded.size > MAX_MEMORY_ENTRIES) loaded.takeLast(MAX_MEMORY_ENTRIES) else loaded
     }
 
     fun snapshotEntries(categoryFilter: DiagnosticCategory? = null): List<DiagnosticLogEntry> {
@@ -601,12 +686,7 @@ object LinDoDiagnosticLogger {
     fun persistedFileSizeBytes(): Long {
         @Suppress("UNUSED_VARIABLE")
         val observed = logVersion
-        synchronized(lock) {
-            val dir = logDir ?: return 0L
-            val f1 = activeLogFileLocked(dir).takeIf { it.isFile }?.length() ?: 0L
-            val f2 = backupLogFileLocked(dir).takeIf { it.isFile }?.length() ?: 0L
-            return f1 + f2
-        }
+        return cachedPersistedSizeBytes
     }
 
     fun persistedFilePath(): String? {
@@ -622,20 +702,35 @@ object LinDoDiagnosticLogger {
         synchronized(lock) {
             entries.clear()
             messageBus404FoldMap.clear()
+            val clearGen = clearGeneration.incrementAndGet()
+            cachedPersistedSizeBytes = 0L
             val dir = logDir
             if (dir != null) {
-                runCatching { activeLogFileLocked(dir).delete() }
-                runCatching { backupLogFileLocked(dir).delete() }
+                runCatching {
+                    diskIoExecutor.execute {
+                        synchronized(diskIoLock) {
+                            if (clearGeneration.get() != clearGen) return@synchronized
+                            runCatching { activeLogFileLocked(dir).delete() }
+                            runCatching { backupLogFileLocked(dir).delete() }
+                            if (clearGeneration.get() == clearGen) {
+                                cachedPersistedSizeBytes = 0L
+                            }
+                        }
+                    }
+                }
             }
         }
         bumpVersion()
     }
 
     fun resetForTest() {
+        clearGeneration.incrementAndGet()
+        drainDiskIo()
         synchronized(lock) {
             entries.clear()
             messageBus404FoldMap.clear()
             logDir = null
+            cachedPersistedSizeBytes = 0L
             exportSaveHandler = null
             clockMsProvider = { System.currentTimeMillis() }
         }

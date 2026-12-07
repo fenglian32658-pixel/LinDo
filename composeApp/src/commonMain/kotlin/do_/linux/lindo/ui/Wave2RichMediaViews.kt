@@ -171,28 +171,65 @@ internal fun applyInTopicFindHighlight(
 
 @OptIn(ExperimentalFoundationApi::class)
 internal class TocHeadingScrollController {
-    private val requesters = mutableMapOf<Int, BringIntoViewRequester>()
+    private data class HeadingTarget(
+        val requester: BringIntoViewRequester,
+        val onExpand: (() -> Unit)? = null
+    )
 
-    fun register(index: Int, requester: BringIntoViewRequester) {
-        requesters[index] = requester
+    private val targets = mutableMapOf<Int, HeadingTarget>()
+
+    fun register(index: Int, requester: BringIntoViewRequester, onExpand: (() -> Unit)? = null) {
+        targets[index] = HeadingTarget(requester, onExpand)
     }
 
     fun unregister(index: Int, requester: BringIntoViewRequester) {
-        if (requesters[index] === requester) {
-            requesters.remove(index)
+        if (targets[index]?.requester === requester) {
+            targets.remove(index)
         }
     }
 
     suspend fun scrollToHeading(index: Int): Boolean {
-        val req = requesters[index] ?: return false
+        var current = targets[index] ?: return false
+        var expandSteps = 0
+        while (current.onExpand != null && expandSteps < 4) {
+            current.onExpand?.invoke()
+            expandSteps++
+            kotlinx.coroutines.delay(90L)
+            current = targets[index] ?: current
+        }
         return runCatching {
-            req.bringIntoView()
+            current.requester.bringIntoView()
             true
         }.getOrDefault(false)
     }
 }
 
 internal val LocalTocHeadingScrollController = compositionLocalOf<TocHeadingScrollController?> { null }
+
+internal fun countTocHeadingsInNode(node: PostBlockNode): Int = when (node) {
+    is PostBlockNode.Heading -> if (node.text.isNotBlank()) 1 else 0
+    is PostBlockNode.CalloutBlock -> countTocHeadingsInNodes(node.children)
+    is PostBlockNode.DetailsSpoilerBlock -> countTocHeadingsInNodes(node.children)
+    else -> 0
+}
+
+internal fun countTocHeadingsInNodes(nodes: List<PostBlockNode>): Int {
+    var total = 0
+    for (node in nodes) {
+        total += countTocHeadingsInNode(node)
+    }
+    return total
+}
+
+internal fun computeSiblingTocStartIndices(nodes: List<PostBlockNode>, startIndex: Int): IntArray {
+    val starts = IntArray(nodes.size)
+    var cursor = startIndex
+    for (i in nodes.indices) {
+        starts[i] = cursor
+        cursor += countTocHeadingsInNode(nodes[i])
+    }
+    return starts
+}
 
 internal fun extractTopicTocHeadings(firstPostHtml: String): List<Pair<Int, String>> {
     if (firstPostHtml.isBlank()) return emptyList()
@@ -856,7 +893,10 @@ internal fun InlineVideoPlayerCard(
         Column(modifier = Modifier.fillMaxWidth()) {
             if (playingInline && url != null && inlineRenderer != null) {
                 Box(modifier = Modifier.fillMaxWidth().height(previewHeight.coerceAtLeast(220.dp))) {
-                    inlineRenderer(url) { targetUrl?.let(onOpenExternal) }
+                    inlineRenderer(url) {
+                        playingInline = false
+                        targetUrl?.let(onOpenExternal)
+                    }
                 }
             } else {
                 Box(

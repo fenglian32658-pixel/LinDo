@@ -280,11 +280,35 @@ class AndroidNetworkRecoveryTest {
                 alreadyFallbackAttempted = false
             )
         )
-        assertFalse(
+        assertTrue(
             AndroidVerificationEnginePolicy.shouldFallbackSubpathHttpErrorToForumRoot(
                 url = "https://linux.do/t/3304843",
                 statusCode = 403,
                 challenged = false,
+                alreadyFallbackAttempted = false
+            )
+        )
+        assertTrue(
+            AndroidVerificationEnginePolicy.shouldFallbackSubpathHttpErrorToForumRoot(
+                url = "https://linux.do/t/3304843",
+                statusCode = 410,
+                challenged = false,
+                alreadyFallbackAttempted = false
+            )
+        )
+        assertFalse(
+            AndroidVerificationEnginePolicy.shouldFallbackSubpathHttpErrorToForumRoot(
+                url = "https://linux.do/",
+                statusCode = 403,
+                challenged = false,
+                alreadyFallbackAttempted = false
+            )
+        )
+        assertFalse(
+            AndroidVerificationEnginePolicy.shouldFallbackSubpathHttpErrorToForumRoot(
+                url = "https://linux.do/t/3304843",
+                statusCode = 403,
+                challenged = true,
                 alreadyFallbackAttempted = false
             )
         )

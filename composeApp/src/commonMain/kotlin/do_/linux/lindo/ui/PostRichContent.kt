@@ -470,7 +470,8 @@ internal fun PostRichContent(
     onRequestLogin: (() -> Unit)? = null,
     onQuoteSelection: ((String) -> Unit)? = null,
     onJumpToFloorNumber: ((Int) -> Unit)? = null,
-    registerTocHeadings: Boolean = false
+    registerTocHeadings: Boolean = false,
+    tocHeadingStartIndex: Int? = null
 ) {
     val existingSelectionOwner = LocalActiveSelectionOwner.current
     val effectiveQuoteAction = onQuoteSelection ?: LocalOnQuoteSelectedText.current
@@ -481,8 +482,7 @@ internal fun PostRichContent(
     }
     if (existingSelectionOwner == null) {
         val rootSelectionOwner = remember { mutableStateOf<Any?>(null) }
-        val headingCounter = remember(nodes, registerTocHeadings) { intArrayOf(0) }
-        headingCounter[0] = 0
+        val effectiveStartIndex = tocHeadingStartIndex ?: if (registerTocHeadings) 0 else null
         CompositionLocalProvider(
             LocalActiveSelectionOwner provides rootSelectionOwner,
             LocalOnQuoteSelectedText provides effectiveQuoteAction,
@@ -497,7 +497,7 @@ internal fun PostRichContent(
                 postId = postId,
                 onSelectionChange = onSelectionChange,
                 onRequestLogin = onRequestLogin,
-                tocHeadingCounter = if (registerTocHeadings) headingCounter else null
+                tocHeadingStartIndex = effectiveStartIndex
             )
         }
     } else {
@@ -514,7 +514,7 @@ internal fun PostRichContent(
                 postId = postId,
                 onSelectionChange = onSelectionChange,
                 onRequestLogin = onRequestLogin,
-                tocHeadingCounter = null
+                tocHeadingStartIndex = tocHeadingStartIndex
             )
         }
     }
@@ -530,17 +530,22 @@ private fun PostRichContentBody(
     postId: Int? = null,
     onSelectionChange: ((String?) -> Unit)? = null,
     onRequestLogin: (() -> Unit)? = null,
-    tocHeadingCounter: IntArray? = null
+    tocHeadingStartIndex: Int? = null
 ) {
     val clipboard = LocalClipboardManager.current
     val inQuote = LocalInQuoteBlock.current
     val tocController = LocalTocHeadingScrollController.current
+    val siblingTocStarts = remember(nodes, tocHeadingStartIndex) {
+        tocHeadingStartIndex?.let { computeSiblingTocStartIndices(nodes, it) }
+    }
     Column(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-        for (node in nodes) when (node) {
+        nodes.forEachIndexed { nodeIdx, node ->
+            val nodeTocStart = siblingTocStarts?.get(nodeIdx)
+            when (node) {
             is PostBlockNode.Paragraph -> RichPostText(node.rich, palette, onOpenLink, onSelectionChange = onSelectionChange)
             is PostBlockNode.Heading -> {
-                if (tocHeadingCounter != null && tocController != null && node.text.isNotBlank()) {
-                    val headingIdx = tocHeadingCounter[0]++
+                if (nodeTocStart != null && tocController != null && node.text.isNotBlank()) {
+                    val headingIdx = nodeTocStart
                     val bringIntoViewRequester = remember(postId, headingIdx) { BringIntoViewRequester() }
                     DisposableEffect(tocController, headingIdx, bringIntoViewRequester) {
                         tocController.register(headingIdx, bringIntoViewRequester)
@@ -824,7 +829,27 @@ private fun PostRichContentBody(
             }
             is PostBlockNode.DetailsSpoilerBlock -> {
                 var expanded by remember(node) { mutableStateOf(false) }
-                Column(Modifier.fillMaxWidth().background(palette.subtleSurface, RoundedCornerShape(8.dp)).padding(8.dp)) {
+                val innerTocCount = remember(node.children) { countTocHeadingsInNodes(node.children) }
+                val detailsRequester = remember(postId, nodeTocStart, innerTocCount) { BringIntoViewRequester() }
+                if (!expanded && nodeTocStart != null && tocController != null && innerTocCount > 0) {
+                    DisposableEffect(tocController, nodeTocStart, innerTocCount, detailsRequester) {
+                        for (idx in nodeTocStart until (nodeTocStart + innerTocCount)) {
+                            tocController.register(idx, detailsRequester, onExpand = { expanded = true })
+                        }
+                        onDispose {
+                            for (idx in nodeTocStart until (nodeTocStart + innerTocCount)) {
+                                tocController.unregister(idx, detailsRequester)
+                            }
+                        }
+                    }
+                }
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .then(if (nodeTocStart != null && innerTocCount > 0) Modifier.bringIntoViewRequester(detailsRequester) else Modifier)
+                        .background(palette.subtleSurface, RoundedCornerShape(8.dp))
+                        .padding(8.dp)
+                ) {
                     TextButton(onClick = { expanded = !expanded }, modifier = Modifier.heightIn(min = 48.dp)) {
                         Icon(
                             imageVector = if (expanded) LinDoIcons.ChevronDown else LinDoIcons.ChevronRight,
@@ -839,7 +864,16 @@ private fun PostRichContentBody(
                         val fallbackNodes = if (node.innerText.isNotBlank()) listOf(PostBlockNode.Paragraph(node.innerText)) else emptyList()
                         val bodyChildren = node.children.ifEmpty { fallbackNodes }
                         if (bodyChildren.isNotEmpty()) {
-                            PostRichContent(bodyChildren, palette, onOpenLink, originalUrl, postId, onSelectionChange, onRequestLogin)
+                            PostRichContent(
+                                nodes = bodyChildren,
+                                palette = palette,
+                                onOpenLink = onOpenLink,
+                                originalUrl = originalUrl,
+                                postId = postId,
+                                onSelectionChange = onSelectionChange,
+                                onRequestLogin = onRequestLogin,
+                                tocHeadingStartIndex = if (node.children.isNotEmpty()) nodeTocStart else null
+                            )
                         }
                     }
                 }
@@ -1056,9 +1090,24 @@ private fun PostRichContentBody(
                     CalloutBlockKind.NOTE -> Color(0xFF3B82F6)
                 }
                 var expanded by remember(node) { mutableStateOf(!node.collapsible || node.defaultExpanded) }
+                val innerTocCount = remember(node.children) { countTocHeadingsInNodes(node.children) }
+                val calloutRequester = remember(postId, nodeTocStart, innerTocCount) { BringIntoViewRequester() }
+                if (!expanded && nodeTocStart != null && tocController != null && innerTocCount > 0) {
+                    DisposableEffect(tocController, nodeTocStart, innerTocCount, calloutRequester) {
+                        for (idx in nodeTocStart until (nodeTocStart + innerTocCount)) {
+                            tocController.register(idx, calloutRequester, onExpand = { expanded = true })
+                        }
+                        onDispose {
+                            for (idx in nodeTocStart until (nodeTocStart + innerTocCount)) {
+                                tocController.unregister(idx, calloutRequester)
+                            }
+                        }
+                    }
+                }
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .then(if (nodeTocStart != null && innerTocCount > 0) Modifier.bringIntoViewRequester(calloutRequester) else Modifier)
                         .clip(RoundedCornerShape(10.dp))
                         .background(accentColor.copy(alpha = if (palette.isDark) 0.08f else 0.06f))
                         .border(0.5.dp, accentColor.copy(alpha = 0.35f), RoundedCornerShape(10.dp))
@@ -1105,7 +1154,16 @@ private fun PostRichContentBody(
                         }
                     }
                     if (expanded && node.children.isNotEmpty()) {
-                        PostRichContent(node.children, palette, onOpenLink, originalUrl, postId, onSelectionChange, onRequestLogin)
+                        PostRichContent(
+                            nodes = node.children,
+                            palette = palette,
+                            onOpenLink = onOpenLink,
+                            originalUrl = originalUrl,
+                            postId = postId,
+                            onSelectionChange = onSelectionChange,
+                            onRequestLogin = onRequestLogin,
+                            tocHeadingStartIndex = nodeTocStart
+                        )
                     }
                 }
             }
@@ -1211,6 +1269,7 @@ private fun PostRichContentBody(
                 }
             }
             PostBlockNode.Divider -> HorizontalDivider(color = palette.hairline)
+            }
         }
     }
 }

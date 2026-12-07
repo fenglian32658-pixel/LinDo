@@ -2537,4 +2537,215 @@ mod tests {
 
         server.stop();
     }
+
+    #[test]
+    fn test_upstream_proxy_and_pac_parsers_handle_socks5_hostnames_and_bypass() {
+        use proxy::{
+            host_matches_bypass, parse_pac_proxy_list, parse_proxy_bypass_list,
+            parse_upstream_proxy, PacCandidate, UpstreamProxy, UpstreamProxyScheme,
+        };
+
+        // Hostname HTTP proxy
+        let corp = parse_upstream_proxy("proxy.corp.local:8080").unwrap();
+        assert_eq!(corp, UpstreamProxy::http("proxy.corp.local", 8080));
+
+        // Windows Registry SOCKS5 format
+        let win_socks = parse_upstream_proxy("socks=127.0.0.1:1080").unwrap();
+        assert_eq!(win_socks, UpstreamProxy::socks5("127.0.0.1", 1080));
+
+        let win_socks_host = parse_upstream_proxy("socks=socks.corp.internal:1080").unwrap();
+        assert_eq!(
+            win_socks_host,
+            UpstreamProxy::socks5("socks.corp.internal", 1080)
+        );
+
+        // Windows per-protocol preference: https > socks > http (including explicit scheme URLs)
+        let win_multi =
+            parse_upstream_proxy("http=127.0.0.1:7890;socks=127.0.0.1:1080").unwrap();
+        assert_eq!(win_multi, UpstreamProxy::socks5("127.0.0.1", 1080));
+        let win_https_wins =
+            parse_upstream_proxy("http=127.0.0.1:7890;https=proxy.lan:7891;socks=127.0.0.1:1080")
+                .unwrap();
+        assert_eq!(win_https_wins, UpstreamProxy::http("proxy.lan", 7891));
+        let win_scheme_urls =
+            parse_upstream_proxy("http=http://127.0.0.1:7890;https=http://proxy.lan:7891").unwrap();
+        assert_eq!(win_scheme_urls, UpstreamProxy::http("proxy.lan", 7891));
+        let win_socks_scheme_url =
+            parse_upstream_proxy("socks=socks5://127.0.0.1:1080").unwrap();
+        assert_eq!(win_socks_scheme_url, UpstreamProxy::socks5("127.0.0.1", 1080));
+
+        // Explicit socks5h:// with credentials containing `=` (redacted on Display)
+        let auth_socks =
+            parse_upstream_proxy("socks5h://alice:s3cr=3t@proxy.example:1080/").unwrap();
+        assert_eq!(auth_socks.scheme, UpstreamProxyScheme::Socks5);
+        assert_eq!(auth_socks.host, "proxy.example");
+        assert_eq!(auth_socks.port, 1080);
+        assert_eq!(auth_socks.username.as_deref(), Some("alice"));
+        assert_eq!(auth_socks.password.as_deref(), Some("s3cr=3t"));
+        assert_eq!(auth_socks.display_redacted(), "socks5://proxy.example:1080");
+
+        // PAC multi-entry parsing (semicolon, WinHTTP space-delimited, and mixed `k=v` failover)
+        let pac = parse_pac_proxy_list(
+            "PROXY proxy.corp.local:8080; SOCKS5 127.0.0.1:1080; DIRECT",
+        );
+        assert_eq!(
+            pac,
+            vec![
+                PacCandidate::Proxy(UpstreamProxy::http("proxy.corp.local", 8080)),
+                PacCandidate::Proxy(UpstreamProxy::socks5("127.0.0.1", 1080)),
+                PacCandidate::Direct,
+            ]
+        );
+        assert_eq!(
+            parse_pac_proxy_list("127.0.0.1:7890 127.0.0.1:7891"),
+            vec![
+                PacCandidate::Proxy(UpstreamProxy::http("127.0.0.1", 7890)),
+                PacCandidate::Proxy(UpstreamProxy::http("127.0.0.1", 7891)),
+            ]
+        );
+        assert_eq!(
+            parse_pac_proxy_list("127.0.0.1:7890;socks=127.0.0.1:1080"),
+            vec![
+                PacCandidate::Proxy(UpstreamProxy::http("127.0.0.1", 7890)),
+                PacCandidate::Proxy(UpstreamProxy::socks5("127.0.0.1", 1080)),
+            ]
+        );
+        assert_eq!(
+            parse_pac_proxy_list("http=127.0.0.1:7890;https=127.0.0.1:7891"),
+            vec![
+                PacCandidate::Proxy(UpstreamProxy::http("127.0.0.1", 7891)),
+                PacCandidate::Proxy(UpstreamProxy::http("127.0.0.1", 7890)),
+            ]
+        );
+        assert_eq!(parse_pac_proxy_list("DIRECT"), vec![PacCandidate::Direct]);
+
+        // Bypass matching
+        let bypass = parse_proxy_bypass_list("localhost;127.*;*.corp.local;<local>");
+        assert!(host_matches_bypass("localhost", 443, &bypass));
+        assert!(host_matches_bypass("127.0.0.1", 443, &bypass));
+        assert!(host_matches_bypass("git.corp.local", 443, &bypass));
+        assert!(host_matches_bypass("intranet", 443, &bypass));
+        assert!(!host_matches_bypass("linux.do", 443, &bypass));
+    }
+
+    #[tokio::test]
+    async fn test_system_passthrough_spec_tunnels_socks5_hostname_and_fails_closed() {
+        let _serial = global_test_lock().lock().await;
+        net_bind::update_network(0, false);
+
+        // 1. Mock SOCKS5 server (no-auth + ATYP=0x03 domain CONNECT)
+        let socks_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks_addr = socks_listener.local_addr().unwrap();
+        let captured_target = Arc::new(Mutex::new(String::new()));
+        let cap_clone = Arc::clone(&captured_target);
+        tokio::spawn(async move {
+            let (mut sock, _) = socks_listener.accept().await.unwrap();
+            let mut greet = [0u8; 3];
+            sock.read_exact(&mut greet).await.unwrap();
+            assert_eq!(greet, [0x05, 0x01, 0x00]);
+            sock.write_all(&[0x05, 0x00]).await.unwrap();
+
+            let mut hdr = [0u8; 4];
+            sock.read_exact(&mut hdr).await.unwrap();
+            assert_eq!(hdr[0], 0x05);
+            assert_eq!(hdr[1], 0x01); // CONNECT
+            assert_eq!(hdr[3], 0x03); // DOMAINNAME (remote DNS!)
+            let mut dlen = [0u8; 1];
+            sock.read_exact(&mut dlen).await.unwrap();
+            let mut domain = vec![0u8; dlen[0] as usize];
+            sock.read_exact(&mut domain).await.unwrap();
+            let mut port_b = [0u8; 2];
+            sock.read_exact(&mut port_b).await.unwrap();
+            let port = u16::from_be_bytes(port_b);
+            *cap_clone.lock() = format!("{}:{}", String::from_utf8_lossy(&domain), port);
+
+            // Reply success (IPv4 127.0.0.1:0)
+            sock.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                .await
+                .unwrap();
+
+            let mut payload = [0u8; 64];
+            let pn = sock.read(&mut payload).await.unwrap();
+            let mut reply = b"SOCKS5_OK:".to_vec();
+            reply.extend_from_slice(&payload[..pn]);
+            sock.write_all(&reply).await.unwrap();
+        });
+
+        let (gw_ca_pem, gw_ca_key) = ca::generate_root_ca_pem().unwrap();
+        let gw_ca = CaAuthority::from_pem(&gw_ca_pem, &gw_ca_key).unwrap();
+        let doh = DohResolver::new().unwrap();
+        let upstream = UpstreamPool::new(Arc::clone(&doh)).unwrap();
+        let mut server = GatewayServer::start(gw_ca, doh, upstream).await.unwrap();
+        let proxy_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), server.listen_port);
+
+        // Route via SOCKS5 using hostname "localhost" to exercise both hostname resolution and SOCKS5!
+        server.set_route_mode(proxy::GatewayRouteMode::SystemPassThroughSpec {
+            spec: proxy::SystemProxySpec::Proxy {
+                proxy: proxy::UpstreamProxy::socks5("localhost", socks_addr.port()),
+                bypass: Vec::new(),
+            },
+        });
+
+        let mut cli = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+        cli.write_all(b"CONNECT linux.do:443 HTTP/1.1\r\nHost: linux.do:443\r\n\r\n")
+            .await
+            .unwrap();
+        let mut hdr = [0u8; 64];
+        let hn = cli.read(&mut hdr).await.unwrap();
+        assert!(std::str::from_utf8(&hdr[..hn])
+            .unwrap()
+            .contains("200 Connection Established"));
+        cli.write_all(b"PING_SOCKS5").await.unwrap();
+        let mut echoed = [0u8; 64];
+        let en = cli.read(&mut echoed).await.unwrap();
+        assert_eq!(&echoed[..en], b"SOCKS5_OK:PING_SOCKS5");
+        assert_eq!(*captured_target.lock(), "linux.do:443");
+
+        // 2. Fail-closed verification: when an explicit upstream proxy is unreachable (or Unresolvable),
+        // gateway MUST return 502 instead of silently leaking a direct TCP connection!
+        let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_port = echo_listener.local_addr().unwrap().port();
+        let direct_hit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hit_clone = Arc::clone(&direct_hit);
+        tokio::spawn(async move {
+            if let Ok((_s, _)) = echo_listener.accept().await {
+                hit_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+
+        // Closed port proxy
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = closed_listener.local_addr().unwrap().port();
+        drop(closed_listener);
+
+        server.set_route_mode(proxy::GatewayRouteMode::SystemPassThroughSpec {
+            spec: proxy::SystemProxySpec::Proxy {
+                proxy: proxy::UpstreamProxy::socks5("127.0.0.1", closed_port),
+                bypass: Vec::new(),
+            },
+        });
+
+        let mut cli2 = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+        cli2.write_all(
+            format!("CONNECT 127.0.0.1:{echo_port} HTTP/1.1\r\nHost: 127.0.0.1:{echo_port}\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut resp2 = [0u8; 128];
+        let n2 = cli2.read(&mut resp2).await.unwrap();
+        assert!(
+            std::str::from_utf8(&resp2[..n2])
+                .unwrap()
+                .contains("502 Bad Gateway"),
+            "expected 502 Bad Gateway when configured proxy is unreachable, got: {}",
+            String::from_utf8_lossy(&resp2[..n2])
+        );
+        assert!(
+            !direct_hit.load(std::sync::atomic::Ordering::SeqCst),
+            "gateway MUST NOT bypass unreachable configured proxy to direct TCP!"
+        );
+
+        server.stop();
+    }
 }

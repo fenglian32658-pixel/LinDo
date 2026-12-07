@@ -1357,11 +1357,14 @@ export const App: React.FC = () => {
         listen<{ refreshBlocked?: boolean } | null>("lindo://verified", ({ payload }) => {
           dispatchVerification({ type: "verified" });
           setCfAttentionDismissed(false);
-          setLastVerifiedAtMs(Date.now());
           resumeTimingsAfterVerify();
-          // A user-opened window owns its refresh once its command has returned and cleared the feed cache.
-          const refreshView = manualVerifyInFlight.current || payload?.refreshBlocked === false
-            ? Promise.resolve() : recoverVerifiedView.current();
+          // When manualVerifyInFlight is active, handleTriggerVerify owns setLastVerifiedAtMs,
+          // view recovery, and draining queued mark-reads/timings AFTER siteVerify clears caches.
+          if (manualVerifyInFlight.current) return;
+          setLastVerifiedAtMs((prev) => Math.max(Date.now(), (prev ?? 0) + 1));
+          const refreshView = payload?.refreshBlocked === false
+            ? Promise.resolve()
+            : recoverVerifiedView.current();
           void refreshView.then(async () => {
             await drainPendingMarkReads();
             await flushTopicTimingsNow();
@@ -1643,10 +1646,28 @@ export const App: React.FC = () => {
   }, [inMainApp, isAuthorized, currentUser?.userId]);
 
   useEffect(() => {
-    if (!inMainApp || !activeSummary?.id || currentTab !== "HOME") return;
-    const tid = activeSummary.id;
+    if (!inMainApp) return;
+    const isWideMsgReader = isWideLayout && currentTab === "MESSAGES";
+    const isNarrowOverlayReader = !isWideLayout && narrowShowingReader;
+    const targetSummary = isWideMsgReader
+      ? msgSummary
+      : currentTab === "HOME" || isNarrowOverlayReader
+        ? activeSummary
+        : null;
+    if (!targetSummary?.id) return;
+    const tid = targetSummary.id;
     const unsubTopic = discourseMessageBus.subscribe(`/topic/${tid}`, (data) => {
-      if (data?.type === "created" && activeSummaryRef.current?.id === tid) {
+      if (data?.type !== "created") return;
+      if (isWideMsgReader) {
+        if (msgSummaryRef.current?.id === tid) {
+          void openMessageTopic(msgSummaryRef.current, {
+            inPlace: true,
+            forceRefresh: true,
+            onlyOp: msgOnlyOp,
+            summary: msgSummaryFilter,
+          });
+        }
+      } else if (activeSummaryRef.current?.id === tid) {
         void openTopic(activeSummaryRef.current, {
           inPlace: true,
           forceRefresh: true,
@@ -1658,7 +1679,20 @@ export const App: React.FC = () => {
     return () => {
       unsubTopic();
     };
-  }, [inMainApp, activeSummary?.id, currentTab, openTopic, onlyOpFilter, summaryFilter]);
+  }, [
+    inMainApp,
+    isWideLayout,
+    narrowShowingReader,
+    currentTab,
+    activeSummary?.id,
+    msgSummary?.id,
+    openTopic,
+    openMessageTopic,
+    onlyOpFilter,
+    summaryFilter,
+    msgOnlyOp,
+    msgSummaryFilter,
+  ]);
 
   // Stable 75s background poll for `N 条新动态` capsule & unread notifications (never reset by pagination or topic clicks!)
   useEffect(() => {
@@ -1763,7 +1797,12 @@ export const App: React.FC = () => {
       if (mod && e.key === "\\" && inMainApp && isWideLayout && (currentTab === "HOME" || currentTab === "MESSAGES")) {
         e.preventDefault();
         toggleFeedCollapse();
-      } else if (mod && e.key === "[" && inMainApp && (currentTab === "HOME" || currentTab === "MESSAGES")) {
+      } else if (
+        mod &&
+        e.key === "[" &&
+        inMainApp &&
+        (isWideLayout ? currentTab === "HOME" || currentTab === "MESSAGES" : narrowShowingReader)
+      ) {
         const hasHistory =
           isWideLayout && currentTab === "MESSAGES"
             ? msgReaderHistory.length > 0
@@ -1771,6 +1810,9 @@ export const App: React.FC = () => {
         if (hasHistory) {
           e.preventDefault();
           goBackInReaderHistory();
+        } else if (!isWideLayout && narrowShowingReader) {
+          e.preventDefault();
+          setNarrowShowingReader(false);
         }
       } else if (mod && e.key.toLowerCase() === "k" && inMainApp) {
         e.preventDefault();
@@ -1842,7 +1884,6 @@ export const App: React.FC = () => {
     showLogoutConfirm,
     showQrLoginModal,
     showAuthModal,
-    isWideLayout,
     toggleFeedCollapse,
     platform,
     requestGuestLogin,
@@ -1964,9 +2005,12 @@ export const App: React.FC = () => {
         if (ok) {
           dispatchVerification({ type: "verified" });
           setCfAttentionDismissed(false);
-          setLastVerifiedAtMs(Date.now());
+          setLastVerifiedAtMs((prev) => Math.max(Date.now(), (prev ?? 0) + 1));
+          resumeTimingsAfterVerify();
           setGlobalNotice("站点验证已完成");
           await recoverVerifiedView.current();
+          await drainPendingMarkReads().catch(() => {});
+          await flushTopicTimingsNow().catch(() => {});
         }
       } catch {
         setGlobalNotice("连接未完成，请重试");
@@ -2250,7 +2294,7 @@ export const App: React.FC = () => {
                 posts: Array.from(posts.values()).sort((a, b) => a.postNumber - b.postNumber),
               };
             };
-            if (currentTab === "MESSAGES" && msgDetail?.id === topicId) {
+            if (isWideLayout && currentTab === "MESSAGES" && msgDetail?.id === topicId) {
               setMsgDetail(update);
               setMsgTargetFloor(post.postNumber);
               setMsgJumpNonce((n) => n + 1);
@@ -2261,7 +2305,7 @@ export const App: React.FC = () => {
             }
           } else if (act === "EDIT" && !post) {
             return;
-          } else if (currentTab === "MESSAGES" && msgSummary) {
+          } else if (isWideLayout && currentTab === "MESSAGES" && msgSummary) {
             openMessageTopic(msgSummary, { forceRefresh: true });
           } else if (activeSummary) {
             openTopic(activeSummary, { forceRefresh: true });
@@ -2370,6 +2414,8 @@ export const App: React.FC = () => {
                     openUrl(url);
                   }
                 }}
+                lastVerifiedAtMs={lastVerifiedAtMs}
+                onTriggerVerify={handleReactiveVerify}
               />
             ) : currentTab === "PROFILE" ? (
               <ProfileSettingsView
@@ -2417,6 +2463,8 @@ export const App: React.FC = () => {
                   setNarrowShowingReader(false);
                   setCurrentTab("MESSAGES");
                 }}
+                lastVerifiedAtMs={lastVerifiedAtMs}
+                onTriggerVerify={handleReactiveVerify}
               />
             ) : isWideLayout ? (
               <>
@@ -3086,6 +3134,8 @@ export const App: React.FC = () => {
       {showGlobalSearch && (
         <GlobalSearchModal
           categories={categories}
+          lastVerifiedAtMs={lastVerifiedAtMs}
+          onTriggerVerify={handleReactiveVerify}
           onSelectHit={(tid, title, floor) => {
             openTopicById(tid, title, floor, false);
           }}
@@ -3108,6 +3158,8 @@ export const App: React.FC = () => {
           username={inspectedUsername}
           isAuthorized={isAuthorized}
           currentUsername={currentUser?.username}
+          lastVerifiedAtMs={lastVerifiedAtMs}
+          onTriggerVerify={handleReactiveVerify}
           onStartPm={(recipient) => {
             setPendingPmRecipient(recipient);
             setNarrowShowingReader(false);
@@ -3129,6 +3181,8 @@ export const App: React.FC = () => {
       {/* 原生全站徽章墙（发现页直开，不再跳 WebView） */}
       {showSiteBadgesModal && (
         <SiteBadgesModal
+          lastVerifiedAtMs={lastVerifiedAtMs}
+          onTriggerVerify={handleReactiveVerify}
           onInspectBadge={(b) => setInspectedBadge(b)}
           onClose={() => setShowSiteBadgesModal(false)}
         />

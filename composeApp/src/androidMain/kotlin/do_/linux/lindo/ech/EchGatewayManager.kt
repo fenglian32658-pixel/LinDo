@@ -98,6 +98,7 @@ object EchGatewayManager {
     private var physicalCallback: ConnectivityManager.NetworkCallback? = null
     private var defaultCallback: ConnectivityManager.NetworkCallback? = null
     private var vpnCallback: ConnectivityManager.NetworkCallback? = null
+    @Volatile
     private var routeChangedListener: (() -> Unit)? = null
 
     private val physicalNetworks = LinkedHashMap<Long, PhysicalNetInfo>()
@@ -125,6 +126,10 @@ object EchGatewayManager {
     private var pendingProxyDeferred: CompletableDeferred<Unit>? = null
     private var cachedCertPem: String = ""
     private var cachedKeyPem: String = ""
+
+    fun clearRouteChangedListener() {
+        routeChangedListener = null
+    }
 
     fun initialize(context: Context, onRouteChanged: (() -> Unit)? = null) {
         if (!initialized.compareAndSet(false, true)) {

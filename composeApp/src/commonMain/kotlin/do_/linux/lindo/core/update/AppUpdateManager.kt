@@ -333,7 +333,9 @@ object AppUpdateManager {
 
         try {
             val verifiedApk = downloadAndVerifyApkToCache(info)
-            val installRes = installer(verifiedApk, info.sha256.trim())
+            val installRes = withContext(Dispatchers.IO) {
+                installer(verifiedApk, info.sha256.trim())
+            }
             installRes.onFailure { err ->
                 runUiSafeStateWrite {
                     errorMessage = err.message ?: "无法调起系统安装器，请点击左下角前往 GitHub 下载"

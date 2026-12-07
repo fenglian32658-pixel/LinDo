@@ -342,7 +342,21 @@ pub(crate) const DESKTOP_HTTP_BRIDGE_TEMPLATE_JS: &str = r#"(() => new Promise((
 
             let cfHeader = r.headers.get('cf-mitigated');
             let csrfRefreshed = false;
-            if (!c.singleRead && !write && !cfHeader && (r.status === 403 || r.status === 401) && c.headers['Discourse-Logged-In'] && !c.url.includes('/session/current.json') && /not_logged_in|need to be logged in/i.test(bodyText)) {
+            const isAuthOnlyReadUrl = (rawUrl) => {
+                try {
+                    const p = new URL(rawUrl, location.origin).pathname.toLowerCase();
+                    return p === '/notifications' || p === '/notifications.json' || p.startsWith('/notifications/') ||
+                        p === '/drafts' || p === '/drafts.json' || p.startsWith('/drafts/') ||
+                        p === '/bookmarks' || p === '/bookmarks.json' || p.startsWith('/bookmarks/') ||
+                        p.startsWith('/topics/private-messages') ||
+                        p === '/chat' || p === '/chat.json' || p.startsWith('/chat/') ||
+                        p.startsWith('/my/') ||
+                        p === '/unread.json' || p === '/new.json' || p === '/read.json' || p === '/posted.json' ||
+                        p === '/session/current.json' ||
+                        (p.startsWith('/u/') && (p.endsWith('/bookmarks.json') || p.includes('/preferences/') || p.endsWith('/emails.json')));
+                } catch (_) { return false; }
+            };
+            if (!c.singleRead && !write && !cfHeader && (r.status === 403 || r.status === 401) && c.headers['Discourse-Logged-In'] && !isAuthOnlyReadUrl(c.url) && /not_logged_in|need to be logged in/i.test(bodyText)) {
                 if (deadlineMs - Date.now() > 1200) {
                     phase = 'guest_fallback';
                     const guestHdrs = Object.assign({}, c.headers);
@@ -679,26 +693,6 @@ async fn native_call(method: &str, params: Value, timeout_secs: u64) -> Result<V
             Err(format!("Native WebKit command timed out: {method}"))
         }
     }
-}
-
-#[cfg(any(target_os = "windows", target_os = "linux"))]
-pub(crate) async fn reset_account_browser(
-    browser: Option<tauri::WebviewWindow>,
-    store: tauri::WebviewWindow,
-) -> Result<Value, String> {
-    if let Some(browser) = browser {
-        browser.destroy().map_err(|e| format!("关闭旧账号网页失败: {e}"))?;
-    }
-    tokio::task::spawn_blocking(move || {
-        let cookies = store.cookies().map_err(|e| format!("读取网页存储失败: {e}"))?;
-        for cookie in cookies {
-            let domain = cookie.domain().unwrap_or("").trim_start_matches('.');
-            if domain.eq_ignore_ascii_case("connect.linux.do") {
-                store.delete_cookie(cookie).map_err(|e| format!("清理 Connect 会话失败: {e}"))?;
-            }
-        }
-        Ok(json!({}))
-    }).await.map_err(|e| format!("清理旧账号网页失败: {e}"))?
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1970,7 +1964,7 @@ impl BridgeEngine {
             if rt.verifying {
                 return Ok(());
             }
-            if !force_reload && rt.initialized && rt.origin_ready && rt.last_seeded_token != "__unseeded__" {
+            if !force_reload && rt.initialized && (rt.origin_ready || rt.bootstrap_challenged) && rt.last_seeded_token != "__unseeded__" {
                 return Ok(());
             }
         }
@@ -1983,7 +1977,7 @@ impl BridgeEngine {
             if rt.verifying {
                 return Ok(());
             }
-            if !force_reload && rt.initialized && rt.origin_ready && rt.last_seeded_token != "__unseeded__" {
+            if !force_reload && rt.initialized && (rt.origin_ready || rt.bootstrap_challenged) && rt.last_seeded_token != "__unseeded__" {
                 return Ok(());
             }
         }
@@ -2119,9 +2113,22 @@ impl BridgeEngine {
                             let first_at = *challenge_seen_since.get_or_insert_with(Instant::now);
                             // Give Cloudflare's invisible JS challenge up to ~3.2s to auto-pass before flagging `bootstrap_challenged`
                             if is_interactive || (!is_loading && first_at.elapsed() >= Duration::from_millis(3200)) {
-                                let mut rt = self.inner.lock().unwrap();
-                                rt.origin_ready = false;
-                                rt.bootstrap_challenged = true;
+                                let should_emit_attention = {
+                                    let mut rt = self.inner.lock().unwrap();
+                                    rt.origin_ready = false;
+                                    rt.bootstrap_challenged = true;
+                                    if !rt.cf_attention_notified {
+                                        rt.cf_attention_notified = true;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                };
+                                if should_emit_attention {
+                                    if let Some(app) = GLOBAL_APP_HANDLE.get() {
+                                        let _ = app.emit("lindo://cf-attention-needed", true);
+                                    }
+                                }
                                 break;
                             }
                         }
@@ -3209,6 +3216,7 @@ impl BridgeEngine {
                     if !has_any_unresolved_writes {
                         rt.bg_challenge_until = None;
                         rt.pending_interactive_challenge = false;
+                        rt.last_challenge_url = None;
                         if rt.cf_attention_notified {
                             rt.cf_attention_notified = false;
                             true
@@ -3287,8 +3295,13 @@ impl BridgeEngine {
         }
 
         // Throttled non-blocking passive session expiry check (eliminates 4x synchronous request storm per click when `_t` expires!)
-        let session_404 = url.contains("/session/current.json") && status == 404 && !is_challenge;
-        if !in_verification && (is_unauth || had_unauth_logged_hdr || session_404) {
+        let session_rejected = url.contains("/session/current.json")
+            && !is_challenge
+            && (status == 404
+                || (status == 403
+                    && (body.contains("\"invalid_access\"")
+                        || body.contains("\"not_logged_in\""))));
+        if !in_verification && (is_unauth || had_unauth_logged_hdr || session_rejected) {
             let should_check = {
                 let has_user = self.state.lock().unwrap().current_user.is_some();
                 if !has_user {
@@ -3510,6 +3523,13 @@ impl BridgeEngine {
         if let Err(error) = native_call("resetAccountBrowser", json!({}), 10).await {
             emit_diag(app, "ERROR", "AUTH", "SessionExpired", "关闭旧账号网页失败", Some(&error));
         }
+        let _ = native_call("sweepAuthCookies", json!({"mode": "clear"}), 5).await;
+        let _ = native_call(
+            "evaluate",
+            json!({ "script": "(() => { window.__lindoCsrf = null; window.__lindoCsrfPromise = null; window.__lindoIgnoreDomCsrf = true; return true; })()" }),
+            3,
+        )
+        .await;
         {
             let mut st = self.state.lock().unwrap();
             let Some(profile) = st.current_user.clone() else { return };
@@ -3520,10 +3540,35 @@ impl BridgeEngine {
         }
         self.session_generation.fetch_add(1, Ordering::SeqCst);
         self.verify_coord.lock().unwrap().reset_on_session_change();
-        self.inner.lock().unwrap().last_seeded_token.clear();
+        {
+            let mut rt = self.inner.lock().unwrap();
+            rt.last_seeded_token.clear();
+            rt.last_challenge_url = None;
+        }
         self.set_dock_badge(0).await;
         emit_diag(app, "INFO", "AUTH", "SessionExpired", "站点会话接口和论坛首页均确认访客身份", None);
         let _ = app.emit("lindo://state-updated", ());
+    }
+
+    fn check_upload_runtime_guard(&self) -> Result<Option<SiteHttpResponse>, String> {
+        let rt = self.inner.lock().unwrap();
+        if rt.login_window_open {
+            return Err("正在确认登录账号，请稍后再试".to_string());
+        }
+        if rt.verifying || rt.bootstrap_challenged {
+            return Ok(Some(SiteHttpResponse {
+                status: 403,
+                body: format!("{CF_CHALLENGE_PREFIX}verifying"),
+                is_challenge: true,
+                is_unauthenticated: false,
+                rate_limited_ms: None,
+                diag: Some(SiteHttpDiag {
+                    local_cooldown: true,
+                    ..Default::default()
+                }),
+            }));
+        }
+        Ok(None)
     }
 
     pub async fn upload(
@@ -3619,7 +3664,13 @@ impl BridgeEngine {
             }
             let _permit = self.priority_gate.acquire(RequestPriority::High).await;
             let _fg = FgRequestGuard::enter(&self.active_fg_requests);
+            if let Some(guarded) = self.check_upload_runtime_guard()? {
+                return Ok(guarded);
+            }
             self.ensure_ready(false).await?;
+            if let Some(guarded) = self.check_upload_runtime_guard()? {
+                return Ok(guarded);
+            }
 
             let eval_val = {
                 let _nav = self.nav_lock.read().await;
@@ -3909,7 +3960,7 @@ impl BridgeEngine {
     async fn fetch_media_uncached(&self, clean_url: &str) -> Result<ForumMediaPayload, String> {
         {
             let rt = self.inner.lock().unwrap();
-            if rt.verifying || rt.bootstrap_challenged {
+            if rt.verifying || rt.bootstrap_challenged || rt.login_window_open {
                 return Err("Site verification in progress".to_string());
             }
             let now = Instant::now();
@@ -3955,9 +4006,18 @@ impl BridgeEngine {
                 tokio::time::sleep(pace_wait).await;
             }
         }
+        {
+            let rt = self.inner.lock().unwrap();
+            if rt.verifying || rt.bootstrap_challenged || rt.login_window_open {
+                return Err("Site verification required".to_string());
+            }
+        }
         self.ensure_ready(false).await?;
-        if self.inner.lock().unwrap().bootstrap_challenged {
-            return Err("Site verification required".to_string());
+        {
+            let rt = self.inner.lock().unwrap();
+            if rt.verifying || rt.bootstrap_challenged || rt.login_window_open {
+                return Err("Site verification required".to_string());
+            }
         }
         #[cfg(target_os = "linux")]
         crate::linux_webview_bridge::ensure_host_cert_pinned_for_url(clean_url).await;
@@ -4177,6 +4237,24 @@ impl BridgeEngine {
         !needs_user && Self::main_frame_status_blocks_verification(status)
     }
 
+    fn should_fallback_verify_subpath_to_root(
+        target: &str,
+        status: &Value,
+        needs_user: bool,
+        already_fallback_attempted: bool,
+    ) -> bool {
+        if needs_user || already_fallback_attempted {
+            return false;
+        }
+        if target.trim().trim_end_matches('/') == "https://linux.do" {
+            return false;
+        }
+        if status["loading"] == true || status["mainFrameChallenge"] == true {
+            return false;
+        }
+        matches!(status["mainFrameStatus"].as_u64(), Some(403 | 404 | 410))
+    }
+
     fn build_post_verify_finalize_script(
         window_id: &str,
         csrf_owner: &str,
@@ -4224,7 +4302,7 @@ impl BridgeEngine {
         native_call("init", json!({}), 10).await?;
         self.inner.lock().unwrap().initialized = true;
         let needs_user = !matches!(window, SiteWindow::Verification);
-        let target = match window {
+        let mut target = match window {
             SiteWindow::Login | SiteWindow::Otp(_) => {
                 native_call("sweepAuthCookies", json!({"mode":"clear"}), 8).await?;
                 if let SiteWindow::Otp(token) = window {
@@ -4247,7 +4325,7 @@ impl BridgeEngine {
             }
             SiteWindow::Verification => Self::verification_page(self.inner.lock().unwrap().last_challenge_url.as_deref()),
         };
-        let leaving = self.next_nav_nonce();
+        let mut leaving = self.next_nav_nonce();
         self.stamp_leaving_nonce(&leaving).await;
         native_call("navigate", json!({ "url": target }), 10).await?;
         native_call("show", json!({ "dark": is_dark, "login": needs_user, "forumConnection": !needs_user }), 8).await?;
@@ -4257,10 +4335,13 @@ impl BridgeEngine {
         } else {
             format!("({DESKTOP_VERIFY_PAGE_PROBE_JS})(document)")
         };
-        let check = format!("window.__lindoLeavingNonce === {} ? null : ({probe})", json!(leaving));
+        let mut check = format!("window.__lindoLeavingNonce === {} ? null : ({probe})", json!(leaving));
         let mut identity_ready_since = None;
         let mut reported_cookie_wait = false;
         let mut challenge_active = false;
+        let mut fallback_to_root_attempted = false;
+        let mut settled_subpath_non_forum_ticks: u8 = 0;
+        let mut consecutive_eval_errors: u8 = 0;
         let mut next_poll_delay = Self::verify_poll_interval(true, false, needs_user);
         emit_diag(app, "INFO", "AUTH", "SiteWindow", "已打开站点页面，等待用户完成操作", None);
         let deadline = Instant::now() + Duration::from_secs(300);
@@ -4275,11 +4356,29 @@ impl BridgeEngine {
             let origin_committed = status["originCommitted"] == true;
             if loading {
                 challenge_active = false;
+                settled_subpath_non_forum_ticks = 0;
             }
             if closed && needs_user { return Ok(false); }
             if !loading && status["error"].as_str().is_some_and(|error| !error.is_empty()) {
                 if closed { return Ok(false); }
                 return Err("站点页面未能加载，请检查连接后重试".into());
+            }
+            // If verification targeted a restricted/deleted sub-path (e.g. /t/3304843) and Discourse origin
+            // returned a non-challenge HTTP 403/404/410 after Turnstile passed, redirect once to forum root
+            // so verification completes cleanly on a genuine 200 OK Discourse document instead of trapping the user.
+            if Self::should_fallback_verify_subpath_to_root(&target, &status, needs_user, fallback_to_root_attempted) {
+                if closed { return Ok(false); }
+                fallback_to_root_attempted = true;
+                settled_subpath_non_forum_ticks = 0;
+                target = "https://linux.do/".to_string();
+                self.inner.lock().unwrap().last_challenge_url = None;
+                leaving = self.next_nav_nonce();
+                self.stamp_leaving_nonce(&leaving).await;
+                check = format!("window.__lindoLeavingNonce === {} ? null : ({probe})", json!(leaving));
+                emit_diag(app, "INFO", "AUTH", "SiteWindow", "验证子路径返回非挑战错误，自动回落论坛首页确认", None);
+                native_call("navigate", json!({ "url": target }), 10).await?;
+                next_poll_delay = Self::verify_poll_interval(true, false, needs_user);
+                continue;
             }
             // Zero JS injection while the native bridge already knows the main frame is an HTTP 4xx/5xx or CF challenge.
             if Self::should_skip_verify_evaluate(&status, needs_user) {
@@ -4290,7 +4389,10 @@ impl BridgeEngine {
             }
             next_poll_delay = Self::verify_poll_interval_for_state(loading, origin_committed, needs_user, challenge_active);
             let page = match native_call("evaluate", json!({ "isolated": true, "script": check }), 5).await {
-                Ok(page) => page,
+                Ok(page) => {
+                    consecutive_eval_errors = 0;
+                    page
+                }
                 Err(_) if closed => return Ok(false),
                 Err(_) if loading => continue,
                 Err(error) => {
@@ -4300,6 +4402,12 @@ impl BridgeEngine {
                     }
                     if recheck.as_ref().is_some_and(|s| s["loading"] == true) {
                         next_poll_delay = Self::verify_poll_interval(true, false, needs_user);
+                        continue;
+                    }
+                    // Tolerate brief WebView2/WebKit navigation transitions where evaluate races a redirect.
+                    consecutive_eval_errors = consecutive_eval_errors.saturating_add(1);
+                    if consecutive_eval_errors < 5 {
+                        next_poll_delay = Duration::from_millis(220);
                         continue;
                     }
                     return Err(error);
@@ -4330,7 +4438,35 @@ impl BridgeEngine {
             } else {
                 challenge_active = page["challenge"] == true;
                 if challenge_active && !loading {
+                    settled_subpath_non_forum_ticks = 0;
                     next_poll_delay = Self::verify_poll_interval_for_state(false, origin_committed, false, true);
+                } else if !loading
+                    && !closed
+                    && !fallback_to_root_attempted
+                    && target.trim().trim_end_matches('/') != "https://linux.do"
+                    && page.is_object()
+                    && page["forum"] != true
+                    && page["challenge"] != true
+                {
+                    // Fallback for platforms (e.g. Windows WebView2) that don't expose mainFrameStatus:
+                    // if a verified sub-path settles on a non-challenge non-forum document (like Discourse's
+                    // minimal 404 page), redirect once to forum root so verification can complete cleanly.
+                    settled_subpath_non_forum_ticks = settled_subpath_non_forum_ticks.saturating_add(1);
+                    if settled_subpath_non_forum_ticks >= 3 {
+                        fallback_to_root_attempted = true;
+                        settled_subpath_non_forum_ticks = 0;
+                        target = "https://linux.do/".to_string();
+                        self.inner.lock().unwrap().last_challenge_url = None;
+                        leaving = self.next_nav_nonce();
+                        self.stamp_leaving_nonce(&leaving).await;
+                        check = format!("window.__lindoLeavingNonce === {} ? null : ({probe})", json!(leaving));
+                        emit_diag(app, "INFO", "AUTH", "SiteWindow", "验证子路径未进入常规论坛文档，回落首页确认", None);
+                        native_call("navigate", json!({ "url": target }), 10).await?;
+                        next_poll_delay = Self::verify_poll_interval(true, false, needs_user);
+                        continue;
+                    }
+                } else {
+                    settled_subpath_non_forum_ticks = 0;
                 }
                 // Even after a close, inspect the current document once. A forum page may
                 // already be ready on the first poll, without an intermediate challenge.
@@ -4364,6 +4500,7 @@ impl BridgeEngine {
                 rt.cf_attention_notified = false;
                 rt.fg_challenge_until = None;
                 rt.bg_challenge_until = None;
+                rt.last_challenge_url = None;
                 rt.last_user_window = Some(ReplySessionSnapshot {
                     window: window_id,
                     generation: self.session_generation.load(Ordering::Acquire),
@@ -4459,6 +4596,7 @@ impl BridgeEngine {
             rt.bg_challenge_until = None;
             rt.bootstrap_challenged = false;
             rt.pending_verified_csrf = None;
+            rt.last_challenge_url = None;
         }
         {
             let mut st = self.state.lock().unwrap();
@@ -5306,6 +5444,7 @@ impl BridgeEngine {
             rt.fg_challenge_until = None;
             rt.bg_challenge_until = None;
             rt.bootstrap_challenged = false;
+            rt.last_challenge_url = None;
         }
         {
             let mut st = self.state.lock().unwrap();
@@ -5325,6 +5464,11 @@ impl BridgeEngine {
         if let Err(error) = self.replace_account_cookies_locked("").await {
             self.restore_login_account(&previous).await?;
             return Err(error);
+        }
+        {
+            let mut rt = self.inner.lock().unwrap();
+            rt.last_challenge_url = None;
+            rt.bootstrap_challenged = false;
         }
         {
             let mut st = self.state.lock().unwrap();
@@ -6045,6 +6189,48 @@ mod tests {
             BridgeEngine::verify_poll_interval_for_state(true, false, false, true),
             Duration::from_millis(100)
         );
+
+        // Sub-path non-challenge 403/404/410 redirects once to forum root without weakening root or challenge gates.
+        assert!(BridgeEngine::should_fallback_verify_subpath_to_root(
+            "https://linux.do/t/3304843",
+            &json!({ "loading": false, "mainFrameChallenge": false, "mainFrameStatus": 404 }),
+            false,
+            false
+        ));
+        assert!(BridgeEngine::should_fallback_verify_subpath_to_root(
+            "https://linux.do/t/3304843",
+            &json!({ "loading": false, "mainFrameChallenge": false, "mainFrameStatus": 403 }),
+            false,
+            false
+        ));
+        assert!(!BridgeEngine::should_fallback_verify_subpath_to_root(
+            "https://linux.do/t/3304843",
+            &json!({ "loading": false, "mainFrameChallenge": false, "mainFrameStatus": 404 }),
+            false,
+            true
+        ));
+        assert!(!BridgeEngine::should_fallback_verify_subpath_to_root(
+            "https://linux.do/",
+            &json!({ "loading": false, "mainFrameChallenge": false, "mainFrameStatus": 404 }),
+            false,
+            false
+        ));
+        assert!(!BridgeEngine::should_fallback_verify_subpath_to_root(
+            "https://linux.do/t/3304843",
+            &json!({ "loading": false, "mainFrameChallenge": true, "mainFrameStatus": 403 }),
+            false,
+            false
+        ));
+        assert!(!BridgeEngine::should_fallback_verify_subpath_to_root(
+            "https://linux.do/t/3304843",
+            &json!({ "loading": false, "mainFrameChallenge": false, "mainFrameStatus": 429 }),
+            false,
+            false
+        ));
+        assert!(DESKTOP_HTTP_BRIDGE_TEMPLATE_JS.contains("isAuthOnlyReadUrl"));
+        let confirm_js = include_str!("confirm-session-expiry.js");
+        assert!(confirm_js.contains("invalid_access"));
+        assert!(confirm_js.contains("rawText === ''"));
     }
 
     #[tokio::test]
@@ -6196,5 +6382,54 @@ mod tests {
         assert!(!rt.cf_attention_notified);
         assert!(!rt.verifying);
         assert_eq!(rt.challenge_429_streak, 0);
+    }
+
+    #[tokio::test]
+    async fn upload_and_fetch_media_guard_verifying_bootstrap_challenged_and_login_window() {
+        let eng = BridgeEngine::new(PersistedState::default());
+
+        // Clean state allows upload guard to proceed
+        assert!(eng.check_upload_runtime_guard().unwrap().is_none());
+
+        // login_window_open blocks both upload and fetch_media_uncached
+        eng.inner.lock().unwrap().login_window_open = true;
+        let err = eng.check_upload_runtime_guard().unwrap_err();
+        assert!(err.contains("登录"));
+        let media_err = eng
+            .fetch_media_uncached("https://linux.do/uploads/default/original/1X/test.png")
+            .await
+            .unwrap_err();
+        assert!(media_err.contains("verification"));
+        eng.inner.lock().unwrap().login_window_open = false;
+
+        // bootstrap_challenged blocks upload with challenge 403 and blocks fetch_media_uncached
+        eng.inner.lock().unwrap().bootstrap_challenged = true;
+        let resp = eng
+            .check_upload_runtime_guard()
+            .unwrap()
+            .expect("bootstrap_challenged must guard upload");
+        assert_eq!(resp.status, 403);
+        assert!(resp.is_challenge);
+        let media_err = eng
+            .fetch_media_uncached("https://linux.do/uploads/default/original/1X/test.png")
+            .await
+            .unwrap_err();
+        assert!(media_err.contains("verification"));
+        eng.inner.lock().unwrap().bootstrap_challenged = false;
+
+        // verifying blocks upload with challenge 403 and blocks fetch_media_uncached
+        eng.inner.lock().unwrap().verifying = true;
+        let resp = eng
+            .check_upload_runtime_guard()
+            .unwrap()
+            .expect("verifying must guard upload");
+        assert_eq!(resp.status, 403);
+        assert!(resp.is_challenge);
+        let media_err = eng
+            .fetch_media_uncached("https://linux.do/uploads/default/original/1X/test.png")
+            .await
+            .unwrap_err();
+        assert!(media_err.contains("verification"));
+        eng.inner.lock().unwrap().verifying = false;
     }
 }

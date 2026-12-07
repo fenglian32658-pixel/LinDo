@@ -1,12 +1,15 @@
 package do_.linux.lindo
 
+import android.Manifest
 import android.content.ContentValues
 import android.content.Context
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.AudioAttributes
 import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -15,14 +18,20 @@ import android.provider.MediaStore
 import android.util.LruCache
 import android.widget.MediaController
 import android.widget.VideoView
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.viewinterop.AndroidView
 import do_.linux.lindo.core.network.CookieSentinel
+import do_.linux.lindo.core.network.LinuxDoRepository
 import do_.linux.lindo.core.network.UserApiKeyAuthManager
 import do_.linux.lindo.ui.AudioPlaybackState
 import do_.linux.lindo.ui.PlatformAudioController
@@ -41,21 +50,26 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
-import java.net.HttpURLConnection
-import java.net.URI
-import java.net.URL
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.coroutineContext
 
 internal suspend fun saveImageToAndroidGallery(
     context: Context,
     imageUrl: String,
-    suggestedFileName: String
+    suggestedFileName: String,
+    requestLegacyWritePermission: (suspend () -> Boolean)? = null,
+    saveViaSafFallback: (suspend (fileName: String, mime: String, bytes: ByteArray) -> Result<String>)? = null
 ): Result<String> = withContext(Dispatchers.IO) {
     runCatching {
         val bytes = fetchImageBytes(imageUrl)
@@ -93,44 +107,183 @@ internal suspend fun saveImageToAndroidGallery(
                 runCatching { resolver.delete(uri, null, null) }
                 throw e
             }
+            "已保存到相册 Pictures/LinDo"
         } else {
-            @Suppress("DEPRECATION")
-            val dir = File(
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
-                "LinDo"
-            ).apply { mkdirs() }
-            val outFile = File(dir, finalName)
-            outFile.writeBytes(bytes)
+            val hasPerm = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.WRITE_EXTERNAL_STORAGE
+            ) == PackageManager.PERMISSION_GRANTED || (requestLegacyWritePermission?.invoke() == true)
+            if (hasPerm) {
+                val directSave = runCatching {
+                    @Suppress("DEPRECATION")
+                    val dir = File(
+                        Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
+                        "LinDo"
+                    ).apply { mkdirs() }
+                    if (!dir.isDirectory) error("无法创建相册目录 Pictures/LinDo")
+                    var outFile = File(dir, finalName)
+                    if (outFile.exists()) {
+                        val dotIdx = finalName.lastIndexOf('.')
+                        val stem = if (dotIdx > 0) finalName.substring(0, dotIdx) else finalName
+                        val ext = if (dotIdx > 0) finalName.substring(dotIdx) else ""
+                        outFile = File(dir, "${stem}_${System.currentTimeMillis()}$ext")
+                    }
+                    outFile.writeBytes(bytes)
+                    runCatching {
+                        MediaScannerConnection.scanFile(
+                            context.applicationContext,
+                            arrayOf(outFile.absolutePath),
+                            arrayOf(mime),
+                            null
+                        )
+                    }
+                    "已保存到相册 Pictures/LinDo"
+                }
+                if (directSave.isSuccess) {
+                    directSave.getOrThrow()
+                } else if (saveViaSafFallback != null) {
+                    saveViaSafFallback(finalName, mime, bytes).getOrThrow()
+                } else {
+                    throw directSave.exceptionOrNull() ?: IllegalStateException("写入相册失败")
+                }
+            } else if (saveViaSafFallback != null) {
+                saveViaSafFallback(finalName, mime, bytes).getOrThrow()
+            } else {
+                error("需要存储权限才能保存图片到相册")
+            }
         }
-        "已保存到相册 Pictures/LinDo"
     }
 }
 
+private const val MAX_IMAGE_DOWNLOAD_BYTES: Int = 25 * 1024 * 1024
+
+private val mediaImageClient: OkHttpClient by lazy {
+    LinuxDoRepository.applyLinDoEchAndDoh(OkHttpClient.Builder())
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .followSslRedirects(false)
+        .retryOnConnectionFailure(false)
+        .addNetworkInterceptor { chain ->
+            val request = chain.request()
+            val builder = request.newBuilder().removeHeader("Cookie")
+            // Strictly attach first-party session cookies ONLY on https://linux.do:443 hops;
+            // cross-origin CDN/object-storage redirects receive zero linux.do cookies.
+            if (isFirstPartyLinuxDoOrigin(request.url)) {
+                val cookies = CookieSentinel.buildCookieHeader(targetHost = "linux.do")
+                if (cookies.isNotBlank()) builder.header("Cookie", cookies)
+                builder.header("Referer", "https://linux.do/")
+            }
+            UserApiKeyAuthManager.customUserAgent?.takeIf { it.isNotBlank() }?.let {
+                builder.header("User-Agent", it)
+            }
+            chain.proceed(builder.build())
+        }
+        .build()
+}
+
+private val firstPartyRedirectResolverClient: OkHttpClient by lazy {
+    LinuxDoRepository.applyLinDoEchAndDoh(OkHttpClient.Builder())
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(5, TimeUnit.SECONDS)
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .retryOnConnectionFailure(false)
+        .build()
+}
+
+private fun isFirstPartyLinuxDoOrigin(url: HttpUrl): Boolean =
+    url.isHttps && url.host.equals("linux.do", ignoreCase = true) && url.port == 443
+
+/**
+ * Resolves up to 5 first-party `https://linux.do/...` redirects (such as `/uploads/short-url/...mp4`)
+ * using a non-redirecting HEAD request that attaches `linux.do` cookies strictly on first-party hops
+ * and stops as soon as the target leaves `linux.do`. This prevents Stagefright (`MediaMetadataRetriever`,
+ * `VideoView`, `MediaPlayer`) from forwarding manual `Cookie` headers across 302 redirects to CDNs.
+ */
+internal fun resolveSafeMediaPlaybackUrl(rawUrl: String): String {
+    var current = rawUrl.toHttpUrlOrNull() ?: return rawUrl
+    if (!isFirstPartyLinuxDoOrigin(current)) return rawUrl
+    val ua = UserApiKeyAuthManager.customUserAgent?.takeIf { it.isNotBlank() }
+    repeat(5) {
+        if (!isFirstPartyLinuxDoOrigin(current)) return current.toString()
+        val reqBuilder = Request.Builder()
+            .url(current)
+            .head()
+            .header("Referer", "https://linux.do/")
+        val cookies = CookieSentinel.buildCookieHeader(targetHost = "linux.do")
+        if (cookies.isNotBlank()) reqBuilder.header("Cookie", cookies)
+        if (ua != null) reqBuilder.header("User-Agent", ua)
+        val location = runCatching {
+            firstPartyRedirectResolverClient.newCall(reqBuilder.build()).execute().use { resp ->
+                if (resp.code in setOf(301, 302, 303, 307, 308)) resp.header("Location") else null
+            }
+        }.getOrNull() ?: return current.toString()
+        val next = current.resolve(location)?.takeIf { it.isHttps } ?: return current.toString()
+        current = next
+    }
+    return current.toString()
+}
+
 private suspend fun fetchImageBytes(rawUrl: String): ByteArray? {
-    val webViewBin = runCatching {
-        UserApiKeyAuthManager.webViewBinaryFetcher?.invoke(rawUrl)
-    }.getOrNull()
-    if (webViewBin != null && webViewBin.status in 200..299 && webViewBin.bytes.isNotEmpty()) {
-        return webViewBin.bytes
+    val parsed = rawUrl.toHttpUrlOrNull() ?: return null
+    if (!parsed.isHttps) return null
+    if (isFirstPartyLinuxDoOrigin(parsed)) {
+        val webViewBin = runCatching {
+            UserApiKeyAuthManager.webViewBinaryFetcher?.invoke(rawUrl)
+        }.getOrNull()
+        if (webViewBin != null && webViewBin.status in 200..299 && webViewBin.bytes.isNotEmpty() &&
+            webViewBin.bytes.size <= MAX_IMAGE_DOWNLOAD_BYTES
+        ) {
+            return webViewBin.bytes
+        }
     }
 
     return runCatching {
-        val conn = URL(rawUrl).openConnection() as HttpURLConnection
-        conn.connectTimeout = 15_000
-        conn.readTimeout = 25_000
-        conn.instanceFollowRedirects = true
-        val host = runCatching { URI(rawUrl).host?.lowercase().orEmpty() }.getOrDefault("")
-        val cookies = CookieSentinel.buildCookieHeader(targetHost = host.ifBlank { "linux.do" })
-        if (cookies.isNotBlank()) conn.setRequestProperty("Cookie", cookies)
-        UserApiKeyAuthManager.customUserAgent?.takeIf { it.isNotBlank() }?.let {
-            conn.setRequestProperty("User-Agent", it)
-        }
-        try {
-            if (conn.responseCode in 200..299) conn.inputStream.use { it.readBytes() } else null
-        } finally {
-            conn.disconnect()
+        mediaImageClient.newCall(Request.Builder().url(parsed).get().build()).execute().use { resp ->
+            if (!resp.isSuccessful) return@use null
+            val contentLength = resp.body?.contentLength() ?: -1L
+            if (contentLength > MAX_IMAGE_DOWNLOAD_BYTES) return@use null
+            val stream = resp.body?.byteStream() ?: return@use null
+            stream.use { input ->
+                val out = ByteArrayOutputStream()
+                val buf = ByteArray(16 * 1024)
+                var total = 0
+                while (true) {
+                    val read = input.read(buf)
+                    if (read <= 0) break
+                    total += read
+                    if (total > MAX_IMAGE_DOWNLOAD_BYTES) return@use null
+                    out.write(buf, 0, read)
+                }
+                out.toByteArray().takeIf { it.isNotEmpty() }
+            }
         }
     }.getOrNull()
+}
+
+internal class AndroidAudioPrepareGate {
+    var prepareSeq: Long = 0L
+        private set
+    var preparedUrl: String? = null
+        private set
+
+    fun shouldIgnoreTap(url: String, isPreparing: Boolean): Boolean =
+        isPreparing && preparedUrl == url
+
+    fun beginPrepare(url: String): Long {
+        val seq = ++prepareSeq
+        preparedUrl = url
+        return seq
+    }
+
+    fun isCurrent(seq: Long, url: String): Boolean =
+        prepareSeq == seq && preparedUrl == url
+
+    fun invalidate() {
+        prepareSeq += 1
+        preparedUrl = null
+    }
 }
 
 internal class AndroidMediaPlayerAudioController(
@@ -140,13 +293,17 @@ internal class AndroidMediaPlayerAudioController(
     override val state: State<AudioPlaybackState> = _state
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val prepareGate = AndroidAudioPrepareGate()
     private var player: MediaPlayer? = null
-    private var preparedUrl: String? = null
+    private var prepareJob: Job? = null
     private var progressJob: Job? = null
 
     override fun togglePlayPause(url: String) {
+        if (prepareGate.shouldIgnoreTap(url, _state.value.isPreparing)) {
+            return
+        }
         val current = player
-        if (current != null && preparedUrl == url && !_state.value.isPreparing) {
+        if (current != null && prepareGate.preparedUrl == url && !_state.value.isPreparing) {
             runCatching {
                 if (current.isPlaying) {
                     current.pause()
@@ -167,45 +324,87 @@ internal class AndroidMediaPlayerAudioController(
         }
 
         releasePlayerOnly()
-        preparedUrl = url
+        val seq = prepareGate.beginPrepare(url)
         _state.value = AudioPlaybackState(isPreparing = true)
-        runCatching {
-            val headers = buildMediaHeaders(url)
-            val mp = MediaPlayer().apply {
-                setAudioAttributes(
+        prepareJob = scope.launch {
+            val resolvedUrl = withContext(Dispatchers.IO) { resolveSafeMediaPlaybackUrl(url) }
+            if (!isActive || !prepareGate.isCurrent(seq, url)) return@launch
+            var created: MediaPlayer? = null
+            runCatching {
+                val headers = buildMediaHeaders(resolvedUrl)
+                val mp = MediaPlayer()
+                created = mp
+                mp.setAudioAttributes(
                     AudioAttributes.Builder()
                         .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                         .setUsage(AudioAttributes.USAGE_MEDIA)
                         .build()
                 )
-                setDataSource(context, Uri.parse(url), headers)
-                setOnPreparedListener { ready ->
-                    _state.value = AudioPlaybackState(
-                        isPlaying = true,
-                        isPreparing = false,
-                        positionMs = 0L,
-                        durationMs = ready.duration.coerceAtLeast(0).toLong()
-                    )
-                    ready.start()
-                    startProgressTicker()
+                mp.setDataSource(context, Uri.parse(resolvedUrl), headers)
+                mp.setOnPreparedListener { ready ->
+                    if (!prepareGate.isCurrent(seq, url) || player !== ready) {
+                        runCatching { ready.release() }
+                        return@setOnPreparedListener
+                    }
+                    runCatching {
+                        _state.value = AudioPlaybackState(
+                            isPlaying = true,
+                            isPreparing = false,
+                            positionMs = 0L,
+                            durationMs = ready.duration.coerceAtLeast(0).toLong()
+                        )
+                        ready.start()
+                        startProgressTicker()
+                    }.onFailure {
+                        releasePlayerOnly()
+                        _state.value = AudioPlaybackState(error = "无法播放此音频，请点击右侧外部打开")
+                    }
                 }
-                setOnCompletionListener { finished ->
+                mp.setOnCompletionListener { finished ->
+                    if (!prepareGate.isCurrent(seq, url) || player !== finished) return@setOnCompletionListener
                     progressJob?.cancel()
+                    val dur = runCatching { finished.duration.coerceAtLeast(0).toLong() }.getOrDefault(_state.value.durationMs)
                     _state.value = _state.value.copy(
                         isPlaying = false,
-                        positionMs = finished.duration.coerceAtLeast(0).toLong()
+                        positionMs = dur
                     )
                 }
-                setOnErrorListener { _, _, _ ->
+                mp.setOnErrorListener { errored, _, _ ->
+                    if (!prepareGate.isCurrent(seq, url) || player !== errored) {
+                        runCatching { errored.release() }
+                        return@setOnErrorListener true
+                    }
                     progressJob?.cancel()
+                    runCatching { errored.release() }
+                    player = null
+                    prepareGate.invalidate()
                     _state.value = AudioPlaybackState(error = "无法播放此音频，请点击右侧外部打开")
                     true
                 }
-                prepareAsync()
+                if (!isActive || !prepareGate.isCurrent(seq, url)) {
+                    runCatching { mp.release() }
+                    return@launch
+                }
+                player?.let { old ->
+                    runCatching { if (old.isPlaying) old.stop() }
+                    runCatching { old.release() }
+                }
+                player = mp
+                mp.prepareAsync()
+            }.onFailure { err ->
+                val failed = created
+                if (failed != null && player === failed) {
+                    player = null
+                }
+                runCatching { failed?.release() }
+                if (err is kotlinx.coroutines.CancellationException) {
+                    throw err
+                }
+                if (prepareGate.isCurrent(seq, url)) {
+                    prepareGate.invalidate()
+                    _state.value = AudioPlaybackState(error = "无法初始化音频播放器")
+                }
             }
-            player = mp
-        }.onFailure {
-            _state.value = AudioPlaybackState(error = "无法初始化音频播放器")
         }
     }
 
@@ -236,6 +435,9 @@ internal class AndroidMediaPlayerAudioController(
     }
 
     private fun releasePlayerOnly() {
+        prepareGate.invalidate()
+        prepareJob?.cancel()
+        prepareJob = null
         progressJob?.cancel()
         progressJob = null
         player?.let { mp ->
@@ -243,7 +445,6 @@ internal class AndroidMediaPlayerAudioController(
             runCatching { mp.release() }
         }
         player = null
-        preparedUrl = null
     }
 
     override fun release() {
@@ -257,40 +458,52 @@ internal fun AndroidInlineVideoPlayer(
     url: String,
     onOpenExternal: () -> Unit
 ) {
+    var resolvedUrl by remember(url) { mutableStateOf<String?>(null) }
+    LaunchedEffect(url) {
+        resolvedUrl = withContext(Dispatchers.IO) { resolveSafeMediaPlaybackUrl(url) }
+    }
+    val playbackUrl = resolvedUrl ?: return
     AndroidView(
         modifier = Modifier.fillMaxSize(),
         factory = { ctx ->
-            val headers = buildMediaHeaders(url)
+            val headers = buildMediaHeaders(playbackUrl)
+            var errorDispatched = false
             VideoView(ctx).apply {
                 val controller = MediaController(ctx)
                 controller.setAnchorView(this)
                 setMediaController(controller)
-                setVideoURI(Uri.parse(url), headers)
+                setVideoURI(Uri.parse(playbackUrl), headers)
                 setOnPreparedListener { mp ->
                     mp.isLooping = false
                     start()
                 }
                 setOnErrorListener { _, _, _ ->
-                    onOpenExternal()
+                    if (!errorDispatched) {
+                        errorDispatched = true
+                        runCatching { stopPlayback() }
+                        onOpenExternal()
+                    }
                     true
                 }
             }
+        },
+        onRelease = { view ->
+            runCatching { view.stopPlayback() }
         }
     )
 }
 
-private fun buildMediaHeaders(rawUrl: String): Map<String, String> = buildMap {
-    val host = runCatching { URI(rawUrl).host?.lowercase().orEmpty() }.getOrDefault("")
-    val sentinelCookies = CookieSentinel.buildCookieHeader(targetHost = host.ifBlank { "linux.do" })
-    val cookies = sentinelCookies.ifBlank {
-        runCatching { MainActivity.currentWebViewCookieManager().getCookie(rawUrl).orEmpty() }.getOrDefault("")
+internal fun buildMediaHeaders(rawUrl: String): Map<String, String> = buildMap {
+    val parsed = rawUrl.toHttpUrlOrNull()
+    // Never default unparseable/non-HTTPS/external hosts to linux.do, and never read CookieManager
+    // fallback (which would send Chromium-TLS-bound cf_clearance over Stagefright TLS).
+    if (parsed != null && isFirstPartyLinuxDoOrigin(parsed)) {
+        val cookies = CookieSentinel.buildCookieHeader(targetHost = "linux.do")
+        if (cookies.isNotBlank()) put("Cookie", cookies)
+        put("Referer", "https://linux.do/")
     }
-    if (cookies.isNotBlank()) put("Cookie", cookies)
     UserApiKeyAuthManager.customUserAgent?.takeIf { it.isNotBlank() }?.let {
         put("User-Agent", it)
-    }
-    if (host == "linux.do" || host.endsWith(".linux.do")) {
-        put("Referer", "https://linux.do/")
     }
 }
 
@@ -356,11 +569,14 @@ internal object AndroidVideoPreviewCache {
             return null
         }
 
+        val enqueuedAtMs = SystemClock.elapsedRealtime()
         extractorScope.launch {
             var result: VideoPreviewMetadata? = null
             try {
                 extractionSemaphore.withPermit {
-                    result = extractAndPersist(appContext, url)
+                    if (SystemClock.elapsedRealtime() - enqueuedAtMs < EXTRACT_TIMEOUT_MS) {
+                        result = extractAndPersist(appContext, url)
+                    }
                 }
             } catch (_: Throwable) {
                 result = null
@@ -376,13 +592,18 @@ internal object AndroidVideoPreviewCache {
             }
         }
 
-        return withTimeoutOrNull(EXTRACT_TIMEOUT_MS) { created.await() }
+        val waited = withTimeoutOrNull(EXTRACT_TIMEOUT_MS) { created.await() }
+        if (waited == null && !created.isCompleted) {
+            failedAtMs[url] = SystemClock.elapsedRealtime()
+        }
+        return waited
     }
 
     private fun extractAndPersist(context: Context, url: String): VideoPreviewMetadata? {
+        val resolvedUrl = resolveSafeMediaPlaybackUrl(url)
         val retriever = MediaMetadataRetriever()
         return try {
-            retriever.setDataSource(url, buildMediaHeaders(url))
+            retriever.setDataSource(resolvedUrl, buildMediaHeaders(resolvedUrl))
             val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
                 ?.toLongOrNull()
                 ?.takeIf { it > 0L }

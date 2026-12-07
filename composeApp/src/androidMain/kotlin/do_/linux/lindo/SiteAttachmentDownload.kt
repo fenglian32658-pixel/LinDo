@@ -54,16 +54,17 @@ internal fun attachmentSession(url: HttpUrl, readCookies: (String) -> String?): 
         .filter { it.startsWith("_t=") || it.startsWith("_forum_session=") }.joinToString("; ")
 }
 
-internal fun attachmentClient(readCookies: (String) -> String?): OkHttpClient = OkHttpClient.Builder()
-    .followSslRedirects(false)
-    .retryOnConnectionFailure(false)
-    .addNetworkInterceptor { chain ->
-        val request = chain.request()
-        val session = attachmentSession(request.url, readCookies)
-        val builder = request.newBuilder().removeHeader("Cookie")
-        if (session.isNotEmpty()) builder.header("Cookie", session)
-        chain.proceed(builder.build())
-    }.build()
+internal fun attachmentClient(readCookies: (String) -> String?): OkHttpClient =
+    do_.linux.lindo.core.network.LinuxDoRepository.applyLinDoEchAndDoh(OkHttpClient.Builder())
+        .followSslRedirects(false)
+        .retryOnConnectionFailure(false)
+        .addNetworkInterceptor { chain ->
+            val request = chain.request()
+            val session = attachmentSession(request.url, readCookies)
+            val builder = request.newBuilder().removeHeader("Cookie")
+            if (session.isNotEmpty()) builder.header("Cookie", session)
+            chain.proceed(builder.build())
+        }.build()
 
 internal fun SiteAttachment.fetchTo(file: File, client: OkHttpClient) {
     client.newCall(Request.Builder().url(url).build()).execute().use { response ->

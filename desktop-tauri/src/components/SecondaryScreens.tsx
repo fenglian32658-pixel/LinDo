@@ -1062,6 +1062,34 @@ export const WelcomeLoginScreen: React.FC<{
   );
 };
 
+type SubLoadErrorState = {
+  message: string;
+  needsVerify: boolean;
+};
+
+function classifyVerifyRecoveryError(err: unknown, fallbackMessage: string): SubLoadErrorState {
+  const message =
+    err instanceof Error && err.message.trim()
+      ? err.message.trim()
+      : typeof (err as any)?.message === "string" && String((err as any).message).trim()
+        ? String((err as any).message).trim()
+        : fallbackMessage;
+  const isSiteErr = err instanceof SiteError;
+  const needsVerify =
+    Boolean(forumRecoveryAction(message)) ||
+    (isSiteErr && (err.isVerification || err.isChallenge429 || err.retryReadAfterVerification)) ||
+    shouldOfferManualVerifyEscape({
+      message,
+      isChallenge429: isSiteErr ? err.isChallenge429 : undefined,
+    });
+  return { message, needsVerify };
+}
+
+function resolveVerifyRecoveryLabel(err: SubLoadErrorState | null): string | null {
+  if (!err) return null;
+  return forumRecoveryAction(err.message) ?? (err.needsVerify ? "去验证" : null);
+}
+
 /* ==================== 1. 发现页 (CommunityDiscoverScreen 1:1 对齐) ==================== */
 export const DiscoverView: React.FC<{
   categories: CategoryMeta[];
@@ -1076,6 +1104,8 @@ export const DiscoverView: React.FC<{
     guestTitle: string,
     guestSubtitle: string
   ) => void;
+  lastVerifiedAtMs?: number | null;
+  onTriggerVerify?: () => void;
 }> = ({
   categories,
   isAuthorized,
@@ -1084,23 +1114,47 @@ export const DiscoverView: React.FC<{
   onSelectTagInHome,
   onOpenGlobalSearch,
   onOpenPortalUrl,
+  lastVerifiedAtMs = null,
+  onTriggerVerify,
 }) => {
   const [hotPeriod, setHotPeriod] = useState<"daily" | "weekly">("daily");
   const [hotTopics, setHotTopics] = useState<TopicSummary[]>([]);
+  const [hotError, setHotError] = useState<SubLoadErrorState | null>(null);
   const [loading, setLoading] = useState(true);
   const [expandedParentId, setExpandedParentId] = useState<number | null>(null);
+  const hotReqSeqRef = useRef(0);
+  const lastHandledVerifyAtRef = useRef<number | null>(lastVerifiedAtMs);
 
   const loadHot = (period: "daily" | "weekly" = hotPeriod) => {
+    const seq = ++hotReqSeqRef.current;
     setLoading(true);
+    setHotError(null);
     fetchTopicFeed({ sort: "top", topPeriod: period, background: true })
-      .then((res) => setHotTopics(res.topics.filter((t) => !t.pinned).slice(0, 10)))
-      .catch(() => {})
-      .finally(() => setLoading(false));
+      .then((res) => {
+        if (seq !== hotReqSeqRef.current) return;
+        setHotTopics(res.topics.filter((t) => !t.pinned).slice(0, 10));
+        setHotError(null);
+      })
+      .catch((err) => {
+        if (seq !== hotReqSeqRef.current) return;
+        setHotError(classifyVerifyRecoveryError(err, "热门话题加载失败，请重试"));
+      })
+      .finally(() => {
+        if (seq === hotReqSeqRef.current) setLoading(false);
+      });
   };
 
   useEffect(() => {
     loadHot(hotPeriod);
   }, [hotPeriod]);
+
+  useEffect(() => {
+    if (!lastVerifiedAtMs || lastVerifiedAtMs === lastHandledVerifyAtRef.current) return;
+    lastHandledVerifyAtRef.current = lastVerifiedAtMs;
+    if (hotError || hotTopics.length === 0) {
+      loadHot(hotPeriod);
+    }
+  }, [lastVerifiedAtMs, hotError, hotTopics.length, hotPeriod]);
 
   const popularTags = [
     "人工智能",
@@ -1410,36 +1464,113 @@ export const DiscoverView: React.FC<{
                   <div key={i} className="lindo-shimmer h-5 rounded" />
                 ))}
               </div>
+            ) : hotError && hotTopics.length === 0 ? (
+              <div className="flex flex-col items-center justify-center px-6 py-10 text-center">
+                <p className="text-[13px]" style={{ color: "var(--ink-secondary)" }}>
+                  {hotError.message}
+                </p>
+                <div className="mt-3 flex items-center gap-2">
+                  {resolveVerifyRecoveryLabel(hotError) && onTriggerVerify && (
+                    <button
+                      type="button"
+                      onClick={onTriggerVerify}
+                      className="rounded-full px-4 py-1 text-[12px] font-semibold cursor-pointer"
+                      style={{
+                        backgroundColor: "var(--publish-btn-bg)",
+                        color: "var(--publish-btn-fg)",
+                      }}
+                    >
+                      {resolveVerifyRecoveryLabel(hotError)}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => loadHot(hotPeriod)}
+                    className="rounded-full px-4 py-1 text-[12px] font-semibold cursor-pointer"
+                    style={
+                      resolveVerifyRecoveryLabel(hotError) && onTriggerVerify
+                        ? {
+                            backgroundColor: "var(--card-surface)",
+                            color: "var(--ink-primary)",
+                            border: "0.5px solid var(--hairline)",
+                          }
+                        : {
+                            backgroundColor: "var(--publish-btn-bg)",
+                            color: "var(--publish-btn-fg)",
+                          }
+                    }
+                  >
+                    重试
+                  </button>
+                </div>
+              </div>
             ) : (
-              hotTopics.map((t, idx) => (
-                <button
-                  key={t.id}
-                  type="button"
-                  onClick={() => onSelectTopic(t)}
-                  className="cursor-pointer flex w-full items-center gap-3 px-4 py-3 text-left"
-                >
-                  <span
-                    className="w-5 shrink-0 text-center text-[13px] font-extrabold tabular-nums"
-                    style={{
-                      color: idx < 3 ? "var(--brand-gold)" : "var(--ink-tertiary)",
-                    }}
+              <>
+                {hotError && (
+                  <div
+                    className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-[12px]"
+                    style={{ color: "var(--error-fg)" }}
                   >
-                    {idx + 1}
-                  </span>
-                  <span
-                    className="flex-1 truncate text-[13.8px] font-medium"
-                    style={{ color: "var(--ink-primary)" }}
+                    <span>{hotError.message}</span>
+                    <div className="flex items-center gap-2">
+                      {resolveVerifyRecoveryLabel(hotError) && onTriggerVerify && (
+                        <button
+                          type="button"
+                          onClick={onTriggerVerify}
+                          className="rounded-full px-3 py-0.5 text-[11.5px] font-semibold cursor-pointer"
+                          style={{
+                            backgroundColor: "var(--publish-btn-bg)",
+                            color: "var(--publish-btn-fg)",
+                          }}
+                        >
+                          {resolveVerifyRecoveryLabel(hotError)}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => loadHot(hotPeriod)}
+                        className="rounded-full px-3 py-0.5 text-[11.5px] font-medium cursor-pointer"
+                        style={{
+                          backgroundColor: "var(--card-surface)",
+                          color: "var(--ink-primary)",
+                          border: "0.5px solid var(--hairline)",
+                        }}
+                      >
+                        重试
+                      </button>
+                    </div>
+                  </div>
+                )}
+                {hotTopics.map((t, idx) => (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => onSelectTopic(t)}
+                    className="cursor-pointer flex w-full items-center gap-3 px-4 py-3 text-left"
                   >
-                    {t.title}
-                  </span>
-                  <span
-                    className="shrink-0 text-[11.5px] tabular-nums"
-                    style={{ color: "var(--ink-tertiary)" }}
-                  >
-                    {formatCompactCount(t.replyCount)} 回复 · {formatCompactCount(t.views)} 浏览
-                  </span>
-                </button>
-              ))
+                    <span
+                      className="w-5 shrink-0 text-center text-[13px] font-extrabold tabular-nums"
+                      style={{
+                        color: idx < 3 ? "var(--brand-gold)" : "var(--ink-tertiary)",
+                      }}
+                    >
+                      {idx + 1}
+                    </span>
+                    <span
+                      className="flex-1 truncate text-[13.8px] font-medium"
+                      style={{ color: "var(--ink-primary)" }}
+                    >
+                      {t.title}
+                    </span>
+                    <span
+                      className="shrink-0 text-[11.5px] tabular-nums"
+                      style={{ color: "var(--ink-tertiary)" }}
+                    >
+                      {formatCompactCount(t.replyCount)} 回复 · {formatCompactCount(t.views)} 浏览
+                    </span>
+                  </button>
+                ))}
+              </>
             )}
           </div>
         </section>
@@ -3691,6 +3822,8 @@ export const ProfileSettingsView: React.FC<{
   checkingUpdate = false,
   onCheckUpdate,
   onOpenMessages,
+  lastVerifiedAtMs = null,
+  onTriggerVerify,
 }) => {
   const [expandedRow, setExpandedRow] = useState<
     "appearance" | "theme" | "density" | "font" | null
@@ -3785,12 +3918,13 @@ export const ProfileSettingsView: React.FC<{
   const [bookmarksPage, setBookmarksPage] = useState(0);
   const [bookmarksHasMore, setBookmarksHasMore] = useState(false);
   const [loadingMoreBookmarks, setLoadingMoreBookmarks] = useState(false);
-  const [bookmarksError, setBookmarksError] = useState<string | null>(null);
+  const [bookmarksError, setBookmarksError] = useState<SubLoadErrorState | null>(null);
   const [historyTopics, setHistoryTopics] = useState<TopicSummary[]>([]);
   const [localHistory, setLocalHistory] = useState<LocalHistoryItem[]>([]);
   const [historyPage, setHistoryPage] = useState(0);
   const [historyHasMore, setHistoryHasMore] = useState(false);
   const [loadingMoreHistory, setLoadingMoreHistory] = useState(false);
+  const [historyError, setHistoryError] = useState<SubLoadErrorState | null>(null);
   const historySearchInput = useImeSearchInput("");
   const historySearchQuery = historySearchInput.committedValue;
   const readFloorsRef = useRef(readFloors);
@@ -3799,22 +3933,26 @@ export const ProfileSettingsView: React.FC<{
   const [historyCloudHits, setHistoryCloudHits] = useState<SearchableHistoryItem[]>([]);
   const [historyCloudSearching, setHistoryCloudSearching] = useState(false);
   const [cloudDrafts, setCloudDrafts] = useState<CloudDraftItem[]>([]);
+  const [draftsError, setDraftsError] = useState<SubLoadErrorState | null>(null);
   const [showClearAllDraftsConfirm, setShowClearAllDraftsConfirm] = useState(false);
   const [activityFilter, setActivityFilter] = useState<"1,4,5" | "4" | "5" | "1">("1,4,5");
   const [activities, setActivities] = useState<any[]>([]);
   const [activityHasMore, setActivityHasMore] = useState(false);
   const [loadingMoreActivity, setLoadingMoreActivity] = useState(false);
-  const [activityError, setActivityError] = useState<string | null>(null);
+  const [activityError, setActivityError] = useState<SubLoadErrorState | null>(null);
   const [followTab, setFollowTab] = useState<"following" | "followers">("following");
   const [followUsers, setFollowUsers] = useState<FollowUserEntry[]>([]);
+  const [followsError, setFollowsError] = useState<SubLoadErrorState | null>(null);
   const [badgeTab, setBadgeTab] = useState<"mine" | "site">("mine");
   const [badges, setBadges] = useState<any[]>([]);
+  const [badgesError, setBadgesError] = useState<SubLoadErrorState | null>(null);
   const [earnedBadgeIds, setEarnedBadgeIds] = useState<Set<number>>(new Set());
   const [badgeSearchQuery, setBadgeSearchQuery] = useState("");
   const [badgeTierFilter, setBadgeTierFilter] = useState<"ALL" | "GOLD" | "SILVER" | "BRONZE" | "EARNED">("ALL");
   const [subRetryNonce, setSubRetryNonce] = useState(0);
   const [subLoading, setSubLoading] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  const lastHandledVerifyAtRef = useRef<number | null>(lastVerifiedAtMs);
 
   useEffect(() => {
     if (!cacheClearedNotice) return;
@@ -3830,23 +3968,29 @@ export const ProfileSettingsView: React.FC<{
 
   useEffect(() => {
     if (!subSheet) return;
+    let cancelled = false;
     if (subSheet === "bookmarks" && isAuthorized && currentUser?.username) {
       setSubLoading(true);
       setBookmarksError(null);
       setBookmarksPage(0);
       fetchUserBookmarksPage(currentUser.username, 0)
         .then((res) => {
+          if (cancelled) return;
           setBookmarks(res.bookmarks);
           setBookmarksHasMore(res.hasMore);
         })
         .catch((err: any) => {
-          setBookmarksError(err?.message || "书签加载失败，请重试");
+          if (cancelled) return;
+          setBookmarksError(classifyVerifyRecoveryError(err, "书签加载失败，请重试"));
         })
-        .finally(() => setSubLoading(false));
+        .finally(() => {
+          if (!cancelled) setSubLoading(false);
+        });
     } else if (subSheet === "history") {
       const localSnap = getLocalTopicHistory();
       setLocalHistory(localSnap);
       setHistoryPage(0);
+      setHistoryError(null);
       historySearchInput.setDirect("");
       setHistoryCloudHits([]);
       setHistoryCloudSearching(false);
@@ -3854,14 +3998,20 @@ export const ProfileSettingsView: React.FC<{
         setSubLoading(localSnap.length === 0);
         fetchReadHistoryTopics(0)
           .then((res) => {
+            if (cancelled) return;
             setHistoryTopics(res.topics);
             setHistoryHasMore(res.hasMore);
+            setHistoryError(null);
           })
-          .catch(() => {
+          .catch((err: any) => {
+            if (cancelled) return;
             setHistoryTopics([]);
             setHistoryHasMore(false);
+            setHistoryError(classifyVerifyRecoveryError(err, "云端阅读历史加载失败，请重试"));
           })
-          .finally(() => setSubLoading(false));
+          .finally(() => {
+            if (!cancelled) setSubLoading(false);
+          });
       } else {
         setHistoryTopics([]);
         setHistoryHasMore(false);
@@ -3869,30 +4019,57 @@ export const ProfileSettingsView: React.FC<{
       }
     } else if (subSheet === "drafts" && isAuthorized) {
       setSubLoading(true);
+      setDraftsError(null);
       fetchCloudDrafts()
-        .then(setCloudDrafts)
-        .catch(() => setCloudDrafts([]))
-        .finally(() => setSubLoading(false));
+        .then((list) => {
+          if (cancelled) return;
+          setCloudDrafts(list);
+          setDraftsError(null);
+        })
+        .catch((err: any) => {
+          if (cancelled) return;
+          setCloudDrafts([]);
+          setDraftsError(classifyVerifyRecoveryError(err, "云端草稿加载失败，请重试"));
+        })
+        .finally(() => {
+          if (!cancelled) setSubLoading(false);
+        });
     } else if (subSheet === "activity" && isAuthorized && currentUser?.username) {
       setSubLoading(true);
       setActivityError(null);
       fetchUserActions(currentUser.username, activityFilter, 0)
         .then((list) => {
+          if (cancelled) return;
           setActivities(list);
           setActivityHasMore(list.length >= 25);
         })
         .catch((err: any) => {
-          setActivityError(err?.message || "动态加载失败，请重试");
+          if (cancelled) return;
+          setActivityError(classifyVerifyRecoveryError(err, "动态加载失败，请重试"));
         })
-        .finally(() => setSubLoading(false));
+        .finally(() => {
+          if (!cancelled) setSubLoading(false);
+        });
     } else if (subSheet === "follows" && isAuthorized && currentUser?.username) {
       setSubLoading(true);
+      setFollowsError(null);
       fetchUserFollowList(currentUser.username, followTab === "followers", currentUser.username)
-        .then(setFollowUsers)
-        .catch(() => setFollowUsers([]))
-        .finally(() => setSubLoading(false));
+        .then((list) => {
+          if (cancelled) return;
+          setFollowUsers(list);
+          setFollowsError(null);
+        })
+        .catch((err: any) => {
+          if (cancelled) return;
+          setFollowUsers([]);
+          setFollowsError(classifyVerifyRecoveryError(err, "关注列表加载失败，请重试"));
+        })
+        .finally(() => {
+          if (!cancelled) setSubLoading(false);
+        });
     } else if (subSheet === "badges") {
       setSubLoading(true);
+      setBadgesError(null);
       const isMine = badgeTab === "mine" && isAuthorized && Boolean(currentUser?.username);
       const p = isMine
         ? fetchUserBadges(currentUser!.username)
@@ -3902,19 +4079,56 @@ export const ProfileSettingsView: React.FC<{
               ? fetchUserBadges(currentUser.username).catch(() => [])
               : Promise.resolve([]),
           ]).then(([siteList, mineList]) => {
-            setEarnedBadgeIds(new Set(mineList.map((m: any) => Number(m.id ?? m.badge_id ?? 0)).filter(Boolean)));
+            if (!cancelled) {
+              setEarnedBadgeIds(new Set(mineList.map((m: any) => Number(m.id ?? m.badge_id ?? 0)).filter(Boolean)));
+            }
             return siteList;
           });
       p.then((list) => {
+        if (cancelled) return;
         setBadges(list);
+        setBadgesError(null);
         if (isMine) {
           setEarnedBadgeIds(new Set(list.map((m: any) => Number(m.id ?? m.badge_id ?? 0)).filter(Boolean)));
         }
       })
-        .catch(() => {})
-        .finally(() => setSubLoading(false));
+        .catch((err: any) => {
+          if (cancelled) return;
+          setBadgesError(classifyVerifyRecoveryError(err, "徽章数据加载失败，请重试"));
+        })
+        .finally(() => {
+          if (!cancelled) setSubLoading(false);
+        });
     }
+    return () => {
+      cancelled = true;
+    };
   }, [subSheet, isAuthorized, currentUser?.username, activityFilter, followTab, badgeTab, subRetryNonce]);
+
+  useEffect(() => {
+    if (!lastVerifiedAtMs || lastVerifiedAtMs === lastHandledVerifyAtRef.current) return;
+    lastHandledVerifyAtRef.current = lastVerifiedAtMs;
+    if (!subSheet || subSheet === "diagnostics" || subSheet === "about") return;
+    const shouldRecover =
+      (subSheet === "bookmarks" && Boolean(bookmarksError)) ||
+      (subSheet === "history" && Boolean(historyError)) ||
+      (subSheet === "drafts" && Boolean(draftsError)) ||
+      (subSheet === "activity" && Boolean(activityError)) ||
+      (subSheet === "follows" && Boolean(followsError)) ||
+      (subSheet === "badges" && Boolean(badgesError));
+    if (shouldRecover) {
+      setSubRetryNonce((n) => n + 1);
+    }
+  }, [
+    lastVerifiedAtMs,
+    subSheet,
+    bookmarksError,
+    historyError,
+    draftsError,
+    activityError,
+    followsError,
+    badgesError,
+  ]);
 
   // 阅读历史云端深度补查（已登录时防抖请求 Discourse `in:seen`，仅响应已上屏词 + 60s 缓存 + 竞态保护）
   useEffect(() => {
@@ -4717,6 +4931,7 @@ export const ProfileSettingsView: React.FC<{
                 )}
                 <button
                   type="button"
+                  aria-label="关闭"
                   onClick={() => setSubSheet(null)}
                   className="lindo-interactive rounded-full p-1"
                 >
@@ -4956,19 +5171,42 @@ export const ProfileSettingsView: React.FC<{
                 bookmarksError && bookmarks.length === 0 ? (
                   <div className="flex flex-col items-center justify-center px-6 py-12 text-center">
                     <p className="text-[13px]" style={{ color: "var(--ink-secondary)" }}>
-                      {bookmarksError}
+                      {bookmarksError.message}
                     </p>
-                    <button
-                      type="button"
-                      onClick={() => setSubRetryNonce((n) => n + 1)}
-                      className="mt-3 rounded-full px-4 py-1 text-[12px] font-semibold cursor-pointer"
-                      style={{
-                        backgroundColor: "var(--publish-btn-bg)",
-                        color: "var(--publish-btn-fg)",
-                      }}
-                    >
-                      重试
-                    </button>
+                    <div className="mt-3 flex items-center gap-2">
+                      {resolveVerifyRecoveryLabel(bookmarksError) && onTriggerVerify && (
+                        <button
+                          type="button"
+                          onClick={onTriggerVerify}
+                          className="rounded-full px-4 py-1 text-[12px] font-semibold cursor-pointer"
+                          style={{
+                            backgroundColor: "var(--publish-btn-bg)",
+                            color: "var(--publish-btn-fg)",
+                          }}
+                        >
+                          {resolveVerifyRecoveryLabel(bookmarksError)}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setSubRetryNonce((n) => n + 1)}
+                        className="rounded-full px-4 py-1 text-[12px] font-semibold cursor-pointer"
+                        style={
+                          resolveVerifyRecoveryLabel(bookmarksError) && onTriggerVerify
+                            ? {
+                                backgroundColor: "var(--subtle-surface)",
+                                color: "var(--ink-primary)",
+                                border: "0.5px solid var(--hairline)",
+                              }
+                            : {
+                                backgroundColor: "var(--publish-btn-bg)",
+                                color: "var(--publish-btn-fg)",
+                              }
+                        }
+                      >
+                        重试
+                      </button>
+                    </div>
                   </div>
                 ) : bookmarks.length === 0 ? (
                   <div className="p-10 text-center text-[13px]" style={{ color: "var(--ink-tertiary)" }}>
@@ -5086,13 +5324,46 @@ export const ProfileSettingsView: React.FC<{
                         </div>
                       );
                     })}
+                    {bookmarksError && (
+                      <div
+                        className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-[12px]"
+                        style={{
+                          backgroundColor: "var(--subtle-surface)",
+                          color: "var(--error-fg)",
+                        }}
+                      >
+                        <span>{bookmarksError.message}</span>
+                        <div className="flex items-center gap-2">
+                          {resolveVerifyRecoveryLabel(bookmarksError) && onTriggerVerify && (
+                            <button
+                              type="button"
+                              onClick={onTriggerVerify}
+                              className="rounded-full px-3 py-0.5 text-[11.5px] font-semibold cursor-pointer"
+                              style={{
+                                backgroundColor: "var(--publish-btn-bg)",
+                                color: "var(--publish-btn-fg)",
+                              }}
+                            >
+                              {resolveVerifyRecoveryLabel(bookmarksError)}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setSubRetryNonce((n) => n + 1)}
+                            className="rounded-full px-3 py-0.5 text-[11.5px] font-medium cursor-pointer"
+                            style={{
+                              backgroundColor: "var(--card-surface)",
+                              color: "var(--ink-primary)",
+                              border: "0.5px solid var(--hairline)",
+                            }}
+                          >
+                            重试
+                          </button>
+                        </div>
+                      </div>
+                    )}
                     {bookmarksHasMore && (
                       <div className="py-3 text-center">
-                        {bookmarksError && (
-                          <div className="mb-1 text-[11.5px]" style={{ color: "var(--error-fg)" }}>
-                            {bookmarksError}
-                          </div>
-                        )}
                         <button
                           type="button"
                           disabled={loadingMoreBookmarks}
@@ -5110,7 +5381,7 @@ export const ProfileSettingsView: React.FC<{
                               setBookmarksPage(nextPage);
                               setBookmarksHasMore(res.hasMore);
                             } catch (err: any) {
-                              setBookmarksError(err?.message || "加载更多书签失败，请重试");
+                              setBookmarksError(classifyVerifyRecoveryError(err, "加载更多书签失败，请重试"));
                             } finally {
                               setLoadingMoreBookmarks(false);
                             }
@@ -5201,6 +5472,49 @@ export const ProfileSettingsView: React.FC<{
                     historySearchQuery
                   );
                   if (displayHistory.length === 0) {
+                    if (historyError && !hasSearchQuery) {
+                      return (
+                        <div className="flex flex-col items-center justify-center px-6 py-12 text-center">
+                          <p className="text-[13px]" style={{ color: "var(--ink-secondary)" }}>
+                            {historyError.message}
+                          </p>
+                          <div className="mt-3 flex items-center gap-2">
+                            {resolveVerifyRecoveryLabel(historyError) && onTriggerVerify && (
+                              <button
+                                type="button"
+                                onClick={onTriggerVerify}
+                                className="rounded-full px-4 py-1 text-[12px] font-semibold cursor-pointer"
+                                style={{
+                                  backgroundColor: "var(--publish-btn-bg)",
+                                  color: "var(--publish-btn-fg)",
+                                }}
+                              >
+                                {resolveVerifyRecoveryLabel(historyError)}
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => setSubRetryNonce((n) => n + 1)}
+                              className="rounded-full px-4 py-1 text-[12px] font-semibold cursor-pointer"
+                              style={
+                                resolveVerifyRecoveryLabel(historyError) && onTriggerVerify
+                                  ? {
+                                      backgroundColor: "var(--subtle-surface)",
+                                      color: "var(--ink-primary)",
+                                      border: "0.5px solid var(--hairline)",
+                                    }
+                                  : {
+                                      backgroundColor: "var(--publish-btn-bg)",
+                                      color: "var(--publish-btn-fg)",
+                                    }
+                              }
+                            >
+                              重试
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    }
                     return (
                       <div
                         className="flex h-full flex-col items-center justify-center gap-2 p-10 text-center text-[13px]"
@@ -5224,6 +5538,44 @@ export const ProfileSettingsView: React.FC<{
 
                   return (
                     <>
+                      {historyError && (
+                        <div
+                          className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-[12px]"
+                          style={{
+                            backgroundColor: "var(--subtle-surface)",
+                            color: "var(--error-fg)",
+                          }}
+                        >
+                          <span>{historyError.message}</span>
+                          <div className="flex items-center gap-2">
+                            {resolveVerifyRecoveryLabel(historyError) && onTriggerVerify && (
+                              <button
+                                type="button"
+                                onClick={onTriggerVerify}
+                                className="rounded-full px-3 py-0.5 text-[11.5px] font-semibold cursor-pointer"
+                                style={{
+                                  backgroundColor: "var(--publish-btn-bg)",
+                                  color: "var(--publish-btn-fg)",
+                                }}
+                              >
+                                {resolveVerifyRecoveryLabel(historyError)}
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => setSubRetryNonce((n) => n + 1)}
+                              className="rounded-full px-3 py-0.5 text-[11.5px] font-medium cursor-pointer"
+                              style={{
+                                backgroundColor: "var(--card-surface)",
+                                color: "var(--ink-primary)",
+                                border: "0.5px solid var(--hairline)",
+                              }}
+                            >
+                              重试
+                            </button>
+                          </div>
+                        </div>
+                      )}
                       {displayHistory.map((h) => {
                         const cv = resolveCategoryVisual(
                           h.categoryName || "",
@@ -5323,8 +5675,9 @@ export const ProfileSettingsView: React.FC<{
                                 });
                                 setHistoryPage(nextP);
                                 setHistoryHasMore(more.hasMore);
-                              } catch {
-                                setHistoryHasMore(false);
+                                setHistoryError(null);
+                              } catch (err: any) {
+                                setHistoryError(classifyVerifyRecoveryError(err, "加载更早浏览记录失败，请重试"));
                               } finally {
                                 setLoadingMoreHistory(false);
                               }
@@ -5369,6 +5722,49 @@ export const ProfileSettingsView: React.FC<{
                   const mergedRows = Array.from(mergedMap.values());
 
                   if (mergedRows.length === 0) {
+                    if (draftsError) {
+                      return (
+                        <div className="flex flex-col items-center justify-center px-6 py-12 text-center">
+                          <p className="text-[13px]" style={{ color: "var(--ink-secondary)" }}>
+                            {draftsError.message}
+                          </p>
+                          <div className="mt-3 flex items-center gap-2">
+                            {resolveVerifyRecoveryLabel(draftsError) && onTriggerVerify && (
+                              <button
+                                type="button"
+                                onClick={onTriggerVerify}
+                                className="rounded-full px-4 py-1 text-[12px] font-semibold cursor-pointer"
+                                style={{
+                                  backgroundColor: "var(--publish-btn-bg)",
+                                  color: "var(--publish-btn-fg)",
+                                }}
+                              >
+                                {resolveVerifyRecoveryLabel(draftsError)}
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => setSubRetryNonce((n) => n + 1)}
+                              className="rounded-full px-4 py-1 text-[12px] font-semibold cursor-pointer"
+                              style={
+                                resolveVerifyRecoveryLabel(draftsError) && onTriggerVerify
+                                  ? {
+                                      backgroundColor: "var(--subtle-surface)",
+                                      color: "var(--ink-primary)",
+                                      border: "0.5px solid var(--hairline)",
+                                    }
+                                  : {
+                                      backgroundColor: "var(--publish-btn-bg)",
+                                      color: "var(--publish-btn-fg)",
+                                    }
+                              }
+                            >
+                              重试
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    }
                     return (
                       <div className="p-10 text-center text-[13px]" style={{ color: "var(--ink-tertiary)" }}>
                         暂无草稿记录
@@ -5378,6 +5774,44 @@ export const ProfileSettingsView: React.FC<{
 
                   return (
                     <>
+                      {draftsError && (
+                        <div
+                          className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-[12px]"
+                          style={{
+                            backgroundColor: "var(--subtle-surface)",
+                            color: "var(--error-fg)",
+                          }}
+                        >
+                          <span>{draftsError.message}</span>
+                          <div className="flex items-center gap-2">
+                            {resolveVerifyRecoveryLabel(draftsError) && onTriggerVerify && (
+                              <button
+                                type="button"
+                                onClick={onTriggerVerify}
+                                className="rounded-full px-3 py-0.5 text-[11.5px] font-semibold cursor-pointer"
+                                style={{
+                                  backgroundColor: "var(--publish-btn-bg)",
+                                  color: "var(--publish-btn-fg)",
+                                }}
+                              >
+                                {resolveVerifyRecoveryLabel(draftsError)}
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => setSubRetryNonce((n) => n + 1)}
+                              className="rounded-full px-3 py-0.5 text-[11.5px] font-medium cursor-pointer"
+                              style={{
+                                backgroundColor: "var(--card-surface)",
+                                color: "var(--ink-primary)",
+                                border: "0.5px solid var(--hairline)",
+                              }}
+                            >
+                              重试
+                            </button>
+                          </div>
+                        </div>
+                      )}
                       {mergedRows.map((row) => {
                         const isPm = row.cloud?.action === "PRIVATE_MESSAGE";
                         const primaryTitle =
@@ -5514,19 +5948,42 @@ export const ProfileSettingsView: React.FC<{
                 activityError && activities.length === 0 ? (
                   <div className="flex flex-col items-center justify-center px-6 py-12 text-center">
                     <p className="text-[13px]" style={{ color: "var(--ink-secondary)" }}>
-                      {activityError}
+                      {activityError.message}
                     </p>
-                    <button
-                      type="button"
-                      onClick={() => setSubRetryNonce((n) => n + 1)}
-                      className="mt-3 rounded-full px-4 py-1 text-[12px] font-semibold cursor-pointer"
-                      style={{
-                        backgroundColor: "var(--publish-btn-bg)",
-                        color: "var(--publish-btn-fg)",
-                      }}
-                    >
-                      重试
-                    </button>
+                    <div className="mt-3 flex items-center gap-2">
+                      {resolveVerifyRecoveryLabel(activityError) && onTriggerVerify && (
+                        <button
+                          type="button"
+                          onClick={onTriggerVerify}
+                          className="rounded-full px-4 py-1 text-[12px] font-semibold cursor-pointer"
+                          style={{
+                            backgroundColor: "var(--publish-btn-bg)",
+                            color: "var(--publish-btn-fg)",
+                          }}
+                        >
+                          {resolveVerifyRecoveryLabel(activityError)}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setSubRetryNonce((n) => n + 1)}
+                        className="rounded-full px-4 py-1 text-[12px] font-semibold cursor-pointer"
+                        style={
+                          resolveVerifyRecoveryLabel(activityError) && onTriggerVerify
+                            ? {
+                                backgroundColor: "var(--subtle-surface)",
+                                color: "var(--ink-primary)",
+                                border: "0.5px solid var(--hairline)",
+                              }
+                            : {
+                                backgroundColor: "var(--publish-btn-bg)",
+                                color: "var(--publish-btn-fg)",
+                              }
+                        }
+                      >
+                        重试
+                      </button>
+                    </div>
                   </div>
                 ) : activities.length === 0 ? (
                   <div className="p-10 text-center text-[13px]" style={{ color: "var(--ink-tertiary)" }}>
@@ -5591,13 +6048,46 @@ export const ProfileSettingsView: React.FC<{
                         </button>
                       );
                     })}
+                    {activityError && (
+                      <div
+                        className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-[12px]"
+                        style={{
+                          backgroundColor: "var(--subtle-surface)",
+                          color: "var(--error-fg)",
+                        }}
+                      >
+                        <span>{activityError.message}</span>
+                        <div className="flex items-center gap-2">
+                          {resolveVerifyRecoveryLabel(activityError) && onTriggerVerify && (
+                            <button
+                              type="button"
+                              onClick={onTriggerVerify}
+                              className="rounded-full px-3 py-0.5 text-[11.5px] font-semibold cursor-pointer"
+                              style={{
+                                backgroundColor: "var(--publish-btn-bg)",
+                                color: "var(--publish-btn-fg)",
+                              }}
+                            >
+                              {resolveVerifyRecoveryLabel(activityError)}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setSubRetryNonce((n) => n + 1)}
+                            className="rounded-full px-3 py-0.5 text-[11.5px] font-medium cursor-pointer"
+                            style={{
+                              backgroundColor: "var(--card-surface)",
+                              color: "var(--ink-primary)",
+                              border: "0.5px solid var(--hairline)",
+                            }}
+                          >
+                            重试
+                          </button>
+                        </div>
+                      </div>
+                    )}
                     {activityHasMore && (
                       <div className="py-3 text-center">
-                        {activityError && (
-                          <div className="mb-1 text-[11.5px]" style={{ color: "var(--error-fg)" }}>
-                            {activityError}
-                          </div>
-                        )}
                         <button
                           type="button"
                           disabled={loadingMoreActivity}
@@ -5614,7 +6104,7 @@ export const ProfileSettingsView: React.FC<{
                               setActivities((prev) => [...prev, ...more]);
                               setActivityHasMore(more.length >= 25);
                             } catch (err: any) {
-                              setActivityError(err?.message || "加载更多动态失败，请重试");
+                              setActivityError(classifyVerifyRecoveryError(err, "加载更多动态失败，请重试"));
                             } finally {
                               setLoadingMoreActivity(false);
                             }
@@ -5633,12 +6123,91 @@ export const ProfileSettingsView: React.FC<{
                   </>
                 )
               ) : subSheet === "follows" ? (
-                followUsers.length === 0 ? (
+                followsError && followUsers.length === 0 ? (
+                  <div className="flex flex-col items-center justify-center px-6 py-12 text-center">
+                    <p className="text-[13px]" style={{ color: "var(--ink-secondary)" }}>
+                      {followsError.message}
+                    </p>
+                    <div className="mt-3 flex items-center gap-2">
+                      {resolveVerifyRecoveryLabel(followsError) && onTriggerVerify && (
+                        <button
+                          type="button"
+                          onClick={onTriggerVerify}
+                          className="rounded-full px-4 py-1 text-[12px] font-semibold cursor-pointer"
+                          style={{
+                            backgroundColor: "var(--publish-btn-bg)",
+                            color: "var(--publish-btn-fg)",
+                          }}
+                        >
+                          {resolveVerifyRecoveryLabel(followsError)}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setSubRetryNonce((n) => n + 1)}
+                        className="rounded-full px-4 py-1 text-[12px] font-semibold cursor-pointer"
+                        style={
+                          resolveVerifyRecoveryLabel(followsError) && onTriggerVerify
+                            ? {
+                                backgroundColor: "var(--subtle-surface)",
+                                color: "var(--ink-primary)",
+                                border: "0.5px solid var(--hairline)",
+                              }
+                            : {
+                                backgroundColor: "var(--publish-btn-bg)",
+                                color: "var(--publish-btn-fg)",
+                              }
+                        }
+                      >
+                        重试
+                      </button>
+                    </div>
+                  </div>
+                ) : followUsers.length === 0 ? (
                   <div className="p-10 text-center text-[13px]" style={{ color: "var(--ink-tertiary)" }}>
                     {followTab === "following" ? "暂未关注任何社区成员" : "暂无粉丝记录"}
                   </div>
                 ) : (
-                  followUsers.map((fu) => (
+                  <>
+                    {followsError && (
+                      <div
+                        className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-[12px]"
+                        style={{
+                          backgroundColor: "var(--subtle-surface)",
+                          color: "var(--error-fg)",
+                        }}
+                      >
+                        <span>{followsError.message}</span>
+                        <div className="flex items-center gap-2">
+                          {resolveVerifyRecoveryLabel(followsError) && onTriggerVerify && (
+                            <button
+                              type="button"
+                              onClick={onTriggerVerify}
+                              className="rounded-full px-3 py-0.5 text-[11.5px] font-semibold cursor-pointer"
+                              style={{
+                                backgroundColor: "var(--publish-btn-bg)",
+                                color: "var(--publish-btn-fg)",
+                              }}
+                            >
+                              {resolveVerifyRecoveryLabel(followsError)}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setSubRetryNonce((n) => n + 1)}
+                            className="rounded-full px-3 py-0.5 text-[11.5px] font-medium cursor-pointer"
+                            style={{
+                              backgroundColor: "var(--card-surface)",
+                              color: "var(--ink-primary)",
+                              border: "0.5px solid var(--hairline)",
+                            }}
+                          >
+                            重试
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                    {followUsers.map((fu) => (
                     <div
                       key={fu.username}
                       className="flex items-center justify-between gap-3 px-4 py-3"
@@ -5735,7 +6304,8 @@ export const ProfileSettingsView: React.FC<{
                         {fu.isFollowing ? "已关注" : "回关"}
                       </button>
                     </div>
-                  ))
+                    ))}
+                  </>
                 )
               ) : subSheet === "badges" ? (
                 (() => {
@@ -5754,15 +6324,95 @@ export const ProfileSettingsView: React.FC<{
                     }
                     return true;
                   });
-                  if (filteredBadges.length === 0) {
+                  if (badgesError && badges.length === 0) {
                     return (
-                      <div className="p-10 text-center text-[13px]" style={{ color: "var(--ink-tertiary)" }}>
-                        暂无匹配的徽章数据
+                      <div className="flex flex-col items-center justify-center px-6 py-12 text-center">
+                        <p className="text-[13px]" style={{ color: "var(--ink-secondary)" }}>
+                          {badgesError.message}
+                        </p>
+                        <div className="mt-3 flex items-center gap-2">
+                          {resolveVerifyRecoveryLabel(badgesError) && onTriggerVerify && (
+                            <button
+                              type="button"
+                              onClick={onTriggerVerify}
+                              className="rounded-full px-4 py-1 text-[12px] font-semibold cursor-pointer"
+                              style={{
+                                backgroundColor: "var(--publish-btn-bg)",
+                                color: "var(--publish-btn-fg)",
+                              }}
+                            >
+                              {resolveVerifyRecoveryLabel(badgesError)}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setSubRetryNonce((n) => n + 1)}
+                            className="rounded-full px-4 py-1 text-[12px] font-semibold cursor-pointer"
+                            style={
+                              resolveVerifyRecoveryLabel(badgesError) && onTriggerVerify
+                                ? {
+                                    backgroundColor: "var(--subtle-surface)",
+                                    color: "var(--ink-primary)",
+                                    border: "0.5px solid var(--hairline)",
+                                  }
+                                : {
+                                    backgroundColor: "var(--publish-btn-bg)",
+                                    color: "var(--publish-btn-fg)",
+                                  }
+                            }
+                          >
+                            重试
+                          </button>
+                        </div>
                       </div>
                     );
                   }
                   return (
-                    <div className="grid grid-cols-2 gap-2.5 p-4 border-b-0">
+                    <>
+                      {badgesError && (
+                        <div
+                          className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-[12px]"
+                          style={{
+                            backgroundColor: "var(--subtle-surface)",
+                            color: "var(--error-fg)",
+                          }}
+                        >
+                          <span>{badgesError.message}</span>
+                          <div className="flex items-center gap-2">
+                            {resolveVerifyRecoveryLabel(badgesError) && onTriggerVerify && (
+                              <button
+                                type="button"
+                                onClick={onTriggerVerify}
+                                className="rounded-full px-3 py-0.5 text-[11.5px] font-semibold cursor-pointer"
+                                style={{
+                                  backgroundColor: "var(--publish-btn-bg)",
+                                  color: "var(--publish-btn-fg)",
+                                }}
+                              >
+                                {resolveVerifyRecoveryLabel(badgesError)}
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => setSubRetryNonce((n) => n + 1)}
+                              className="rounded-full px-3 py-0.5 text-[11.5px] font-medium cursor-pointer"
+                              style={{
+                                backgroundColor: "var(--card-surface)",
+                                color: "var(--ink-primary)",
+                                border: "0.5px solid var(--hairline)",
+                              }}
+                            >
+                              重试
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                      {filteredBadges.length === 0 ? (
+                        <div className="p-10 text-center text-[13px]" style={{ color: "var(--ink-tertiary)" }}>
+                          暂无匹配的徽章数据
+                        </div>
+                      ) : (
+                      <div className="grid grid-cols-2 gap-2.5 p-4 border-b-0">
                       {filteredBadges.map((b: any) => {
                         const isCurrentTitle =
                           Boolean(currentUser?.userTitle) && currentUser?.userTitle === b.name;
@@ -5854,7 +6504,9 @@ export const ProfileSettingsView: React.FC<{
                           </div>
                         );
                       })}
-                    </div>
+                      </div>
+                      )}
+                    </>
                   );
                 })()
               ) : subSheet === "diagnostics" ? (
@@ -8064,11 +8716,21 @@ export const HOT_SEARCH_KEYWORDS = [
 
 export const GlobalSearchModal: React.FC<{
   categories?: CategoryMeta[];
+  lastVerifiedAtMs?: number | null;
+  onTriggerVerify?: () => void;
   onSelectHit: (topicId: number, title: string, postNumber?: number) => void;
   onInspectUser?: (username: string) => void;
   onSelectTag?: (tag: string) => void;
   onClose: () => void;
-}> = ({ categories = [], onSelectHit, onInspectUser, onSelectTag, onClose }) => {
+}> = ({
+  categories = [],
+  lastVerifiedAtMs,
+  onTriggerVerify,
+  onSelectHit,
+  onInspectUser,
+  onSelectTag,
+  onClose,
+}) => {
   const queryInput = useImeSearchInput("");
   const query = queryInput.inputValue;
   const committedQuery = queryInput.committedValue;
@@ -8091,10 +8753,11 @@ export const GlobalSearchModal: React.FC<{
   const [hasMore, setHasMore] = useState(false);
   const [searching, setSearching] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
-  const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [loadMoreError, setLoadMoreError] = useState<SubLoadErrorState | null>(null);
+  const [error, setError] = useState<SubLoadErrorState | null>(null);
   const searchSeqRef = useRef(0);
   const lastImmediateNonceRef = useRef(0);
+  const lastHandledVerifyAtRef = useRef<number | null>(lastVerifiedAtMs ?? null);
 
   const activeFilters: CommunitySearchFilters = useMemo(
     () => ({
@@ -8172,7 +8835,7 @@ export const GlobalSearchModal: React.FC<{
           })
           .catch((err: any) => {
             if (cancelled || seq !== searchSeqRef.current) return;
-            setError(err?.message || "搜索失败，请稍后重试");
+            setError(classifyVerifyRecoveryError(err, "搜索失败，请稍后重试"));
           })
           .finally(() => {
             if (!cancelled && seq === searchSeqRef.current) {
@@ -8202,12 +8865,23 @@ export const GlobalSearchModal: React.FC<{
       setHasMore(res.hasMore);
     } catch (err: any) {
       if (seq === searchSeqRef.current) {
-        setLoadMoreError(err?.message || "加载更多结果失败，请重试");
+        setLoadMoreError(classifyVerifyRecoveryError(err, "加载更多结果失败，请重试"));
       }
     } finally {
       if (seq === searchSeqRef.current) setLoadingMore(false);
     }
   };
+
+  useEffect(() => {
+    if (!lastVerifiedAtMs || lastVerifiedAtMs === lastHandledVerifyAtRef.current) return;
+    lastHandledVerifyAtRef.current = lastVerifiedAtMs;
+    if (error) {
+      setImmediateNonce((n) => n + 1);
+    } else if (loadMoreError && hasMore) {
+      void handleLoadMore();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lastVerifiedAtMs, error, loadMoreError, hasMore]);
 
   const resetFilters = () => {
     setCategorySlug("");
@@ -8439,8 +9113,44 @@ export const GlobalSearchModal: React.FC<{
               ))}
             </div>
           ) : error ? (
-            <div className="p-8 text-center text-[12.5px]" style={{ color: "var(--error-fg)" }}>
-              {error}
+            <div className="flex flex-col items-center justify-center p-8 text-center">
+              <p className="text-[12.5px]" style={{ color: "var(--error-fg)" }}>
+                {error.message}
+              </p>
+              <div className="mt-3 flex items-center gap-2">
+                {resolveVerifyRecoveryLabel(error) && onTriggerVerify && (
+                  <button
+                    type="button"
+                    onClick={onTriggerVerify}
+                    className="rounded-full px-4 py-1 text-[12px] font-semibold cursor-pointer"
+                    style={{
+                      backgroundColor: "var(--publish-btn-bg)",
+                      color: "var(--publish-btn-fg)",
+                    }}
+                  >
+                    {resolveVerifyRecoveryLabel(error)}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setImmediateNonce((n) => n + 1)}
+                  className="rounded-full px-4 py-1 text-[12px] font-semibold cursor-pointer"
+                  style={
+                    resolveVerifyRecoveryLabel(error) && onTriggerVerify
+                      ? {
+                          backgroundColor: "var(--subtle-surface)",
+                          color: "var(--ink-primary)",
+                          border: "0.5px solid var(--hairline)",
+                        }
+                      : {
+                          backgroundColor: "var(--publish-btn-bg)",
+                          color: "var(--publish-btn-fg)",
+                        }
+                  }
+                >
+                  重试
+                </button>
+              </div>
             </div>
           ) : hits.length === 0 && userHits.length === 0 && tagHits.length === 0 ? (
             !isValidSearchQuery(query) && activeFilterCount === 0 ? (
@@ -8615,8 +9325,24 @@ export const GlobalSearchModal: React.FC<{
               {hasMore && (
                 <div className="py-3 text-center">
                   {loadMoreError && (
-                    <div className="mb-1 text-[11.5px]" style={{ color: "var(--error-fg)" }}>
-                      {loadMoreError}
+                    <div
+                      className="mb-1.5 flex items-center justify-center gap-2 text-[11.5px]"
+                      style={{ color: "var(--error-fg)" }}
+                    >
+                      <span>{loadMoreError.message}</span>
+                      {resolveVerifyRecoveryLabel(loadMoreError) && onTriggerVerify && (
+                        <button
+                          type="button"
+                          onClick={onTriggerVerify}
+                          className="rounded-full px-2.5 py-0.5 text-[11px] font-semibold cursor-pointer"
+                          style={{
+                            backgroundColor: "var(--publish-btn-bg)",
+                            color: "var(--publish-btn-fg)",
+                          }}
+                        >
+                          {resolveVerifyRecoveryLabel(loadMoreError)}
+                        </button>
+                      )}
                     </div>
                   )}
                   <button
@@ -8669,6 +9395,8 @@ export const PublicUserCardModal: React.FC<{
   username: string;
   isAuthorized: boolean;
   currentUsername?: string | null;
+  lastVerifiedAtMs?: number | null;
+  onTriggerVerify?: () => void;
   onStartPm: (recipientUsername: string) => void;
   onOpenTopic: (topicId: number, title: string, postNumber?: number) => void;
   onInspectUser?: (username: string) => void;
@@ -8681,6 +9409,8 @@ export const PublicUserCardModal: React.FC<{
   username,
   isAuthorized,
   currentUsername,
+  lastVerifiedAtMs,
+  onTriggerVerify,
   onStartPm,
   onOpenTopic,
   onInspectUser,
@@ -8692,12 +9422,12 @@ export const PublicUserCardModal: React.FC<{
 }) => {
   const [profile, setProfile] = useState<PublicUserProfile | null>(null);
   const [loading, setLoading] = useState(true);
-  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<SubLoadErrorState | null>(null);
   const [reloadToken, setReloadToken] = useState(0);
 
   const [following, setFollowing] = useState(false);
   const [togglingFollow, setTogglingFollow] = useState(false);
-  const [followError, setFollowError] = useState<string | null>(null);
+  const [followError, setFollowError] = useState<SubLoadErrorState | null>(null);
 
   const [showMoreStats, setShowMoreStats] = useState(false);
   const [activeTab, setActiveTab] = useState<"all" | "topics" | "replies" | "badges">("all");
@@ -8710,12 +9440,13 @@ export const PublicUserCardModal: React.FC<{
   const [hasMoreReplies, setHasMoreReplies] = useState(false);
   const [tabLoading, setTabLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
-  const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
+  const [loadMoreError, setLoadMoreError] = useState<SubLoadErrorState | null>(null);
 
   const [allBadges, setAllBadges] = useState<GrantedBadge[] | null>(null);
   const [badgesLoading, setBadgesLoading] = useState(false);
-  const [badgesError, setBadgesError] = useState<string | null>(null);
+  const [badgesError, setBadgesError] = useState<SubLoadErrorState | null>(null);
   const [badgesRetryNonce, setBadgesRetryNonce] = useState(0);
+  const lastHandledVerifyAtRef = useRef<number | null>(lastVerifiedAtMs ?? null);
 
   const [pendingExternalLink, setPendingExternalLink] = useState<ExternalUrlAssessment | null>(
     null
@@ -8755,7 +9486,7 @@ export const PublicUserCardModal: React.FC<{
         }
       } catch (err: any) {
         if (!alive) return;
-        setLoadError(err?.message || "加载用户资料失败，请重试");
+        setLoadError(classifyVerifyRecoveryError(err, "加载用户资料失败，请重试"));
       } finally {
         if (alive) setLoading(false);
       }
@@ -8834,7 +9565,7 @@ export const PublicUserCardModal: React.FC<{
         })
         .catch((err: any) => {
           if (!alive) return;
-          setBadgesError(err?.message || "加载徽章失败，请重试");
+          setBadgesError(classifyVerifyRecoveryError(err, "加载徽章失败，请重试"));
         })
         .finally(() => {
           if (alive) setBadgesLoading(false);
@@ -8847,7 +9578,7 @@ export const PublicUserCardModal: React.FC<{
   }, [activeTab, profile?.username, badgesRetryNonce]);
 
   useEffect(() => {
-    if (!followError) return;
+    if (!followError || resolveVerifyRecoveryLabel(followError)) return;
     const t = setTimeout(() => setFollowError(null), 3200);
     return () => clearTimeout(t);
   }, [followError]);
@@ -8918,7 +9649,12 @@ export const PublicUserCardModal: React.FC<{
       await toggleFollowUser(profile.username, next);
     } catch (err: any) {
       setFollowing(prev);
-      setFollowError(err?.message || (next ? "关注失败，请稍后重试" : "取消关注失败，请稍后重试"));
+      setFollowError(
+        classifyVerifyRecoveryError(
+          err,
+          next ? "关注失败，请稍后重试" : "取消关注失败，请稍后重试"
+        )
+      );
     } finally {
       setTogglingFollow(false);
     }
@@ -8957,7 +9693,7 @@ export const PublicUserCardModal: React.FC<{
         setHasMoreAll(next.length >= 20);
       }
     } catch (err: any) {
-      setLoadMoreError(err?.message || "加载更多失败，请重试");
+      setLoadMoreError(classifyVerifyRecoveryError(err, "加载更多失败，请重试"));
     } finally {
       setLoadingMore(false);
     }
@@ -8979,6 +9715,22 @@ export const PublicUserCardModal: React.FC<{
       : activeTab === "replies"
         ? hasMoreReplies
         : hasMoreAll;
+
+  useEffect(() => {
+    if (!lastVerifiedAtMs || lastVerifiedAtMs === lastHandledVerifyAtRef.current) return;
+    lastHandledVerifyAtRef.current = lastVerifiedAtMs;
+    if (followError) {
+      setFollowError(null);
+    }
+    if (loadError && !profile) {
+      setReloadToken((n) => n + 1);
+    } else if (activeTab === "badges" && badgesError) {
+      setBadgesRetryNonce((n) => n + 1);
+    } else if (loadMoreError && activeHasMore) {
+      void handleLoadMoreActions();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lastVerifiedAtMs, followError, loadError, profile, activeTab, badgesError, loadMoreError, activeHasMore]);
 
   return (
     <div
@@ -9044,14 +9796,27 @@ export const PublicUserCardModal: React.FC<{
         {(followError || blockedLinkNotice) && (
           <div
             role="alert"
-            className="shrink-0 px-4 py-1.5 text-[12px]"
+            className="flex shrink-0 items-center justify-between gap-2 px-4 py-1.5 text-[12px]"
             style={{
               backgroundColor: "rgba(239, 68, 68, 0.10)",
               color: "#EF4444",
               borderBottom: "0.5px solid rgba(239, 68, 68, 0.25)",
             }}
           >
-            {followError || blockedLinkNotice}
+            <span>{followError?.message || blockedLinkNotice}</span>
+            {followError && resolveVerifyRecoveryLabel(followError) && onTriggerVerify && (
+              <button
+                type="button"
+                onClick={onTriggerVerify}
+                className="shrink-0 rounded-full px-2.5 py-0.5 text-[11px] font-semibold cursor-pointer"
+                style={{
+                  backgroundColor: "var(--publish-btn-bg)",
+                  color: "var(--publish-btn-fg)",
+                }}
+              >
+                {resolveVerifyRecoveryLabel(followError)}
+              </button>
+            )}
           </div>
         )}
 
@@ -9082,19 +9847,42 @@ export const PublicUserCardModal: React.FC<{
           <div className="flex flex-col items-center justify-center px-6 py-14 text-center">
             <MascotExpression expression="surprised" sizePx={48} className="mb-3" />
             <p className="text-[13px]" style={{ color: "var(--ink-secondary)" }}>
-              {loadError}
+              {loadError.message}
             </p>
-            <button
-              type="button"
-              onClick={() => setReloadToken((n) => n + 1)}
-              className="mt-3.5 rounded-full px-5 py-1.5 text-[12.5px] font-semibold cursor-pointer"
-              style={{
-                backgroundColor: "var(--publish-btn-bg)",
-                color: "var(--publish-btn-fg)",
-              }}
-            >
-              重试
-            </button>
+            <div className="mt-3.5 flex items-center gap-2">
+              {resolveVerifyRecoveryLabel(loadError) && onTriggerVerify && (
+                <button
+                  type="button"
+                  onClick={onTriggerVerify}
+                  className="rounded-full px-5 py-1.5 text-[12.5px] font-semibold cursor-pointer"
+                  style={{
+                    backgroundColor: "var(--publish-btn-bg)",
+                    color: "var(--publish-btn-fg)",
+                  }}
+                >
+                  {resolveVerifyRecoveryLabel(loadError)}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setReloadToken((n) => n + 1)}
+                className="rounded-full px-5 py-1.5 text-[12.5px] font-semibold cursor-pointer"
+                style={
+                  resolveVerifyRecoveryLabel(loadError) && onTriggerVerify
+                    ? {
+                        backgroundColor: "var(--subtle-surface)",
+                        color: "var(--ink-primary)",
+                        border: "0.5px solid var(--hairline)",
+                      }
+                    : {
+                        backgroundColor: "var(--publish-btn-bg)",
+                        color: "var(--publish-btn-fg)",
+                      }
+                }
+              >
+                重试
+              </button>
+            </div>
           </div>
         ) : profile ? (
           <div className="lindo-scroll flex-1 min-h-0">
@@ -9376,19 +10164,42 @@ export const PublicUserCardModal: React.FC<{
               ) : badgesError && allBadges === null ? (
                 <div className="px-5 py-10 text-center">
                   <p className="text-[12.5px]" style={{ color: "var(--ink-secondary)" }}>
-                    {badgesError}
+                    {badgesError.message}
                   </p>
-                  <button
-                    type="button"
-                    onClick={() => setBadgesRetryNonce((n) => n + 1)}
-                    className="mt-2.5 rounded-full px-4 py-1 text-[12px] font-semibold cursor-pointer"
-                    style={{
-                      backgroundColor: "var(--publish-btn-bg)",
-                      color: "var(--publish-btn-fg)",
-                    }}
-                  >
-                    重试
-                  </button>
+                  <div className="mt-2.5 flex items-center justify-center gap-2">
+                    {resolveVerifyRecoveryLabel(badgesError) && onTriggerVerify && (
+                      <button
+                        type="button"
+                        onClick={onTriggerVerify}
+                        className="rounded-full px-4 py-1 text-[12px] font-semibold cursor-pointer"
+                        style={{
+                          backgroundColor: "var(--publish-btn-bg)",
+                          color: "var(--publish-btn-fg)",
+                        }}
+                      >
+                        {resolveVerifyRecoveryLabel(badgesError)}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setBadgesRetryNonce((n) => n + 1)}
+                      className="rounded-full px-4 py-1 text-[12px] font-semibold cursor-pointer"
+                      style={
+                        resolveVerifyRecoveryLabel(badgesError) && onTriggerVerify
+                          ? {
+                              backgroundColor: "var(--subtle-surface)",
+                              color: "var(--ink-primary)",
+                              border: "0.5px solid var(--hairline)",
+                            }
+                          : {
+                              backgroundColor: "var(--publish-btn-bg)",
+                              color: "var(--publish-btn-fg)",
+                            }
+                      }
+                    >
+                      重试
+                    </button>
+                  </div>
                 </div>
               ) : (allBadges ?? []).length === 0 ? (
                 <div className="px-5 py-10 text-center text-[12.5px]" style={{ color: "var(--ink-tertiary)" }}>
@@ -9532,8 +10343,24 @@ export const PublicUserCardModal: React.FC<{
                 {activeHasMore && (
                   <div className="py-3 text-center">
                     {loadMoreError && (
-                      <div className="mb-1.5 text-[11.5px]" style={{ color: "#EF4444" }}>
-                        {loadMoreError}
+                      <div
+                        className="mb-1.5 flex items-center justify-center gap-2 text-[11.5px]"
+                        style={{ color: "#EF4444" }}
+                      >
+                        <span>{loadMoreError.message}</span>
+                        {resolveVerifyRecoveryLabel(loadMoreError) && onTriggerVerify && (
+                          <button
+                            type="button"
+                            onClick={onTriggerVerify}
+                            className="rounded-full px-2.5 py-0.5 text-[11px] font-semibold cursor-pointer"
+                            style={{
+                              backgroundColor: "var(--publish-btn-bg)",
+                              color: "var(--publish-btn-fg)",
+                            }}
+                          >
+                            {resolveVerifyRecoveryLabel(loadMoreError)}
+                          </button>
+                        )}
                       </div>
                     )}
                     <button
@@ -10298,14 +11125,18 @@ export const ExternalLinkSafetyModal: React.FC<{
 
 /* ==================== 13. 原生全站徽章墙弹窗（发现页直开，不再跳 WebView） ==================== */
 export const SiteBadgesModal: React.FC<{
+  lastVerifiedAtMs?: number | null;
+  onTriggerVerify?: () => void;
   onInspectBadge: (badge: GrantedBadge) => void;
   onClose: () => void;
-}> = ({ onInspectBadge, onClose }) => {
+}> = ({ lastVerifiedAtMs, onTriggerVerify, onInspectBadge, onClose }) => {
   const [badges, setBadges] = useState<GrantedBadge[]>([]);
   const queryInput = useImeSearchInput("");
   const query = queryInput.committedValue;
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<SubLoadErrorState | null>(null);
+  const [retryNonce, setRetryNonce] = useState(0);
+  const lastHandledVerifyAtRef = useRef<number | null>(lastVerifiedAtMs ?? null);
 
   useEffect(() => {
     let alive = true;
@@ -10316,7 +11147,7 @@ export const SiteBadgesModal: React.FC<{
         if (alive) setBadges(mapSiteBadgeList(list, false));
       })
       .catch((e: any) => {
-        if (alive) setError(e?.message || "加载全站徽章失败");
+        if (alive) setError(classifyVerifyRecoveryError(e, "加载全站徽章失败"));
       })
       .finally(() => {
         if (alive) setLoading(false);
@@ -10324,7 +11155,15 @@ export const SiteBadgesModal: React.FC<{
     return () => {
       alive = false;
     };
-  }, []);
+  }, [retryNonce]);
+
+  useEffect(() => {
+    if (!lastVerifiedAtMs || lastVerifiedAtMs === lastHandledVerifyAtRef.current) return;
+    lastHandledVerifyAtRef.current = lastVerifiedAtMs;
+    if (error) {
+      setRetryNonce((n) => n + 1);
+    }
+  }, [lastVerifiedAtMs, error]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -10411,8 +11250,44 @@ export const SiteBadgesModal: React.FC<{
               ))}
             </div>
           ) : error ? (
-            <div className="py-12 text-center text-[13px]" style={{ color: "var(--error-fg)" }}>
-              {error}
+            <div className="flex flex-col items-center justify-center py-12 text-center">
+              <p className="text-[13px]" style={{ color: "var(--error-fg)" }}>
+                {error.message}
+              </p>
+              <div className="mt-3 flex items-center gap-2">
+                {resolveVerifyRecoveryLabel(error) && onTriggerVerify && (
+                  <button
+                    type="button"
+                    onClick={onTriggerVerify}
+                    className="rounded-full px-4 py-1 text-[12px] font-semibold cursor-pointer"
+                    style={{
+                      backgroundColor: "var(--publish-btn-bg)",
+                      color: "var(--publish-btn-fg)",
+                    }}
+                  >
+                    {resolveVerifyRecoveryLabel(error)}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setRetryNonce((n) => n + 1)}
+                  className="rounded-full px-4 py-1 text-[12px] font-semibold cursor-pointer"
+                  style={
+                    resolveVerifyRecoveryLabel(error) && onTriggerVerify
+                      ? {
+                          backgroundColor: "var(--subtle-surface)",
+                          color: "var(--ink-primary)",
+                          border: "0.5px solid var(--hairline)",
+                        }
+                      : {
+                          backgroundColor: "var(--publish-btn-bg)",
+                          color: "var(--publish-btn-fg)",
+                        }
+                  }
+                >
+                  重试
+                </button>
+              </div>
             </div>
           ) : filtered.length === 0 ? (
             <div className="py-12 text-center text-[13px]" style={{ color: "var(--ink-tertiary)" }}>

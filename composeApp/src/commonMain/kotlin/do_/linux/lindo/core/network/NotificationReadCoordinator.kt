@@ -62,6 +62,12 @@ object NotificationReadCoordinator {
     }
 
     @Synchronized
+    fun discardPendingId(id: Int) {
+        if (id <= 0) return
+        pendingMarkReadIds.remove(id)
+    }
+
+    @Synchronized
     fun overlayNotifications(
         items: List<UserNotificationItem>,
         confirmedFloorForTopic: (Int) -> Int

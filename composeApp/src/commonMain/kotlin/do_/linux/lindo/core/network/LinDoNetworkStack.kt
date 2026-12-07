@@ -302,18 +302,34 @@ object CookieSentinel {
      * 严禁在 `CookieManager` 瞬态返回空串（如渲染进程切换、SQLite 尚未加载完成）或瞬时漏读 HttpOnly Cookie 时误删内存 `_t` 导致自动退出登录；
      * 显式退出与经服务端双次确认的会话失效均由 `clearAuthCookiesOnly()` 专门清理。
      */
+    @Synchronized
     fun syncFromAuthoritativeBrowserCookieString(
         rawCookieHeader: String?,
         domain: String = "linux.do",
-        verified: Boolean = false
+        verified: Boolean = false,
+        allowAuthCookies: Boolean = true
     ) {
         if (rawCookieHeader.isNullOrBlank()) return
+        val effectiveCookieHeader = if (allowAuthCookies) {
+            rawCookieHeader
+        } else {
+            // When logged out, never allow stale/in-flight WebKit snapshots to resurrect `_t` / `_forum_session`
+            // back into CookieSentinel (only non-auth cookies like `cf_clearance` may be synced).
+            rawCookieHeader.split(";")
+                .map { it.trim() }
+                .filter { seg ->
+                    val name = seg.substringBefore('=').trim().lowercase()
+                    name.isNotEmpty() && name !in setOf("_t", "_forum_session", "authentication_data", "_rt")
+                }
+                .joinToString("; ")
+                .ifBlank { return }
+        }
         val normalizedDomain = domain.trim().lowercase().trimStart('.')
         val existingWinnerT = resolveWinningCookies(targetHost = normalizedDomain)["_t"]?.value
         val observedTValues = mutableListOf<String>()
         val observedCfValues = mutableListOf<String>()
         val presentCookies = LinkedHashMap<String, String>()
-        rawCookieHeader.split(";").forEach { segment ->
+        effectiveCookieHeader.split(";").forEach { segment ->
             val trimmed = segment.trim()
             val eqIdx = trimmed.indexOf('=')
             if (eqIdx > 0) {
@@ -329,7 +345,7 @@ object CookieSentinel {
                 }
             }
         }
-        ingestRawCookieString(rawCookieHeader, domain = domain, hostOnly = false)
+        ingestRawCookieString(effectiveCookieHeader, domain = domain, hostOnly = false)
         // 若浏览器瞬态同时携带多个 _t（例如旧 Domain Cookie 与新 Host-Only Cookie 并存），优先保留已知有效会话或最后一个值，避免被死 Cookie 覆盖
         if (observedTValues.size > 1) {
             val preferredT = existingWinnerT?.takeIf { it in observedTValues } ?: observedTValues.last()
@@ -557,8 +573,8 @@ internal object AndroidVerificationEnginePolicy {
 
     /**
      * When visible verification targets a sub-path (e.g. a restricted or deleted topic `/t/3304843`) and
-     * Discourse origin returns a non-challenge HTTP 404 after Cloudflare lets the request through, redirect
-     * once to the forum root so verification still completes only on a genuine 200 OK Discourse document.
+     * Discourse origin returns a non-challenge HTTP 403/404/410 after Cloudflare lets the request through,
+     * redirect once to the forum root so verification still completes only on a genuine 200 OK Discourse document.
      */
     fun shouldFallbackSubpathHttpErrorToForumRoot(
         url: String?,
@@ -566,7 +582,7 @@ internal object AndroidVerificationEnginePolicy {
         challenged: Boolean,
         alreadyFallbackAttempted: Boolean
     ): Boolean {
-        if (alreadyFallbackAttempted || challenged || statusCode != 404) return false
+        if (alreadyFallbackAttempted || challenged || statusCode !in setOf(403, 404, 410)) return false
         val raw = url?.trim().orEmpty().substringBefore('#')
         if (raw.isEmpty()) return false
         val parsed = runCatching { java.net.URI(raw) }.getOrNull() ?: return false
@@ -1663,12 +1679,15 @@ object UserApiKeyAuthManager {
             pendingAuthCreatedAt = 0L
             pendingRequestedScopes = "one_time_password"
             onPersistPendingKey?.invoke(null, null)
-            if (key != null && keyHasApiRoutePermissions) {
+            val grantedApiKey = key != null && keyHasApiRoutePermissions
+            if (grantedApiKey) {
                 activeUserApiKey = key
             }
             if (!otp.isNullOrBlank()) pendingOtpToken = otp
-            onPersistSession?.invoke(currentUser, activeUserApiKey)
-            SavedAccounts.captureCurrent()
+            if (grantedApiKey) {
+                onPersistSession?.invoke(currentUser, activeUserApiKey)
+                SavedAccounts.captureCurrent()
+            }
             LinDoDiagnosticLogger.info(DiagnosticCategory.AUTH, "BrowserAuth", "Callback accepted; OTP present=${!otp.isNullOrBlank()}")
             onAuthStateChanged?.invoke()
             bumpAuthStateTick()
@@ -3140,14 +3159,14 @@ object LinuxDoRepository {
      *    彻底杜绝 OkHttp (Java TLS) 被 Cloudflare 拦截返回 `429 cf-mitigated: challenge` 导致头像一直灰屏的问题！
      * 2. 同时扩容 OkHttp Dispatcher 并发上限，并配合内存 LRU 字节缓存与 Coil 磁盘缓存，消除滑动头像排队饥饿。
      */
-    val imageHttpClient: HttpClient by lazy {
+    internal val echFallbackTrustManager: javax.net.ssl.X509ExtendedTrustManager? by lazy {
         val defaultTm = javax.net.ssl.TrustManagerFactory
             .getInstance(javax.net.ssl.TrustManagerFactory.getDefaultAlgorithm())
             .apply { init(null as java.security.KeyStore?) }
             .trustManagers
             .filterIsInstance<javax.net.ssl.X509TrustManager>()
             .firstOrNull()
-        val echTrustManager = defaultTm?.let { platformTm ->
+        defaultTm?.let { platformTm ->
             object : javax.net.ssl.X509ExtendedTrustManager() {
                 private fun verifyEchFallback(
                     chain: Array<out java.security.cert.X509Certificate>?,
@@ -3225,37 +3244,53 @@ object LinuxDoRepository {
                     platformTm.acceptedIssuers
             }
         }
+    }
+
+    internal val echProxySelector: java.net.ProxySelector = object : java.net.ProxySelector() {
+        override fun select(uri: java.net.URI?): List<java.net.Proxy> {
+            val snap = EchRoutingPolicy.snapshot
+            val host = uri?.host
+            if (snap.active && snap.listenPort > 0 && EchRoutingPolicy.shouldMitmHost(host)) {
+                return listOf(
+                    java.net.Proxy(
+                        java.net.Proxy.Type.HTTP,
+                        java.net.InetSocketAddress("127.0.0.1", snap.listenPort)
+                    )
+                )
+            }
+            val sysProxies = runCatching {
+                if (uri != null) java.net.ProxySelector.getDefault()?.select(uri) else null
+            }.getOrNull()
+            return if (sysProxies.isNullOrEmpty()) listOf(java.net.Proxy.NO_PROXY) else sysProxies
+        }
+
+        override fun connectFailed(
+            uri: java.net.URI?,
+            sa: java.net.SocketAddress?,
+            ioe: java.io.IOException?
+        ) {
+            runCatching { java.net.ProxySelector.getDefault()?.connectFailed(uri, sa, ioe) }
+        }
+    }
+
+    fun applyLinDoEchAndDoh(builder: okhttp3.OkHttpClient.Builder): okhttp3.OkHttpClient.Builder {
+        builder.dns(SmartDohDns)
+        builder.proxySelector(echProxySelector)
+        val tm = echFallbackTrustManager
+        if (tm != null) {
+            val sslCtx = javax.net.ssl.SSLContext.getInstance("TLS").apply {
+                init(null, arrayOf<javax.net.ssl.TrustManager>(tm), null)
+            }
+            builder.sslSocketFactory(sslCtx.socketFactory, tm)
+        }
+        return builder
+    }
+
+    val imageHttpClient: HttpClient by lazy {
         HttpClient(OkHttp) {
             engine {
                 config {
-                    dns(SmartDohDns)
-                    proxySelector(object : java.net.ProxySelector() {
-                        override fun select(uri: java.net.URI?): List<java.net.Proxy> {
-                            val snap = EchRoutingPolicy.snapshot
-                            val host = uri?.host
-                            if (snap.active && snap.listenPort > 0 && EchRoutingPolicy.shouldMitmHost(host)) {
-                                return listOf(
-                                    java.net.Proxy(
-                                        java.net.Proxy.Type.HTTP,
-                                        java.net.InetSocketAddress("127.0.0.1", snap.listenPort)
-                                    )
-                                )
-                            }
-                            return listOf(java.net.Proxy.NO_PROXY)
-                        }
-
-                        override fun connectFailed(
-                            uri: java.net.URI?,
-                            sa: java.net.SocketAddress?,
-                            ioe: java.io.IOException?
-                        ) = Unit
-                    })
-                    if (echTrustManager != null) {
-                        val sslCtx = javax.net.ssl.SSLContext.getInstance("TLS").apply {
-                            init(null, arrayOf<javax.net.ssl.TrustManager>(echTrustManager), null)
-                        }
-                        sslSocketFactory(sslCtx.socketFactory, echTrustManager)
-                    }
+                    applyLinDoEchAndDoh(this)
                     connectionPool(imageConnectionPool)
                     retryOnConnectionFailure(true)
                     dispatcher(
@@ -5252,6 +5287,10 @@ object LinuxDoRepository {
         if (NetworkRecoveryPolicy.enabled && NetworkRecoveryPolicy.verifying) {
             return@withContext UserApiKeyAuthManager.fullProfileCache
         }
+        if (!background) {
+            activeAuthVerifyJob?.cancel()
+            activeAuthVerifyJob = null
+        }
         val generation = UserApiKeyAuthManager.sessionGeneration
         val initialToken = CookieSentinel.resolveWinningCookies(targetHost = "linux.do")["_t"]?.value
         val initialApiKey = UserApiKeyAuthManager.getApiKey()
@@ -6677,10 +6716,23 @@ object LinuxDoRepository {
                 extraHeaders = mapOf("Discourse-Background" to "true"),
                 preserveFailure = true
             )
-            if (UserApiKeyAuthManager.sessionGeneration == startGen && checkBooleanMutationResponse(res)) {
-                NotificationReadCoordinator.onServerMarkReadConfirmed(notificationId)
+            if (UserApiKeyAuthManager.sessionGeneration == startGen) {
+                if (checkBooleanMutationResponse(res)) {
+                    NotificationReadCoordinator.onServerMarkReadConfirmed(notificationId)
+                } else if (isPermanentPerItemNotificationReadError(res)) {
+                    NotificationReadCoordinator.discardPendingId(notificationId)
+                }
             }
         }
+    }
+
+    internal fun isPermanentPerItemNotificationReadError(res: Pair<Int, String>?): Boolean {
+        if (res == null) return false
+        val (status, rawBody) = res
+        if (status !in setOf(400, 404, 410, 422)) return false
+        if (rawBody.startsWith(CF_MITIGATED_CHALLENGE_PREFIX)) return false
+        if (looksLikeCloudflareChallenge(rawBody)) return false
+        return true
     }
 
     fun drainPendingNotificationReadsAsync() {
@@ -6716,6 +6768,9 @@ object LinuxDoRepository {
                     }
                     if (checkBooleanMutationResponse(res)) {
                         NotificationReadCoordinator.onServerMarkReadConfirmed(id)
+                    } else if (isPermanentPerItemNotificationReadError(res)) {
+                        NotificationReadCoordinator.discardPendingId(id)
+                        continue
                     } else {
                         break
                     }
@@ -6742,6 +6797,8 @@ object LinuxDoRepository {
         val ok = checkBooleanMutationResponse(res)
         if (ok) {
             NotificationReadCoordinator.onServerMarkReadConfirmed(notificationId)
+        } else if (isPermanentPerItemNotificationReadError(res)) {
+            NotificationReadCoordinator.discardPendingId(notificationId)
         }
         ok
     }

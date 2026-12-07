@@ -185,6 +185,39 @@ private fun hasCookieNamed(rawCookieHeader: String?, targetName: String): Boolea
     return !(targetName == "_t" && v == "demo_session_token")
 }
 
+internal fun shouldApplyPreloadedWebUser(
+    capturedGeneration: Long,
+    currentGeneration: Long,
+    accountSwitchBusy: Boolean,
+    rawCookies: String,
+    accountTransportBlocked: Boolean = false,
+    boundWebViewGeneration: Long = 0L,
+    currentWebViewGeneration: Long = 0L
+): Boolean =
+    capturedGeneration == currentGeneration &&
+        boundWebViewGeneration == currentWebViewGeneration &&
+        !accountSwitchBusy &&
+        !accountTransportBlocked &&
+        hasCookieNamed(rawCookies, "_t")
+
+internal fun finalizeIncomingAuthDeepLink(
+    clearPendingRsa: Boolean,
+    isAuthorized: Boolean,
+    prefs: KeystorePreferences,
+    persistSession: () -> Unit
+) {
+    if (clearPendingRsa) {
+        prefs.clearTransientUnreadable("pending_rsa_priv_b64", "pending_rsa_nonce")
+        prefs.edit()
+            .remove("pending_rsa_priv_b64")
+            .remove("pending_rsa_nonce")
+            .apply()
+    }
+    if (isAuthorized) {
+        persistSession()
+    }
+}
+
 private fun logSessionCookieClear(reason: String) {
     LinDoDiagnosticLogger.info(DiagnosticCategory.AUTH, "CookieSweep",
         "Clearing browser session cookies (reason=$reason, sessionGen=${UserApiKeyAuthManager.sessionGeneration})")
@@ -586,8 +619,12 @@ class MainActivity : ComponentActivity() {
     private val iconManager by lazy { AndroidAppIconManager(this) }
 
     private val prefs by lazy {
-        KeystorePreferences(this)
+        KeystorePreferences(applicationContext)
     }
+    @Volatile
+    private var savedAccountsDeferredForKeystore = false
+    @Volatile
+    private var composerDraftsDeferredForKeystore = false
 
     // 常驻同源 Chromium WebView 引擎：共享 BoringSSL JA3/JA4 指纹、cf_clearance、_t 与 CSRF Token
     @Volatile
@@ -849,11 +886,14 @@ class MainActivity : ComponentActivity() {
             setDataAndType(apkUri, "application/vnd.android.package-archive")
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        val host = activeInstance
-        if (host != null && !host.isFinishing && !host.isDestroyed) {
-            host.startActivity(installIntent)
-        } else {
-            applicationContext.startActivity(installIntent)
+        runOnUiThread {
+            val host = activeInstance
+            if (host != null && !host.isFinishing && !host.isDestroyed) {
+                runCatching { host.startActivity(installIntent) }
+                    .onFailure { runCatching { applicationContext.startActivity(installIntent) } }
+            } else {
+                runCatching { applicationContext.startActivity(installIntent) }
+            }
         }
     }
 
@@ -884,6 +924,94 @@ class MainActivity : ComponentActivity() {
         tryResumePendingApkInstall()
     }
 
+    @Volatile
+    private var pendingLegacyWritePermissionDeferred: CompletableDeferred<Boolean>? = null
+    @Volatile
+    private var pendingSafImageSaveDeferred: CompletableDeferred<Uri?>? = null
+
+    private val legacyStoragePermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted: Boolean ->
+        val def = pendingLegacyWritePermissionDeferred
+        pendingLegacyWritePermissionDeferred = null
+        def?.complete(granted)
+    }
+
+    private val safImageSaveLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val def = pendingSafImageSaveDeferred
+        pendingSafImageSaveDeferred = null
+        val uri = if (result.resultCode == android.app.Activity.RESULT_OK) result.data?.data else null
+        def?.complete(uri)
+    }
+
+    private suspend fun requestLegacyWriteStoragePermission(): Boolean {
+        val deferred = CompletableDeferred<Boolean>()
+        val launched = withContext(Dispatchers.Main) {
+            if (isFinishing || isDestroyed) return@withContext false
+            pendingLegacyWritePermissionDeferred?.complete(false)
+            pendingLegacyWritePermissionDeferred = deferred
+            runCatching {
+                legacyStoragePermissionLauncher.launch(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                true
+            }.getOrElse {
+                pendingLegacyWritePermissionDeferred = null
+                false
+            }
+        }
+        if (!launched) return false
+        return try {
+            withTimeoutOrNull(60_000L) { deferred.await() } ?: false
+        } finally {
+            if (pendingLegacyWritePermissionDeferred === deferred) {
+                pendingLegacyWritePermissionDeferred = null
+            }
+        }
+    }
+
+    private suspend fun saveImageViaSafFallback(
+        fileName: String,
+        mime: String,
+        bytes: ByteArray
+    ): Result<String> {
+        val deferred = CompletableDeferred<Uri?>()
+        val launched = withContext(Dispatchers.Main) {
+            if (isFinishing || isDestroyed) return@withContext false
+            pendingSafImageSaveDeferred?.complete(null)
+            pendingSafImageSaveDeferred = deferred
+            runCatching {
+                val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = mime
+                    putExtra(Intent.EXTRA_TITLE, fileName)
+                }
+                safImageSaveLauncher.launch(intent)
+                true
+            }.getOrElse {
+                pendingSafImageSaveDeferred = null
+                false
+            }
+        }
+        if (!launched) return Result.failure(IllegalStateException("无法打开系统文件保存选择器"))
+        val targetUri = try {
+            withTimeoutOrNull(120_000L) { deferred.await() }
+        } finally {
+            if (pendingSafImageSaveDeferred === deferred) {
+                pendingSafImageSaveDeferred = null
+            }
+        } ?: return Result.failure(IllegalStateException("已取消保存图片"))
+        return withContext(Dispatchers.IO) {
+            runCatching {
+                contentResolver.openOutputStream(targetUri, "wt")?.use { out ->
+                    out.write(bytes)
+                    out.flush()
+                } ?: error("无法写入所选位置")
+                "已保存图片到所选位置"
+            }
+        }
+    }
+
     private val logExportDocumentLauncher = registerForActivityResult(
         ActivityResultContracts.CreateDocument("text/plain")
     ) { uri: Uri? ->
@@ -898,7 +1026,7 @@ class MainActivity : ComponentActivity() {
         }
         activityScope.launch(Dispatchers.IO) {
             val result = runCatching {
-                contentResolver.openOutputStream(uri)?.use { out ->
+                contentResolver.openOutputStream(uri, "wt")?.use { out ->
                     out.write(content.toByteArray(Charsets.UTF_8))
                     out.flush()
                 } ?: error(LinDoMessagesCopy.CANNOT_WRITE_TARGET_FILE.text)
@@ -971,10 +1099,24 @@ class MainActivity : ComponentActivity() {
         pendingMultiMediaPickCallback = null
         if (uris.isEmpty() || callback == null) return@registerForActivityResult
         activityScope.launch(Dispatchers.IO) {
-            val maxUploadBytes = 20L * 1024L * 1024L
+            val maxFileCount = 9
+            val maxSingleUploadBytes = 20L * 1024L * 1024L
+            val maxBatchMemoryBytes = 36L * 1024L * 1024L
+            val truncatedCount = (uris.size - maxFileCount).coerceAtLeast(0)
+            var oversizeCount = 0
+            var batchLimitSkippedCount = 0
+            var failedCount = 0
+            var oomOccurred = false
+            var batchBytesSoFar = 0L
             val picked = mutableListOf<do_.linux.lindo.ui.PickedMediaFile>()
-            for ((idx, uri) in uris.take(9).withIndex()) {
-                val item = runCatching {
+            for ((idx, uri) in uris.take(maxFileCount).withIndex()) {
+                val remainingBudget = (maxBatchMemoryBytes - batchBytesSoFar).coerceAtLeast(0L)
+                if (remainingBudget == 0L) {
+                    batchLimitSkippedCount++
+                    continue
+                }
+                var item: do_.linux.lindo.ui.PickedMediaFile? = null
+                try {
                     val cr = contentResolver
                     val mime = cr.getType(uri) ?: "image/png"
                     var displayName = "upload_${System.currentTimeMillis()}_$idx.png"
@@ -991,7 +1133,16 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                     }
-                    if (reportedSize > maxUploadBytes) return@runCatching null
+                    if (reportedSize > maxSingleUploadBytes) {
+                        oversizeCount++
+                        continue
+                    }
+                    if (reportedSize > 0L && reportedSize > remainingBudget) {
+                        batchLimitSkippedCount++
+                        continue
+                    }
+                    var hitSingleCap = false
+                    var hitBatchCap = false
                     val bytes = cr.openInputStream(uri)?.use { input ->
                         val out = java.io.ByteArrayOutputStream()
                         val buf = ByteArray(16 * 1024)
@@ -1000,17 +1151,60 @@ class MainActivity : ComponentActivity() {
                             val n = input.read(buf)
                             if (n < 0) break
                             total += n
-                            if (total > maxUploadBytes) return@use null
+                            if (total > maxSingleUploadBytes) {
+                                hitSingleCap = true
+                                return@use null
+                            }
+                            if (total > remainingBudget) {
+                                hitBatchCap = true
+                                return@use null
+                            }
                             out.write(buf, 0, n)
                         }
                         out.toByteArray()
-                    } ?: return@runCatching null
-                    if (bytes.isEmpty()) null else do_.linux.lindo.ui.PickedMediaFile(displayName, mime, bytes)
-                }.getOrNull()
+                    }
+                    when {
+                        hitSingleCap -> oversizeCount++
+                        hitBatchCap -> batchLimitSkippedCount++
+                        bytes == null || bytes.isEmpty() -> failedCount++
+                        else -> {
+                            batchBytesSoFar += bytes.size.toLong()
+                            item = do_.linux.lindo.ui.PickedMediaFile(displayName, mime, bytes)
+                        }
+                    }
+                } catch (_: OutOfMemoryError) {
+                    oomOccurred = true
+                    break
+                } catch (_: Throwable) {
+                    failedCount++
+                }
                 if (item != null) picked += item
             }
-            if (picked.isNotEmpty()) {
-                withContext(Dispatchers.Main) { callback(picked) }
+            val notices = buildList {
+                if (truncatedCount > 0) add("单次最多选择 $maxFileCount 个文件，已略过 $truncatedCount 个")
+                if (oversizeCount > 0) add("有 $oversizeCount 个文件超过 20MB 限制已跳过")
+                if (batchLimitSkippedCount > 0) add("已达单批 36MB 内存上限，已跳过 $batchLimitSkippedCount 个文件")
+                if (oomOccurred) add("可用内存不足，已停止加载剩余图片")
+                if (failedCount > 0) add("有 $failedCount 个文件读取失败")
+            }
+            withContext(Dispatchers.Main) {
+                if (picked.isNotEmpty()) {
+                    callback(picked)
+                    if (notices.isNotEmpty()) {
+                        android.widget.Toast.makeText(
+                            this@MainActivity,
+                            notices.joinToString("；"),
+                            android.widget.Toast.LENGTH_LONG
+                        ).show()
+                    }
+                } else {
+                    val emptyMsg = notices.joinToString("；").ifBlank { "所选文件无法读取或超过 20MB 限制" }
+                    android.widget.Toast.makeText(
+                        this@MainActivity,
+                        emptyMsg,
+                        android.widget.Toast.LENGTH_LONG
+                    ).show()
+                }
             }
         }
     }
@@ -1137,7 +1331,7 @@ class MainActivity : ComponentActivity() {
     private var lastObservedCookieSnapshot: String = ""
     private var lastCookieFlushEpochMs: Long = 0L
 
-    inner class LinDoJsBridge {
+    inner class LinDoJsBridge(private val boundWebViewGeneration: Long) {
         @JavascriptInterface
         fun onHttpResult(reqId: String, status: Int, body: String) {
             pendingHttpCallbacks.remove(reqId)?.complete(status to body)
@@ -1266,7 +1460,14 @@ class MainActivity : ComponentActivity() {
 
         @JavascriptInterface
         fun onPreloadedUserDetected(userJson: String) {
-            if (userJson.isBlank()) return
+            val capturedGeneration = UserApiKeyAuthManager.sessionGeneration
+            if (userJson.isBlank() ||
+                boundWebViewGeneration != apiWebViewGeneration ||
+                SavedAccounts.busy ||
+                SavedAccounts.blocked
+            ) {
+                return
+            }
             runCatching {
                 val u = JSONObject(userJson)
                 val cleanUsername = u.optString("username").trim()
@@ -1275,15 +1476,35 @@ class MainActivity : ComponentActivity() {
                     val displayName = u.optString("name").ifBlank { cleanUsername }
                     val rawTpl = u.optString("avatar_template")
                     val avatarUrl = LinuxDoSiteRules.resolveStaticAvatarUrl(rawTpl, 120)
-                    val animatedAvatar = LinuxDoSiteRules.resolveAnimatedAvatarUrl(u.optString("animated_avatar"))
-                        ?: UserApiKeyAuthManager.currentUser?.takeIf { it.username.equals(cleanUsername, true) }?.animatedAvatar
+                    val rawAnimatedAvatar = LinuxDoSiteRules.resolveAnimatedAvatarUrl(u.optString("animated_avatar"))
                     val trustLevel = u.optInt("trust_level", 1)
                     val title = u.optString("title", "")
                     activityScope.launch {
-                        val rawCookies = MainActivity.currentWebViewCookieManager().getCookie("https://linux.do").orEmpty()
-                        if (rawCookies.isNotBlank()) {
-                            CookieSentinel.syncFromAuthoritativeBrowserCookieString(rawCookies)
+                        if (boundWebViewGeneration != apiWebViewGeneration ||
+                            capturedGeneration != UserApiKeyAuthManager.sessionGeneration ||
+                            SavedAccounts.busy ||
+                            SavedAccounts.blocked
+                        ) {
+                            return@launch
                         }
+                        val rawCookies = runOnCookieIo {
+                            MainActivity.currentWebViewCookieManager().getCookie("https://linux.do").orEmpty()
+                        }
+                        if (!shouldApplyPreloadedWebUser(
+                                capturedGeneration = capturedGeneration,
+                                currentGeneration = UserApiKeyAuthManager.sessionGeneration,
+                                accountSwitchBusy = SavedAccounts.busy,
+                                rawCookies = rawCookies,
+                                accountTransportBlocked = SavedAccounts.blocked,
+                                boundWebViewGeneration = boundWebViewGeneration,
+                                currentWebViewGeneration = apiWebViewGeneration
+                            )
+                        ) {
+                            return@launch
+                        }
+                        val animatedAvatar = rawAnimatedAvatar
+                            ?: UserApiKeyAuthManager.currentUser?.takeIf { it.username.equals(cleanUsername, true) }?.animatedAvatar
+                        CookieSentinel.syncFromAuthoritativeBrowserCookieString(rawCookies)
                         UserApiKeyAuthManager.recordWebSessionLogin(
                             username = cleanUsername,
                             displayName = displayName,
@@ -1293,7 +1514,6 @@ class MainActivity : ComponentActivity() {
                             animatedAvatar = animatedAvatar,
                             userTitle = title
                         )
-                        persistSessionToDisk()
                     }
                 }
             }
@@ -1432,6 +1652,9 @@ class MainActivity : ComponentActivity() {
         // 1. 注册待授权 RSA 私钥同步持久化钩子，并恢复持久化的登录状态与 WebView Cookie
         UserApiKeyAuthManager.onPersistPendingKey = { pkB64, nonce ->
             runCatching {
+                if (!pkB64.isNullOrBlank() || !nonce.isNullOrBlank()) {
+                    prefs.clearTransientUnreadable("pending_rsa_priv_b64", "pending_rsa_nonce")
+                }
                 prefs.edit()
                     .putString("pending_rsa_priv_b64", pkB64)
                     .putString("pending_rsa_nonce", nonce)
@@ -1462,8 +1685,23 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
-        do_.linux.lindo.core.compose.LocalComposerDrafts.restore(prefs.getString("composer_drafts", null))
-        do_.linux.lindo.core.compose.LocalComposerDrafts.onPersist = { encoded -> prefs.edit().putString("composer_drafts", encoded).apply() }
+        val restoredDrafts = prefs.getString("composer_drafts", null)
+        if (prefs.isTransientlyUnreadable("composer_drafts")) {
+            composerDraftsDeferredForKeystore = true
+            LinDoDiagnosticLogger.warn(
+                DiagnosticCategory.AUTH,
+                "Keystore",
+                "Deferring composer drafts restore while entry is transiently unreadable"
+            )
+        } else {
+            composerDraftsDeferredForKeystore = false
+            do_.linux.lindo.core.compose.LocalComposerDrafts.restore(restoredDrafts)
+        }
+        do_.linux.lindo.core.compose.LocalComposerDrafts.onPersist = { encoded ->
+            if (!prefs.isTransientlyUnreadable("composer_drafts")) {
+                prefs.edit().putString("composer_drafts", encoded).apply()
+            }
+        }
         do_.linux.lindo.core.connect.ConnectReportCache.restore(prefs.getString("connect_report_cache", null))
         do_.linux.lindo.core.connect.ConnectReportCache.onPersist = { encoded -> prefs.edit().putString("connect_report_cache", encoded).apply() }
 
@@ -1501,7 +1739,13 @@ class MainActivity : ComponentActivity() {
         }
 
         // 4. 注册会话变更与 UI 偏好持久化钩子
-        UserApiKeyAuthManager.onPersistSession = { _, _ ->
+        UserApiKeyAuthManager.onPersistSession = { user, apiKey ->
+            if (!apiKey.isNullOrBlank()) {
+                prefs.clearTransientUnreadable("api_key")
+            }
+            if (user != null && UserApiKeyAuthManager.hasValidWebSessionCookie()) {
+                prefs.clearTransientUnreadable("raw_cookies", "api_key")
+            }
             persistSessionToDisk()
         }
         UserApiKeyAuthManager.onPersistUiPrefs = { fontScale, darkTheme, enableAnimations ->
@@ -1570,10 +1814,18 @@ class MainActivity : ComponentActivity() {
             activityScope.launch { verifyInteractiveChallengeSession() }
         }
         UserApiKeyAuthManager.onPrepareFreshAuthExchange = {
-            withContext(Dispatchers.Main) {
+            prefs.clearTransientUnreadable(
+                "raw_cookies",
+                "api_key",
+                "pending_rsa_priv_b64",
+                "pending_rsa_nonce"
+            )
+            runOnCookieIo {
                 val cm = MainActivity.currentWebViewCookieManager()
                 clearBrowserSessionCookies(cm, "fresh_login")
                 CookieSentinel.clearAuthCookiesOnly()
+            }
+            withContext(Dispatchers.Main) {
                 apiWebView?.evaluateJavascript(
                     "window.__lindoCsrf = null; window.__lindoCsrfPromise = null; window.__lindoCsrfCookieOwner = null; window.__lindoIgnoreDomCsrf = true;",
                     null
@@ -1586,31 +1838,38 @@ class MainActivity : ComponentActivity() {
             }
         }
         UserApiKeyAuthManager.onSyncCookieToPlatform = { rawSetCookie ->
-            runCatching {
-                val cm = MainActivity.currentWebViewCookieManager()
-                cm.setCookie("https://linux.do", rawSetCookie)
-                cm.flush()
+            postOnCookieIo {
+                runCatching {
+                    val cm = MainActivity.currentWebViewCookieManager()
+                    cm.setCookie("https://linux.do", rawSetCookie)
+                    cm.flush()
+                }
             }
         }
         UserApiKeyAuthManager.onLogoutPlatformClear = {
             do_.linux.lindo.core.network.NetworkPolicyEngine.verifyCoordinator.resetOnSessionChange()
             activityScope.launch(Dispatchers.Main.immediate) { passedWebSession = null; PlatformSessionRecovery.forumConnection.reset() }
             runCatching {
-                // 仅清除 Discourse 账号会话 Cookie (_t / _forum_session / authentication_data / _rt)，保留 Cloudflare 信任通行证 (cf_clearance / __cf_bm / _cfuvid)
-                val cm = MainActivity.currentWebViewCookieManager()
-                val managersToClear = if (cm !== CookieManager.getInstance()) listOf(cm, CookieManager.getInstance()) else listOf(cm)
+                // 仅清除 Discourse 账号会话 Cookie (_t / _forum_session / authentication_data / _rt)，保留 Cloudflare 信任通行证 (cf_clearance / __cf_bm / _cfuvid)。
+                // 串行投递到 LindoCookieIo 队列，确保早于登出的异步读回包同步不会在清 Cookie 之后把旧 `_t` 回灌进 CookieSentinel。
                 logSessionCookieClear("logout")
-                for (mgr in managersToClear) {
-                    for (origin in listOf("https://linux.do", "https://www.linux.do")) {
-                        for (name in listOf("_t", "_forum_session", "authentication_data", "_rt")) {
-                            mgr.setCookie(origin, "$name=; Max-Age=0; Path=/; Secure; HttpOnly")
-                            mgr.setCookie(origin, "$name=; Max-Age=0; Path=/; Secure")
-                            mgr.setCookie(origin, "$name=; Max-Age=0; Domain=.linux.do; Path=/; Secure; HttpOnly")
-                            mgr.setCookie(origin, "$name=; Max-Age=0; Domain=.linux.do; Path=/; Secure")
-                            mgr.setCookie(origin, "$name=; Max-Age=0; Domain=linux.do; Path=/; Secure; HttpOnly")
+                postOnCookieIo {
+                    runCatching {
+                        val cm = MainActivity.currentWebViewCookieManager()
+                        val managersToClear = if (cm !== CookieManager.getInstance()) listOf(cm, CookieManager.getInstance()) else listOf(cm)
+                        for (mgr in managersToClear) {
+                            for (origin in listOf("https://linux.do", "https://www.linux.do")) {
+                                for (name in listOf("_t", "_forum_session", "authentication_data", "_rt")) {
+                                    mgr.setCookie(origin, "$name=; Max-Age=0; Path=/; Secure; HttpOnly")
+                                    mgr.setCookie(origin, "$name=; Max-Age=0; Path=/; Secure")
+                                    mgr.setCookie(origin, "$name=; Max-Age=0; Domain=.linux.do; Path=/; Secure; HttpOnly")
+                                    mgr.setCookie(origin, "$name=; Max-Age=0; Domain=.linux.do; Path=/; Secure")
+                                    mgr.setCookie(origin, "$name=; Max-Age=0; Domain=linux.do; Path=/; Secure; HttpOnly")
+                                }
+                            }
+                            mgr.flush()
                         }
                     }
-                    mgr.flush()
                 }
                 runOnUiThread {
                     apiWebView?.evaluateJavascript(
@@ -1622,6 +1881,14 @@ class MainActivity : ComponentActivity() {
                 verificationPage = null
                 do_.linux.lindo.ui.PlatformSessionRecovery.preferredVerifyPageUrl = null
                 clearTempPreVerifyCfBackup()
+                prefs.clearTransientUnreadable(
+                    "raw_cookies",
+                    "api_key",
+                    "pending_rsa_priv_b64",
+                    "pending_rsa_nonce",
+                    "composer_drafts"
+                )
+                composerDraftsDeferredForKeystore = false
                 prefs.edit().apply {
                     remove("api_key")
                     remove("username")
@@ -1665,14 +1932,30 @@ class MainActivity : ComponentActivity() {
                     do_.linux.lindo.ui.PlatformSessionRecovery.preferredVerifyPageUrl = null
                 }
                 replySessionTrace.windowCompleted(window, view)
+                if (!verifying) {
+                    prefs.clearTransientUnreadable(
+                        "raw_cookies",
+                        "api_key",
+                        "pending_rsa_priv_b64",
+                        "pending_rsa_nonce"
+                    )
+                }
                 val cm = MainActivity.currentWebViewCookieManager()
+                val verifySessionGen = UserApiKeyAuthManager.sessionGeneration
                 lastVerifyCookieSyncJob = activityScope.launch(cookieIoDispatcher) {
+                    if (verifySessionGen != UserApiKeyAuthManager.sessionGeneration || SavedAccounts.busy) return@launch
                     cm.flush()
                     val cookies = cm.getCookie("https://linux.do/").orEmpty()
-                    if (cookies.isNotEmpty()) {
-                        CookieSentinel.syncFromAuthoritativeBrowserCookieString(cookies, verified = verifying)
+                    if (cookies.isNotEmpty() && verifySessionGen == UserApiKeyAuthManager.sessionGeneration && !SavedAccounts.busy) {
+                        CookieSentinel.syncFromAuthoritativeBrowserCookieString(
+                            cookies,
+                            verified = verifying,
+                            allowAuthCookies = !verifying || UserApiKeyAuthManager.isAuthorized()
+                        )
                     }
-                    persistSessionToDisk()
+                    if (verifySessionGen == UserApiKeyAuthManager.sessionGeneration && !SavedAccounts.busy) {
+                        persistSessionToDisk()
+                    }
                 }
                 passedWebSession = window
                 onLoginSuccess()
@@ -1703,7 +1986,15 @@ class MainActivity : ComponentActivity() {
         }
         val appContext = applicationContext
         do_.linux.lindo.ui.PlatformRichMediaBridge.saveImageToGallery = { url, fileName ->
-            saveImageToAndroidGallery(appContext, url, fileName)
+            saveImageToAndroidGallery(
+                context = appContext,
+                imageUrl = url,
+                suggestedFileName = fileName,
+                requestLegacyWritePermission = { requestLegacyWriteStoragePermission() },
+                saveViaSafFallback = { finalName, mime, bytes ->
+                    saveImageViaSafFallback(finalName, mime, bytes)
+                }
+            )
         }
         do_.linux.lindo.ui.PlatformRichMediaBridge.audioControllerFactory = {
             AndroidMediaPlayerAudioController(appContext)
@@ -1729,11 +2020,9 @@ class MainActivity : ComponentActivity() {
             }
         }
         SavedAccounts.replaceBrowserCookies = { cookies -> replaceAccountCookies(cookies) }
-        SavedAccounts.configure(prefs.getString("saved_accounts", null)) { encoded ->
-            check(prefs.edit().putString("saved_accounts", encoded).commit()) { "Could not save account list" }
+        if (configureSavedAccountsIfReadable()) {
+            activityScope.launch { SavedAccounts.recoverPendingSwitch() }
         }
-
-        activityScope.launch { SavedAccounts.recoverPendingSwitch() }
 
         // 7. 检查冷启动是否由 discourse://auth_redirect 唤起
         handleIncomingAuthIntent(intent)
@@ -2347,7 +2636,8 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
-            wv.addJavascriptInterface(LinDoJsBridge(), "LinDoJsBridge")
+            val nextWebViewGeneration = apiWebViewGeneration + 1L
+            wv.addJavascriptInterface(LinDoJsBridge(nextWebViewGeneration), "LinDoJsBridge")
             wv.webViewClient = object : WebViewClient() {
                 override fun shouldInterceptRequest(
                     view: WebView?,
@@ -2599,7 +2889,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
             apiWebView = wv
-            apiWebViewGeneration += 1L
+            apiWebViewGeneration = nextWebViewGeneration
             attachApiWebViewInTinyHost(wv)
             val dm = resources.displayMetrics
             val viewportW = dm.widthPixels.coerceAtLeast(360)
@@ -3161,25 +3451,38 @@ class MainActivity : ComponentActivity() {
             // 普通读 GET 继续走异步 CookieIoThread 投递，保持列表滑动零阻塞。
             val mustAwaitCookieSync = !isRead || url.contains("/session/", ignoreCase = true)
             val syncResponseCookies = {
-                val cm = runCatching { MainActivity.currentWebViewCookieManager() }.getOrNull()
-                val latestCookies = runCatching { cm?.getCookie("https://linux.do") }
-                    .onSuccess { if (cm != null) observeRuntimeCookie(cm, it, "after $traceRequest status=${response?.first ?: 0}") }
-                    .getOrNull().orEmpty()
-                if (latestCookies.isNotBlank()) {
-                    CookieSentinel.syncFromAuthoritativeBrowserCookieString(latestCookies)
-                    val now = System.currentTimeMillis()
-                    val sessionRotated = hasCookieNamed(latestCookies, "_t") &&
-                        getCookieValue(latestCookies, "_t") != getCookieValue(lastObservedCookieSnapshot, "_t")
-                    if (sessionRotated || !isRead || (latestCookies != lastObservedCookieSnapshot && now - lastCookieFlushEpochMs > 5_000L)) {
-                        lastObservedCookieSnapshot = latestCookies
-                        lastCookieFlushEpochMs = now
-                        runCatching { cm?.flush() }
+                // 若在途请求返回后发生了登出或切号，严禁把旧会话的 CookieManager 快照回灌进 CookieSentinel 或 SavedAccounts。
+                if (requestAccount != UserApiKeyAuthManager.sessionGeneration || SavedAccounts.busy) {
+                    Unit
+                } else {
+                    val cm = runCatching { MainActivity.currentWebViewCookieManager() }.getOrNull()
+                    val latestCookies = runCatching { cm?.getCookie("https://linux.do") }
+                        .onSuccess { if (cm != null) observeRuntimeCookie(cm, it, "after $traceRequest status=${response?.first ?: 0}") }
+                        .getOrNull().orEmpty()
+                    if (requestAccount == UserApiKeyAuthManager.sessionGeneration && !SavedAccounts.busy) {
+                        val isAuthNow = UserApiKeyAuthManager.isAuthorized()
+                        if (latestCookies.isNotBlank()) {
+                            CookieSentinel.syncFromAuthoritativeBrowserCookieString(
+                                latestCookies,
+                                allowAuthCookies = isAuthNow
+                            )
+                            val now = System.currentTimeMillis()
+                            val sessionRotated = isAuthNow && hasCookieNamed(latestCookies, "_t") &&
+                                getCookieValue(latestCookies, "_t") != getCookieValue(lastObservedCookieSnapshot, "_t")
+                            if (sessionRotated || !isRead || (latestCookies != lastObservedCookieSnapshot && now - lastCookieFlushEpochMs > 5_000L)) {
+                                lastObservedCookieSnapshot = latestCookies
+                                lastCookieFlushEpochMs = now
+                                runCatching { cm?.flush() }
+                            }
+                            if (sessionRotated && UserApiKeyAuthManager.currentUser != null &&
+                                requestAccount == UserApiKeyAuthManager.sessionGeneration && !SavedAccounts.busy
+                            ) {
+                                UserApiKeyAuthManager.persistSessionQuietly()
+                            }
+                        } else if (!isRead) {
+                            runCatching { cm?.flush() }
+                        }
                     }
-                    if (sessionRotated && UserApiKeyAuthManager.currentUser != null) {
-                        UserApiKeyAuthManager.persistSessionQuietly()
-                    }
-                } else if (!isRead) {
-                    runCatching { cm?.flush() }
                 }
             }
             if (mustAwaitCookieSync) {
@@ -3690,13 +3993,25 @@ class MainActivity : ComponentActivity() {
         val reqId = UUID.randomUUID().toString()
         val reqIdQuoted = JSONObject.quote(reqId)
         val deferred = CompletableDeferred<Pair<Int, String>>()
+        val requestAccount = UserApiKeyAuthManager.sessionGeneration
+        val createdWallMs = System.currentTimeMillis()
 
         webViewForegroundHttpSemaphore.acquire()
         var completedFromJs = false
         var dispatchedWv: WebView? = null
+        var verificationWindowAtDispatch = 0L
+        var dispatchedClearances: List<String> = emptyList()
+        var rawRetryAfter: String? = null
+        var uploadResult: Pair<Int, String>? = null
         try {
             pendingUploadPayloads[reqId] = rawBytes
             pendingHttpCallbacks[reqId] = deferred
+            pendingHttpMeta[reqId] = PendingHttpMeta(
+                isBackground = false,
+                isRead = false,
+                createdAtWallMs = createdWallMs,
+                docEpoch = apiWebViewDocEpoch.get()
+            )
             if (apiWebView == null && !isFinishing && !isDestroyed) {
                 withContext(Dispatchers.Main) {
                     if (apiWebView == null && !isFinishing && !isDestroyed) {
@@ -3724,22 +4039,38 @@ class MainActivity : ComponentActivity() {
             }
 
             apiWebViewNavBarrier?.let { if (!it.await()) return null }
+            if (NetworkRecoveryPolicy.androidVerifying) return null
+            val preCookieStr = runOnCookieIo {
+                val cm = MainActivity.currentWebViewCookieManager()
+                val cookieStr = ensureAuthCookiesInWebKit(cm, "before POST /uploads.json #${reqId.take(8)}")
+                dispatchedClearances = getAllCookieValues(cookieStr, "cf_clearance")
+                if (cookieStr.isNotBlank() && requestAccount == UserApiKeyAuthManager.sessionGeneration && !SavedAccounts.busy) {
+                    CookieSentinel.syncFromAuthoritativeBrowserCookieString(
+                        cookieStr,
+                        allowAuthCookies = UserApiKeyAuthManager.isAuthorized()
+                    )
+                }
+                cookieStr
+            }
             val launched = withContext(Dispatchers.Main) {
+                if (NetworkRecoveryPolicy.androidVerifying) return@withContext false
                 val liveWv = apiWebView ?: return@withContext false
+                verificationWindowAtDispatch = lastCompletedVerificationWindow
                 dispatchedWv = liveWv
+                pendingHttpMeta[reqId] = PendingHttpMeta(
+                    isBackground = false,
+                    isRead = false,
+                    createdAtWallMs = createdWallMs,
+                    docEpoch = apiWebViewDocEpoch.get()
+                )
                 attachApiWebViewInTinyHost(liveWv)
                 if (UserPresenceService.isForeground) {
                     liveWv.onResume()
                     liveWv.resumeTimers()
                 }
-                val cm = MainActivity.currentWebViewCookieManager()
-                val cookieStr = ensureAuthCookiesInWebKit(cm)
-                if (cookieStr.isNotBlank()) {
-                    CookieSentinel.syncFromAuthoritativeBrowserCookieString(cookieStr)
-                }
                 val initialCachedCsrf = LinuxDoRepository.getCachedCsrfToken().orEmpty()
-                val currentCsrfOwner = csrfOwnerTag(cookieStr)
-                val hasBrowserSessionCookie = hasCookieNamed(cookieStr, "_t")
+                val currentCsrfOwner = csrfOwnerTag(preCookieStr)
+                val hasBrowserSessionCookie = hasCookieNamed(preCookieStr, "_t")
 
                 val jsCode = """
                     (async function() {
@@ -3915,22 +4246,31 @@ class MainActivity : ComponentActivity() {
             val response = withTimeoutOrNull(92_000L) {
                 deferred.await()
             }
+            uploadResult = response
             if (response != null) {
                 completedFromJs = true
             }
-            val cm = runCatching { MainActivity.currentWebViewCookieManager() }.getOrNull()
-            val latestCookies = runCatching { cm?.getCookie("https://linux.do") }.getOrNull().orEmpty()
-            if (latestCookies.isNotBlank()) {
-                CookieSentinel.syncFromAuthoritativeBrowserCookieString(latestCookies)
-                lastObservedCookieSnapshot = latestCookies
-                lastCookieFlushEpochMs = System.currentTimeMillis()
+            runOnCookieIo {
+                val cm = runCatching { MainActivity.currentWebViewCookieManager() }.getOrNull()
+                val latestCookies = runCatching { cm?.getCookie("https://linux.do") }.getOrNull().orEmpty()
+                if (requestAccount == UserApiKeyAuthManager.sessionGeneration && !SavedAccounts.busy) {
+                    if (latestCookies.isNotBlank()) {
+                        CookieSentinel.syncFromAuthoritativeBrowserCookieString(
+                            latestCookies,
+                            allowAuthCookies = UserApiKeyAuthManager.isAuthorized()
+                        )
+                        lastObservedCookieSnapshot = latestCookies
+                        lastCookieFlushEpochMs = System.currentTimeMillis()
+                    }
+                    runCatching { cm?.flush() }
+                }
             }
-            runCatching { cm?.flush() }
-            if (response?.first == REBUILD_ABORTED_STATUS) return null
-            return response
         } finally {
             pendingUploadPayloads.remove(reqId)
             pendingHttpCallbacks.remove(reqId)
+            pendingHttpMeta.remove(reqId)
+            rawRetryAfter = pendingHttpRetryAfter.remove(reqId)
+            pendingHttpEdgeMeta.remove(reqId)
             val targetWv = dispatchedWv
             if (!completedFromJs && targetWv != null) {
                 runOnUiThread {
@@ -3946,6 +4286,63 @@ class MainActivity : ComponentActivity() {
             }
             webViewForegroundHttpSemaphore.release()
         }
+
+        if (uploadResult?.first == REBUILD_ABORTED_STATUS) return null
+
+        if (isChallengeResponse(uploadResult)) {
+            if (uploadResult?.first == 429) {
+                withContext(Dispatchers.Main.immediate) {
+                    if (requestAccount != UserApiKeyAuthManager.sessionGeneration || NetworkRecoveryPolicy.androidVerifying) return@withContext
+                    if (verificationWindowAtDispatch != lastCompletedVerificationWindow) return@withContext
+                    when (
+                        val action = NetworkPolicyEngine.handleForegroundChallenge429(
+                            status = 429,
+                            rawBody = uploadResult.second,
+                            retryAfterHeader = rawRetryAfter,
+                            hasHealthyIncumbent = CfClearanceAuthority.hasHealthyIncumbent()
+                        )
+                    ) {
+                        ForegroundChallenge429Action.Ignore -> Unit
+                        is ForegroundChallenge429Action.ShortCooldown -> {
+                            if (verificationPage?.first != requestAccount) {
+                                verificationPage = requestAccount to "https://linux.do/"
+                            }
+                            LinuxDoRepository.noteForegroundChallenge429ShortCooldown(action.cooldownMs)
+                        }
+                        ForegroundChallenge429Action.EscalatePassiveAttention -> {
+                            if (verificationPage?.first != requestAccount) {
+                                verificationPage = requestAccount to "https://linux.do/"
+                            }
+                        }
+                    }
+                }
+            } else {
+                withContext(Dispatchers.Main.immediate) {
+                    if (requestAccount != UserApiKeyAuthManager.sessionGeneration || NetworkRecoveryPolicy.androidVerifying) return@withContext
+                    if (verificationWindowAtDispatch != lastCompletedVerificationWindow) return@withContext
+                    dispatchedClearances.forEach { CfClearanceAuthority.noteChallenged(it) }
+                    ScreenTrackEngine.pauseAndDropForSiteVerification()
+                    if (verificationPage?.first != requestAccount) {
+                        verificationPage = requestAccount to "https://linux.do/"
+                    }
+                    NetworkPolicyEngine.updateVerifyAttentionNeeded(true)
+                    LinDoDiagnosticLogger.info(
+                        DiagnosticCategory.NETWORK,
+                        "SiteVerify",
+                        "Site requested verification during media upload (status=${uploadResult?.first})"
+                    )
+                    if (uploadResult?.first == 403 &&
+                        uploadResult.second.startsWith(CF_MITIGATED_CHALLENGE_PREFIX) &&
+                        canPresentSiteVerification(isReply = true)
+                    ) {
+                        activityScope.launch(Dispatchers.Main.immediate) {
+                            verifyInteractiveChallengeSession(presentation = VerifyPresentation.BLOCKING)
+                        }
+                    }
+                }
+            }
+        }
+        return uploadResult
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -3967,13 +4364,23 @@ class MainActivity : ComponentActivity() {
             // 清空 intent.data 防止旋转或重建重复消费一次性 OTP
             intent.data = null
             if (handled) {
-                persistSessionToDisk()
+                finalizeIncomingAuthDeepLink(
+                    clearPendingRsa = true,
+                    isAuthorized = UserApiKeyAuthManager.isAuthorized(),
+                    prefs = prefs,
+                    persistSession = ::persistSessionToDisk
+                )
             }
         } else if (QrLoginManager.isQrLoginUri(dataUri)) {
             val accepted = QrLoginManager.acceptScannedQrPayload(dataUri)
             intent.data = null
             if (accepted.isSuccess) {
-                persistSessionToDisk()
+                finalizeIncomingAuthDeepLink(
+                    clearPendingRsa = false,
+                    isAuthorized = UserApiKeyAuthManager.isAuthorized(),
+                    prefs = prefs,
+                    persistSession = ::persistSessionToDisk
+                )
             } else {
                 LinDoDiagnosticLogger.warn(
                     DiagnosticCategory.AUTH,
@@ -3984,36 +4391,54 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private suspend fun replaceAccountCookies(raw: String) = withContext(Dispatchers.Main) {
-        passedWebSession = null
-        clearTempPreVerifyCfBackup()
-        PlatformSessionRecovery.forumConnection.reset()
-        val cm = MainActivity.currentWebViewCookieManager()
-        clearBrowserSessionCookies(cm, "switch_account")
-        suspend fun set(origin: String, value: String) = suspendCancellableCoroutine<Unit> { continuation ->
-            cm.setCookie(origin, value) { if (continuation.isActive) continuation.resume(Unit) }
+    private suspend fun replaceAccountCookies(raw: String) {
+        withContext(Dispatchers.Main) {
+            prefs.clearTransientUnreadable(
+                "raw_cookies",
+                "api_key",
+                "pending_rsa_priv_b64",
+                "pending_rsa_nonce",
+                "composer_drafts"
+            )
+            composerDraftsDeferredForKeystore = false
+            passedWebSession = null
+            clearTempPreVerifyCfBackup()
+            PlatformSessionRecovery.forumConnection.reset()
         }
-        for (host in listOf("linux.do", "connect.linux.do", "credit.linux.do", "cdk.linux.do", "hub.linux.do", "lottery.linux.do")) {
-            val origin = "https://$host"
-            val names = cm.getCookie(origin).orEmpty().split(';').map { it.trim().substringBefore('=') }.toSet() + setOf("_t", "_forum_session")
-            for (name in names.filter { it.isNotBlank() && it !in CookieSentinel.cfTrustCookieNames }) {
-                set(origin, "$name=; Max-Age=0; Path=/; Secure; HttpOnly")
-                set(origin, "$name=; Max-Age=0; Domain=$host; Path=/; Secure; HttpOnly")
-                set(origin, "$name=; Max-Age=0; Domain=.$host; Path=/; Secure; HttpOnly")
+        runOnCookieIo {
+            val cm = MainActivity.currentWebViewCookieManager()
+            clearBrowserSessionCookies(cm, "switch_account")
+            suspend fun setWithTimeout(origin: String, value: String, timeoutMs: Long) {
+                withTimeoutOrNull(timeoutMs) {
+                    suspendCancellableCoroutine<Unit> { continuation ->
+                        cm.setCookie(origin, value) { if (continuation.isActive) continuation.resume(Unit) }
+                    }
+                }
             }
-        }
-        raw.split(';').map { it.trim() }.filter { it.substringBefore('=') in setOf("_t", "_forum_session") }.forEach {
-            val attr = if (it.startsWith("_t=")) {
-                "Path=/; Max-Age=5184000; Secure; HttpOnly; SameSite=Lax"
-            } else {
-                "Path=/; Secure; HttpOnly; SameSite=Lax"
+            for (host in listOf("linux.do", "connect.linux.do", "credit.linux.do", "cdk.linux.do", "hub.linux.do", "lottery.linux.do")) {
+                val origin = "https://$host"
+                val names = cm.getCookie(origin).orEmpty().split(';').map { it.trim().substringBefore('=') }.toSet() + setOf("_t", "_forum_session")
+                for (name in names.filter { it.isNotBlank() && it !in CookieSentinel.cfTrustCookieNames }) {
+                    setWithTimeout(origin, "$name=; Max-Age=0; Path=/; Secure; HttpOnly", 3_000L)
+                    setWithTimeout(origin, "$name=; Max-Age=0; Domain=$host; Path=/; Secure; HttpOnly", 3_000L)
+                    setWithTimeout(origin, "$name=; Max-Age=0; Domain=.$host; Path=/; Secure; HttpOnly", 3_000L)
+                }
             }
-            set("https://linux.do", "$it; $attr")
+            raw.split(';').map { it.trim() }.filter { it.substringBefore('=') in setOf("_t", "_forum_session") }.forEach {
+                val attr = if (it.startsWith("_t=")) {
+                    "Path=/; Max-Age=5184000; Secure; HttpOnly; SameSite=Lax"
+                } else {
+                    "Path=/; Secure; HttpOnly; SameSite=Lax"
+                }
+                setWithTimeout("https://linux.do", "$it; $attr", 5_000L)
+            }
+            cm.flush()
+            val expected = getCookieValue(raw, "_t").orEmpty()
+            check(getCookieValue(cm.getCookie("https://linux.do"), "_t").orEmpty() == expected) { "Account cookie replacement failed" }
         }
-        cm.flush()
-        val expected = getCookieValue(raw, "_t").orEmpty()
-        check(getCookieValue(cm.getCookie("https://linux.do"), "_t").orEmpty() == expected) { "Account cookie replacement failed" }
-        check(rebuildApiWebView(reason = "account_changed", force = true)) { "Account transport did not become ready" }
+        withContext(Dispatchers.Main) {
+            check(rebuildApiWebView(reason = "account_changed", force = true)) { "Account transport did not become ready" }
+        }
     }
 
     private fun restoreSessionFromDisk() {
@@ -4097,8 +4522,25 @@ class MainActivity : ComponentActivity() {
             // The request bridge awaits CookieManager.setCookie before sending the first request.
             val authoritativeCookies = do_.linux.lindo.core.network.sessionCookiesForRestore(webKitCookies, savedCookies)
 
+            val hasLiveCredentials = hasCookieNamed(authoritativeCookies, "_t") || !savedApiKey.isNullOrBlank()
+            val effectiveProfile = if (
+                shouldRestoreProfileDuringKeystoreTransient(
+                    hasLiveCredentials = hasLiveCredentials,
+                    hasTransientSessionSecretError = prefs.hasAnyTransientlyUnreadable("raw_cookies", "api_key")
+                )
+            ) {
+                userProfile
+            } else {
+                LinDoDiagnosticLogger.warn(
+                    DiagnosticCategory.AUTH,
+                    "Keystore",
+                    "Deferring profile restoration while session secrets are transiently unreadable and no live credentials exist"
+                )
+                null
+            }
+
             UserApiKeyAuthManager.restorePersistedSession(
-                profile = userProfile,
+                profile = effectiveProfile,
                 apiKey = savedApiKey,
                 rawCookies = authoritativeCookies
             )
@@ -4115,7 +4557,7 @@ class MainActivity : ComponentActivity() {
         reason: String,
         names: List<String> = listOf("_t", "_forum_session", "authentication_data", "_rt")
     ) =
-        withContext(Dispatchers.Main) {
+        withContext(cookieIoDispatcher) {
             logSessionCookieClear(reason)
             suspend fun expire(origin: String, cookieStr: String) = withTimeoutOrNull(3_000L) {
                 suspendCancellableCoroutine<Unit> { cont ->
@@ -4140,14 +4582,18 @@ class MainActivity : ComponentActivity() {
         withContext(cookieIoDispatcher) {
             // 始终在专用 LindoCookieIo HandlerThread 上操作 CookieManager（零主线程 Binder/SQLite 竞争），
             // 并保持 Chromium CookieManager 原生管理 cf_clearance / __cf_bm / _cfuvid（保留真实 Partitioned / Expires 属性），严禁手动删改或合成重插。
-            suspend fun setCanonicalHostCookie(value: String) = kotlinx.coroutines.withTimeout(5_000L) {
-                suspendCancellableCoroutine<Unit> { continuation ->
-                    cookieManager.setCookie("https://linux.do", value) { accepted ->
-                        if (continuation.isActive) {
-                            if (accepted) continuation.resume(Unit)
-                            else continuation.resumeWith(Result.failure(IllegalStateException("Session cookie restore failed")))
+            suspend fun setCanonicalHostCookie(value: String) {
+                val ok = kotlinx.coroutines.withTimeoutOrNull(5_000L) {
+                    suspendCancellableCoroutine<Boolean> { continuation ->
+                        cookieManager.setCookie("https://linux.do", value) { accepted ->
+                            if (continuation.isActive) {
+                                continuation.resume(accepted)
+                            }
                         }
                     }
+                }
+                if (ok != true) {
+                    throw IllegalStateException("Session cookie restore failed or timed out")
                 }
             }
             val latestCookies = cookieManager.getCookie("https://linux.do").orEmpty()
@@ -4198,30 +4644,79 @@ class MainActivity : ComponentActivity() {
             restored
         }
 
+    private fun configureSavedAccountsIfReadable(): Boolean {
+        val appPrefs = prefs
+        val raw = appPrefs.getString("saved_accounts", null)
+        if (appPrefs.isTransientlyUnreadable("saved_accounts")) {
+            savedAccountsDeferredForKeystore = true
+            LinDoDiagnosticLogger.warn(
+                DiagnosticCategory.AUTH,
+                "SavedAccounts",
+                "Deferring SavedAccounts initialization while saved_accounts is transiently unreadable"
+            )
+            return false
+        }
+        savedAccountsDeferredForKeystore = false
+        SavedAccounts.configure(raw) { encoded ->
+            if (appPrefs.isTransientlyUnreadable("saved_accounts")) {
+                LinDoDiagnosticLogger.warn(
+                    DiagnosticCategory.AUTH,
+                    "SavedAccounts",
+                    "Skipping SavedAccounts persistence while saved_accounts is transiently unreadable"
+                )
+                return@configure
+            }
+            check(appPrefs.edit().putString("saved_accounts", encoded).commit()) { "Could not save account list" }
+        }
+        return true
+    }
+
     private fun persistSessionToDisk() {
         runCatching {
             val cookieManager = MainActivity.currentWebViewCookieManager()
             cookieManager.flush()
             // Persist the latest browser snapshot without rewriting persistent cookies as session-only cookies.
+            // Never allow a logged-out snapshot to resurrect stale `_t` cookies back into CookieSentinel.
             val latestWebKitCookies = cookieManager.getCookie("https://linux.do").orEmpty()
             if (latestWebKitCookies.isNotBlank()) {
-                CookieSentinel.syncFromAuthoritativeBrowserCookieString(latestWebKitCookies)
+                CookieSentinel.syncFromAuthoritativeBrowserCookieString(
+                    latestWebKitCookies,
+                    allowAuthCookies = UserApiKeyAuthManager.isAuthorized()
+                )
+            }
+
+            val rawCookiesUnreadable = prefs.isTransientlyUnreadable("raw_cookies")
+            val apiKeyUnreadable = prefs.isTransientlyUnreadable("api_key")
+            val pendingPrivUnreadable = prefs.isTransientlyUnreadable("pending_rsa_priv_b64")
+            val sessionSecretsUnreadable = rawCookiesUnreadable || apiKeyUnreadable
+            if (sessionSecretsUnreadable || pendingPrivUnreadable) {
+                LinDoDiagnosticLogger.warn(
+                    DiagnosticCategory.AUTH,
+                    "Keystore",
+                    "Preserving transiently unreadable session secrets during persistSessionToDisk (keys=${prefs.transientlyUnreadableKeysSnapshot().joinToString(",")})"
+                )
             }
 
             val editor = prefs.edit()
             val user = UserApiKeyAuthManager.currentUser?.takeIf { it.username != "linuxdo_user" }
             val apiKey = UserApiKeyAuthManager.getApiKey()
             val mergedCookieHeader = CookieSentinel.buildCookieHeader(targetHost = "linux.do")
-            if (mergedCookieHeader.isNotBlank() &&
-                (user != null || !apiKey.isNullOrBlank() || hasCookieNamed(mergedCookieHeader, "_t"))
-            ) {
-                editor.putString("raw_cookies", mergedCookieHeader)
-            } else {
-                editor.remove("raw_cookies")
+            if (!rawCookiesUnreadable) {
+                if (mergedCookieHeader.isNotBlank() &&
+                    (user != null || !apiKey.isNullOrBlank() || hasCookieNamed(mergedCookieHeader, "_t"))
+                ) {
+                    editor.putString("raw_cookies", mergedCookieHeader)
+                } else {
+                    editor.remove("raw_cookies")
+                }
             }
-            editor.putString("api_key", apiKey)
+            if (!apiKeyUnreadable) {
+                editor.putString("api_key", apiKey)
+            }
             val pendingPrivKey = UserApiKeyAuthManager.exportPendingPrivateKeyBase64()
-            editor.putString("pending_rsa_priv_b64", pendingPrivKey)
+            if (!pendingPrivUnreadable) {
+                editor.putString("pending_rsa_priv_b64", pendingPrivKey)
+            }
             editor.putString("client_id", UserApiKeyAuthManager.getClientId())
             editor.putString("user_agent", UserApiKeyAuthManager.customUserAgent)
             if (user != null) {
@@ -4235,7 +4730,7 @@ class MainActivity : ComponentActivity() {
                 else editor.putBoolean("can_use_templates", user.canUseTemplates)
                 editor.putInt("trust_level", user.trustLevel)
                 editor.putInt("unread_notifications", UserApiKeyAuthManager.cachedUnreadNotificationCount)
-            } else {
+            } else if (!sessionSecretsUnreadable) {
                 editor.remove("user_id")
                 editor.remove("username")
                 editor.remove("display_name")
@@ -4284,6 +4779,7 @@ class MainActivity : ComponentActivity() {
             manager.flush()
             CookieSentinel.clear()
             CookieSentinel.ingestRawCookieString(accepted.joinToString("; "))
+            prefs.clearTransientUnreadable("raw_cookies")
             prefs.edit().putString("raw_cookies", accepted.joinToString("; ")).apply()
             rebuildApiWebView(reason = "debug_cookie_import", force = true)
             withContext(Dispatchers.IO) { LinuxDoRepository.fetchCurrentUserProfile() }
@@ -4549,12 +5045,20 @@ class MainActivity : ComponentActivity() {
         pendingMediaPickCallback = null
         pendingMultiMediaPickCallback = null
         pendingQrImageCallback = null
+        pendingLogExportContent = null
+        pendingLogExportCallback = null
+        pendingLegacyWritePermissionDeferred?.complete(false)
+        pendingLegacyWritePermissionDeferred = null
+        pendingSafImageSaveDeferred?.complete(null)
+        pendingSafImageSaveDeferred = null
         pendingWebFileChooserCallback?.onReceiveValue(null)
         pendingWebFileChooserCallback = null
         pendingUploadPayloads.clear()
         pendingHttpCallbacks.values.forEach { it.cancel() }
         pendingHttpCallbacks.clear()
         pendingHttpMeta.clear()
+        pendingHttpRetryAfter.clear()
+        pendingHttpEdgeMeta.clear()
         pendingBinaryCallbacks.values.forEach { it.cancel() }
         pendingBinaryCallbacks.clear()
         if (activeInstance === this) {
@@ -4575,6 +5079,7 @@ class MainActivity : ComponentActivity() {
             UserApiKeyAuthManager.onPersistThemeAndDensity = null
             UserApiKeyAuthManager.onPersistHomeSearchExpanded = null
             UserApiKeyAuthManager.onPersistSplitFraction = null
+            UserApiKeyAuthManager.onPersistWideSplit = null
             UserApiKeyAuthManager.onPrepareManualRecovery = null
             UserApiKeyAuthManager.onPrepareFreshAuthExchange = null
             UserApiKeyAuthManager.onSyncCookieToPlatform = null
@@ -4585,10 +5090,19 @@ class MainActivity : ComponentActivity() {
             PlatformMediaPicker.launchPicker = null
             PlatformMediaPicker.webViewBinaryUploadExecutor = null
             PlatformMediaPicker.webViewUploadExecutor = null
+            do_.linux.lindo.ui.PlatformRichMediaBridge.resetForTest()
             PlatformWebLoginHost.webLoginRenderer = null
             PlatformQrScanner.scannerContent = null
             PlatformQrScanner.pickImageAndDecodeQr = null
             UserApiKeyAuthManager.onRequestClearancePrewarm = null
+            do_.linux.lindo.core.network.SmartDohDns.vpnOrProxyDetector = null
+            AppUpdateManager.persistPromptedRelease = {}
+            AppUpdateManager.cacheDirProvider = null
+            AppUpdateManager.apkInstaller = null
+            LinuxDoSiteRules.onPersistTrustedHosts = null
+            LinDoDiagnosticLogger.exportSaveHandler = null
+            do_.linux.lindo.ech.EchGatewayManager.clearRouteChangedListener()
+            do_.linux.lindo.core.network.NetworkPolicyEngine.liveRuntimeMetaProvider = null
             do_.linux.lindo.ui.PlatformSessionRecovery.verifySession = null
             PlatformSessionRecovery.checkForumConnection = null
             PlatformSessionRecovery.forumConnection.reset()
@@ -4737,6 +5251,44 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+        if (savedAccountsDeferredForKeystore && configureSavedAccountsIfReadable()) {
+            activityScope.launch { SavedAccounts.recoverPendingSwitch() }
+        }
+        if (composerDraftsDeferredForKeystore) {
+            val recoveredDrafts = prefs.getString("composer_drafts", null)
+            if (!prefs.isTransientlyUnreadable("composer_drafts")) {
+                composerDraftsDeferredForKeystore = false
+                do_.linux.lindo.core.compose.LocalComposerDrafts.restore(recoveredDrafts)
+            }
+        }
+        if (prefs.hasAnyTransientlyUnreadable("pending_rsa_priv_b64", "pending_rsa_nonce")) {
+            val recoveredPriv = prefs.getString("pending_rsa_priv_b64", null)
+            val recoveredNonce = prefs.getString("pending_rsa_nonce", null)
+            if (!prefs.hasAnyTransientlyUnreadable("pending_rsa_priv_b64", "pending_rsa_nonce") &&
+                !recoveredPriv.isNullOrBlank() && !recoveredNonce.isNullOrBlank()
+            ) {
+                UserApiKeyAuthManager.restorePendingPrivateKeyBase64(
+                    recoveredPriv,
+                    recoveredNonce,
+                    prefs.getLong("pending_rsa_created_at", 0L)
+                )
+            }
+        }
+        if (prefs.hasAnyTransientlyUnreadable("raw_cookies", "api_key")) {
+            val recoveredCookies = prefs.getString("raw_cookies", "").orEmpty()
+            val recoveredApiKey = prefs.getString("api_key", null)
+            val hasLiveCredentials = UserApiKeyAuthManager.hasValidWebSessionCookie() ||
+                !UserApiKeyAuthManager.getApiKey().isNullOrBlank()
+            if (shouldRestoreSessionAfterTransientRecovery(
+                    hasLiveCredentials = hasLiveCredentials,
+                    stillHasTransientError = prefs.hasAnyTransientlyUnreadable("raw_cookies", "api_key"),
+                    recoveredCookies = recoveredCookies,
+                    recoveredApiKey = recoveredApiKey
+                )
+            ) {
+                restoreSessionFromDisk()
+            }
+        }
         val hadPendingInteractive = do_.linux.lindo.core.network.NetworkPolicyEngine.consumePendingInteractiveVerify()
         // 空闲临期（>= 10.5h）无感静默续期：即使当前票据仍“健康”也强制换新
         if (do_.linux.lindo.core.network.NetworkPolicyEngine.shouldTriggerNearExpirySilentRefresh(
@@ -4758,11 +5310,13 @@ class MainActivity : ComponentActivity() {
         lastPausedAtEpochMs = System.currentTimeMillis()
         val firstPoppedBatch = ScreenTrackEngine.flushCurrentTopic()
         UserPresenceService.setAppForeground(false)
-        runCatching {
-            do_.linux.lindo.core.compose.LocalComposerDrafts.flushPendingPersist()
-            currentWebViewCookieManager().flush()
-            mirrorActiveCookiesToDefaultProfile()
-            persistSessionToDisk()
+        postOnCookieIo {
+            runCatching {
+                do_.linux.lindo.core.compose.LocalComposerDrafts.flushPendingPersist()
+                currentWebViewCookieManager().flush()
+                mirrorActiveCookiesToDefaultProfile()
+                persistSessionToDisk()
+            }
         }
         // 切后台前主动释放仍在途的后台轮询/草稿及图片二进制拉取，杜绝 WebView 冻结后占死并发槽位
         abortPendingHttpRequests(tag = "app_paused") { meta -> meta.isBackground && meta.isRead }

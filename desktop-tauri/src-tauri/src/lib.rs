@@ -694,6 +694,169 @@ fn official_asset_url(tag: &str, name: &str, url: &str) -> bool {
         url == format!("{GITHUB_RELEASES_PAGE}/download/{tag}/{name}")
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowsInstallKind {
+    NsisExe,
+    Msi,
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+const WIX_UPGRADE_CODE: &str = "9a4e7c31-62b8-4d95-b7f2-8c1e3409a520";
+
+/// Compresses a standard GUID (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`) into the 32-hex
+/// Windows Installer packed GUID format used under `Installer\UpgradeCodes`.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn compress_msi_guid(guid: &str) -> Option<String> {
+    let clean = guid.trim().trim_start_matches('{').trim_end_matches('}');
+    let parts: Vec<&str> = clean.split('-').collect();
+    if parts.len() != 5
+        || parts[0].len() != 8
+        || parts[1].len() != 4
+        || parts[2].len() != 4
+        || parts[3].len() != 4
+        || parts[4].len() != 12
+        || !parts
+            .iter()
+            .all(|p| p.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return None;
+    }
+    let mut out = String::with_capacity(32);
+    for group in &parts[..3] {
+        for ch in group.chars().rev() {
+            out.push(ch.to_ascii_uppercase());
+        }
+    }
+    for group in &parts[3..] {
+        let bytes = group.as_bytes();
+        for pair in bytes.chunks_exact(2) {
+            out.push((pair[1] as char).to_ascii_uppercase());
+            out.push((pair[0] as char).to_ascii_uppercase());
+        }
+    }
+    Some(out)
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn is_program_files_path(path: &Path) -> bool {
+    path.to_string_lossy().split(['\\', '/']).any(|seg| {
+        seg.eq_ignore_ascii_case("Program Files")
+            || seg.eq_ignore_ascii_case("Program Files (x86)")
+    })
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn classify_windows_install_kind(
+    exe_path: Option<&Path>,
+    has_nsis_uninstaller: bool,
+    has_msi_registry_match: bool,
+) -> WindowsInstallKind {
+    // An NSIS installation always places `uninstall.exe` next to the binary; honor that first
+    // so an NSIS install running alongside a stale HKLM MSI record still updates via NSIS.
+    if has_nsis_uninstaller {
+        return WindowsInstallKind::NsisExe;
+    }
+    if has_msi_registry_match {
+        return WindowsInstallKind::Msi;
+    }
+    if exe_path.is_some_and(is_program_files_path) {
+        return WindowsInstallKind::Msi;
+    }
+    WindowsInstallKind::NsisExe
+}
+
+#[cfg(target_os = "windows")]
+fn check_windows_msi_registry(exe_path: Option<&Path>) -> bool {
+    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+    use winreg::RegKey;
+
+    let exe_dir_norm = exe_path
+        .and_then(|p| p.parent())
+        .map(|d| {
+            d.to_string_lossy()
+                .trim_end_matches(['\\', '/'])
+                .to_ascii_lowercase()
+        });
+
+    for root_hkey in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
+        let root = RegKey::predef(root_hkey);
+        for sub in [
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+            r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+        ] {
+            if let Ok(uninstall_key) = root.open_subkey(sub) {
+                for name in uninstall_key.enum_keys().flatten() {
+                    if let Ok(entry) = uninstall_key.open_subkey(&name) {
+                        let win_installer: u32 = entry.get_value("WindowsInstaller").unwrap_or(0);
+                        if win_installer != 1 {
+                            continue;
+                        }
+                        let display_name: String = entry.get_value("DisplayName").unwrap_or_default();
+                        if !display_name.trim().eq_ignore_ascii_case("Lindo") {
+                            continue;
+                        }
+                        let install_loc: String =
+                            entry.get_value("InstallLocation").unwrap_or_default();
+                        let clean_loc = install_loc
+                            .trim()
+                            .trim_end_matches(['\\', '/'])
+                            .to_ascii_lowercase();
+                        if clean_loc.is_empty()
+                            || exe_dir_norm.as_deref() == Some(clean_loc.as_str())
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(packed) = compress_msi_guid(WIX_UPGRADE_CODE) {
+        for hklm_path in [
+            format!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\UpgradeCodes\{packed}"),
+            format!(r"SOFTWARE\Classes\Installer\UpgradeCodes\{packed}"),
+        ] {
+            if RegKey::predef(HKEY_LOCAL_MACHINE)
+                .open_subkey(&hklm_path)
+                .is_ok()
+            {
+                return true;
+            }
+        }
+        let hkcu_path = format!(r"Software\Microsoft\Installer\UpgradeCodes\{packed}");
+        if RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey(&hkcu_path)
+            .is_ok()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn detect_windows_install_kind() -> WindowsInstallKind {
+    #[cfg(target_os = "windows")]
+    {
+        let exe_path = std::env::current_exe().ok();
+        let has_nsis_uninstaller = exe_path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .is_some_and(|dir| dir.join("uninstall.exe").is_file());
+        let has_msi_registry_match = check_windows_msi_registry(exe_path.as_deref());
+        classify_windows_install_kind(
+            exe_path.as_deref(),
+            has_nsis_uninstaller,
+            has_msi_registry_match,
+        )
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        WindowsInstallKind::NsisExe
+    }
+}
+
+#[cfg(test)]
 fn parse_github_release_for_desktop(
     release: &serde_json::Value,
     manifest_override: Option<&serde_json::Value>,
@@ -701,16 +864,18 @@ fn parse_github_release_for_desktop(
     target_os: &str,
     arch: &str,
 ) -> DesktopUpdateInfo {
-    parse_github_release_for_desktop_with_sums(
+    parse_github_release_for_desktop_with_sums_and_kind(
         release,
         manifest_override,
         None,
         current_version,
         target_os,
         arch,
+        WindowsInstallKind::NsisExe,
     )
 }
 
+#[cfg(test)]
 fn parse_github_release_for_desktop_with_sums(
     release: &serde_json::Value,
     manifest_override: Option<&serde_json::Value>,
@@ -718,6 +883,26 @@ fn parse_github_release_for_desktop_with_sums(
     current_version: &str,
     target_os: &str,
     arch: &str,
+) -> DesktopUpdateInfo {
+    parse_github_release_for_desktop_with_sums_and_kind(
+        release,
+        manifest_override,
+        sha256_sums_raw,
+        current_version,
+        target_os,
+        arch,
+        WindowsInstallKind::NsisExe,
+    )
+}
+
+fn parse_github_release_for_desktop_with_sums_and_kind(
+    release: &serde_json::Value,
+    manifest_override: Option<&serde_json::Value>,
+    sha256_sums_raw: Option<&str>,
+    current_version: &str,
+    target_os: &str,
+    arch: &str,
+    windows_install_kind: WindowsInstallKind,
 ) -> DesktopUpdateInfo {
     let tag_name = release
         .get("tag_name")
@@ -775,15 +960,28 @@ fn parse_github_release_for_desktop_with_sums(
                 if !matches_win_arch {
                     continue;
                 }
-                if name.ends_with(".exe") && zip_url.is_empty() {
-                    zip_url = dl_url.to_string();
-                    if !digest.is_empty() {
-                        sha256 = digest;
+                match windows_install_kind {
+                    WindowsInstallKind::Msi => {
+                        // MSI installations MUST upgrade via `.msi` (matching WiX UpgradeCode)
+                        // and never auto-install NSIS `.exe` side-by-side.
+                        if name.ends_with(".msi") && zip_url.is_empty() {
+                            zip_url = dl_url.to_string();
+                            dmg_url = dl_url.to_string();
+                            if !digest.is_empty() {
+                                sha256 = digest;
+                            }
+                        }
                     }
-                } else if name.ends_with(".msi") && dmg_url.is_empty() {
-                    dmg_url = dl_url.to_string();
-                    if !digest.is_empty() {
-                        fallback_sha256 = digest;
+                    WindowsInstallKind::NsisExe => {
+                        // NSIS installations MUST upgrade via `.exe` and never hand users
+                        // an `.msi` installer (even in the manual-download fallback).
+                        if name.ends_with(".exe") && zip_url.is_empty() {
+                            zip_url = dl_url.to_string();
+                            dmg_url = dl_url.to_string();
+                            if !digest.is_empty() {
+                                sha256 = digest;
+                            }
+                        }
                     }
                 }
                 continue;
@@ -855,9 +1053,18 @@ fn parse_github_release_for_desktop_with_sums(
     }
 
     if (is_windows || is_linux) && zip_url.is_empty() && !dmg_url.is_empty() {
-        zip_url = dmg_url.clone();
-        if sha256.is_empty() && !fallback_sha256.is_empty() {
-            sha256 = fallback_sha256;
+        // Never cross-promote Windows package formats (`Msi` vs `NsisExe`), because
+        // installing `.exe` on top of an `.msi` install (or vice versa) creates two
+        // side-by-side Lindo installations. Clear mismatched `dmg_url` so manual link
+        // cleanly opens the GitHub Releases page instead.
+        if is_windows {
+            dmg_url.clear();
+            sha256.clear();
+        } else {
+            zip_url = dmg_url.clone();
+            if sha256.is_empty() && !fallback_sha256.is_empty() {
+                sha256 = fallback_sha256;
+            }
         }
     } else if !(is_windows || is_linux) && zip_url.is_empty() && !fallback_sha256.is_empty() {
         sha256 = fallback_sha256;
@@ -898,7 +1105,11 @@ fn parse_github_release_for_desktop_with_sums(
         }
     }
 
-    let has_pkg = !zip_url.is_empty() || !dmg_url.is_empty();
+    let has_pkg = if is_windows {
+        !zip_url.is_empty()
+    } else {
+        !zip_url.is_empty() || !dmg_url.is_empty()
+    };
     let has_update =
         has_pkg && parse_semver_tuple(&latest_version) > parse_semver_tuple(current_version);
 
@@ -1100,12 +1311,15 @@ async fn check_app_update() -> Result<DesktopUpdateInfo, String> {
         }
     }
 
-    let mut parsed = parse_github_release_for_desktop(
+    let windows_install_kind = detect_windows_install_kind();
+    let mut parsed = parse_github_release_for_desktop_with_sums_and_kind(
         &release,
         manifest_json.as_ref(),
+        None,
         &current_version,
         target_os,
         arch,
+        windows_install_kind,
     );
 
     if parsed.sha256.is_empty() && (!parsed.zip_url.is_empty() || !parsed.dmg_url.is_empty()) {
@@ -1129,13 +1343,14 @@ async fn check_app_update() -> Result<DesktopUpdateInfo, String> {
                     {
                         if s_resp.status().is_success() {
                             if let Ok(sums_raw) = s_resp.text().await {
-                                parsed = parse_github_release_for_desktop_with_sums(
+                                parsed = parse_github_release_for_desktop_with_sums_and_kind(
                                     &release,
                                     manifest_json.as_ref(),
                                     Some(&sums_raw),
                                     &current_version,
                                     target_os,
                                     arch,
+                                    windows_install_kind,
                                 );
                             }
                         }
@@ -1324,7 +1539,8 @@ async fn download_and_install_update(
         );
         if lower_url.ends_with(".msi") {
             std::process::Command::new("msiexec")
-                .args(["/i", pkg_path.to_str().unwrap_or("")])
+                .arg("/i")
+                .arg(&pkg_path)
                 .spawn()
                 .map_err(|e| format!("启动 MSI 安装程序失败: {e}"))?;
         } else {
@@ -1828,7 +2044,7 @@ mod tests {
         assert!(win.has_update);
         assert_eq!(win.arch, "windows-x64");
         assert!(win.zip_url.ends_with("Lindo-1.0.39-windows-x64-setup.exe"));
-        assert!(win.dmg_url.ends_with("Lindo-1.0.39-windows-x64.msi"));
+        assert!(win.dmg_url.ends_with("Lindo-1.0.39-windows-x64-setup.exe"));
         assert_eq!(
             win.sha256,
             "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
@@ -2008,6 +2224,143 @@ mod tests {
             assert_eq!(std::fs::read(&dest).unwrap(), b"existing package");
         }
         std::fs::remove_file(dest).unwrap();
+    }
+
+    #[test]
+    fn windows_updater_matches_msi_vs_nsis_package_type_and_avoids_duplicate_install() {
+        assert_eq!(
+            compress_msi_guid(WIX_UPGRADE_CODE).as_deref(),
+            Some("13C7E4A98B2659D47B2FC8E143905A02")
+        );
+
+        assert_eq!(
+            classify_windows_install_kind(
+                Some(Path::new(r"C:\Program Files\Lindo\lindo-desktop.exe")),
+                false,
+                false
+            ),
+            WindowsInstallKind::Msi
+        );
+        assert_eq!(
+            classify_windows_install_kind(
+                Some(Path::new("/Users/me/AppData/Local/Lindo/lindo-desktop.exe")),
+                true,
+                true
+            ),
+            WindowsInstallKind::NsisExe
+        );
+        assert_eq!(
+            classify_windows_install_kind(
+                Some(Path::new("/CustomDir/Lindo/lindo-desktop.exe")),
+                false,
+                true
+            ),
+            WindowsInstallKind::Msi
+        );
+
+        let rel = serde_json::json!({
+            "tag_name": "v1.2.0",
+            "published_at": "2026-12-06T12:00:00Z",
+            "body": "- Windows MSI upgrade matching",
+            "assets": [
+                {
+                    "name": "Lindo-1.2.0-windows-x64-setup.exe",
+                    "digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+                    "browser_download_url": "https://github.com/lucaslus/LinDo/releases/download/v1.2.0/Lindo-1.2.0-windows-x64-setup.exe"
+                },
+                {
+                    "name": "Lindo-1.2.0-windows-x64.msi",
+                    "digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+                    "browser_download_url": "https://github.com/lucaslus/LinDo/releases/download/v1.2.0/Lindo-1.2.0-windows-x64.msi"
+                }
+            ]
+        });
+
+        let msi_info = parse_github_release_for_desktop_with_sums_and_kind(
+            &rel,
+            None,
+            None,
+            "1.1.43",
+            "windows",
+            "x64",
+            WindowsInstallKind::Msi,
+        );
+        assert!(msi_info.has_update);
+        assert!(msi_info.zip_url.ends_with("Lindo-1.2.0-windows-x64.msi"));
+        assert!(msi_info.dmg_url.ends_with("Lindo-1.2.0-windows-x64.msi"));
+        assert_eq!(
+            msi_info.sha256,
+            "2222222222222222222222222222222222222222222222222222222222222222"
+        );
+
+        let nsis_info = parse_github_release_for_desktop_with_sums_and_kind(
+            &rel,
+            None,
+            None,
+            "1.1.43",
+            "windows",
+            "x64",
+            WindowsInstallKind::NsisExe,
+        );
+        assert!(nsis_info.has_update);
+        assert!(nsis_info.zip_url.ends_with("Lindo-1.2.0-windows-x64-setup.exe"));
+        assert!(nsis_info.dmg_url.ends_with(".exe"));
+        assert_eq!(nsis_info.dmg_url, nsis_info.zip_url);
+        assert_eq!(
+            nsis_info.sha256,
+            "1111111111111111111111111111111111111111111111111111111111111111"
+        );
+
+        // If a release only provides NSIS `.exe`, an MSI install must NOT install `.exe` side-by-side.
+        let exe_only_rel = serde_json::json!({
+            "tag_name": "v1.2.0",
+            "published_at": "2026-12-06T12:00:00Z",
+            "body": "- exe only",
+            "assets": [
+                {
+                    "name": "Lindo-1.2.0-windows-x64-setup.exe",
+                    "digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+                    "browser_download_url": "https://github.com/lucaslus/LinDo/releases/download/v1.2.0/Lindo-1.2.0-windows-x64-setup.exe"
+                }
+            ]
+        });
+        let msi_missing = parse_github_release_for_desktop_with_sums_and_kind(
+            &exe_only_rel,
+            None,
+            None,
+            "1.1.43",
+            "windows",
+            "x64",
+            WindowsInstallKind::Msi,
+        );
+        assert!(!msi_missing.has_update);
+        assert!(msi_missing.zip_url.is_empty());
+
+        // Conversely, if a release only provides `.msi`, an NSIS install must NOT auto-install `.msi` side-by-side.
+        let msi_only_rel = serde_json::json!({
+            "tag_name": "v1.2.0",
+            "published_at": "2026-12-06T12:00:00Z",
+            "body": "- msi only",
+            "assets": [
+                {
+                    "name": "Lindo-1.2.0-windows-x64.msi",
+                    "digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+                    "browser_download_url": "https://github.com/lucaslus/LinDo/releases/download/v1.2.0/Lindo-1.2.0-windows-x64.msi"
+                }
+            ]
+        });
+        let nsis_missing = parse_github_release_for_desktop_with_sums_and_kind(
+            &msi_only_rel,
+            None,
+            None,
+            "1.1.43",
+            "windows",
+            "x64",
+            WindowsInstallKind::NsisExe,
+        );
+        assert!(!nsis_missing.has_update);
+        assert!(nsis_missing.zip_url.is_empty());
+        assert_eq!(nsis_missing.dmg_url, GITHUB_RELEASES_PAGE);
     }
 
     #[tokio::test]

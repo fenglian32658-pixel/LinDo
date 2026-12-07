@@ -37,16 +37,14 @@
 
 ## 下载安装
 
-<!-- LINDO_DOWNLOAD_MATRIX_START -->
-当前正式版 **[v1.1.43](https://github.com/lucaslus/LinDo/releases/tag/v1.1.43)**。校验清单 `SHA256SUMS.txt` 随版本发布。
+[![最新正式版](https://img.shields.io/github/v/release/lucaslus/LinDo?label=最新正式版&color=2ea043)](https://github.com/lucaslus/LinDo/releases/latest)　[官网按系统一键下载](https://lucaslus.github.io/LinDo/#download)　·　[GitHub Releases 最新版](https://github.com/lucaslus/LinDo/releases/latest)　·　[SHA256SUMS.txt](https://github.com/lucaslus/LinDo/releases/latest/download/SHA256SUMS.txt)
 
-| 平台 | 安装包 |
-| :--- | :--- |
-| **Android** | [APK · arm64](https://github.com/lucaslus/LinDo/releases/download/v1.1.43/lindo-1.1.43-build143.apk) |
-| **Windows** | [安装程序 · x64](https://github.com/lucaslus/LinDo/releases/download/v1.1.43/Lindo-1.1.43-windows-x64-setup.exe)　·　[MSI · x64](https://github.com/lucaslus/LinDo/releases/download/v1.1.43/Lindo-1.1.43-windows-x64.msi) |
-| **macOS** | [Apple Silicon DMG](https://github.com/lucaslus/LinDo/releases/download/v1.1.43/Lindo-1.1.43-macos-arm64.dmg)　·　[Intel DMG](https://github.com/lucaslus/LinDo/releases/download/v1.1.43/Lindo-1.1.43-macos-x64.dmg) |
-| **Linux** | [AppImage · x86_64](https://github.com/lucaslus/LinDo/releases/download/v1.1.43/Lindo-1.1.43-linux-x86_64.AppImage)　·　[DEB · x86_64](https://github.com/lucaslus/LinDo/releases/download/v1.1.43/Lindo-1.1.43-linux-amd64.deb)　·　[RPM · x86_64](https://github.com/lucaslus/LinDo/releases/download/v1.1.43/Lindo-1.1.43-linux-x86_64.rpm) |
-<!-- LINDO_DOWNLOAD_MATRIX_END -->
+| 平台 | 支持格式与架构 | 获取方式 |
+| :--- | :--- | :--- |
+| **Android** | APK · arm64（Android 7.0+） | [前往最新 Release 下载](https://github.com/lucaslus/LinDo/releases/latest) |
+| **Windows** | 安装程序 `-setup.exe` · MSI（x64，Win 10/11） | [前往最新 Release 下载](https://github.com/lucaslus/LinDo/releases/latest) |
+| **macOS** | Apple Silicon DMG · Intel DMG（macOS 11+） | [前往最新 Release 下载](https://github.com/lucaslus/LinDo/releases/latest) |
+| **Linux** | AppImage · DEB · RPM（x86_64） | [前往最新 Release 下载](https://github.com/lucaslus/LinDo/releases/latest) |
 
 Arch Linux / Omarchy 可用仓库内的 [`PKGBUILD`](packaging/arch/PKGBUILD) 本地构建。[分平台安装说明](https://lucaslus.github.io/LinDo/docs/install/)
 

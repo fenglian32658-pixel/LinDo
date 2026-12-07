@@ -26,6 +26,7 @@ use tokio_boring2::SslStream;
 
 use crate::doh::DohResolver;
 use crate::net_bind;
+use crate::proxy::{SystemProxySpec, UpstreamProxy};
 
 pub type BoxReqBody = BoxBody<Bytes, hyper::Error>;
 pub type BoxRespBody = BoxBody<Bytes, hyper::Error>;
@@ -132,7 +133,7 @@ struct PoolKey {
     host: String,
     network_gen: u64,
     system_bridge: bool,
-    http_proxy: Option<SocketAddr>,
+    proxy_spec: SystemProxySpec,
 }
 
 type H2Sender = http2::SendRequest<BoxReqBody>;
@@ -306,6 +307,24 @@ impl UpstreamPool {
         http_proxy: Option<SocketAddr>,
         listen_port: u16,
     ) -> Result<Response<BoxRespBody>, String> {
+        let spec = match http_proxy {
+            Some(addr) => SystemProxySpec::Proxy {
+                proxy: UpstreamProxy::from_socket_addr(addr),
+                bypass: Vec::new(),
+            },
+            None => SystemProxySpec::Direct,
+        };
+        self.send_request_via_system_spec(host, req, spec, listen_port)
+            .await
+    }
+
+    pub async fn send_request_via_system_spec(
+        &self,
+        host: &str,
+        req: Request<Incoming>,
+        proxy_spec: SystemProxySpec,
+        listen_port: u16,
+    ) -> Result<Response<BoxRespBody>, String> {
         let is_bodyless = matches!(
             *req.method(),
             http::Method::GET | http::Method::HEAD | http::Method::OPTIONS
@@ -313,7 +332,7 @@ impl UpstreamPool {
 
         if is_bodyless {
             let (parts, _incoming) = req.into_parts();
-            if let Some(mut sender) = self.take_ready_h2_sender_mode(host, true, http_proxy) {
+            if let Some(mut sender) = self.take_ready_h2_sender_mode(host, true, &proxy_spec) {
                 if !sender.is_closed() {
                     let mut pooled_req = Request::from_parts(parts.clone(), empty_req_body());
                     normalize_for_h2(host, &mut pooled_req);
@@ -324,17 +343,17 @@ impl UpstreamPool {
                     .await;
                     match probe_res {
                         Ok(Ok(resp)) => return Ok(resp.map(|b| b.boxed())),
-                        _ => self.evict_h2_sender_mode(host, true, http_proxy),
+                        _ => self.evict_h2_sender_mode(host, true, &proxy_spec),
                     }
                 } else {
-                    self.evict_h2_sender_mode(host, true, http_proxy);
+                    self.evict_h2_sender_mode(host, true, &proxy_spec);
                 }
             }
             return self
                 .connect_and_send_system(
                     host,
                     Request::from_parts(parts, empty_req_body()),
-                    http_proxy,
+                    &proxy_spec,
                     listen_port,
                 )
                 .await;
@@ -343,7 +362,7 @@ impl UpstreamPool {
         let mut boxed_req = req.map(|b| b.boxed());
         let send_timeout =
             upstream_send_timeout_for_path(boxed_req.method(), boxed_req.uri().path());
-        if let Some(mut sender) = self.take_ready_h2_sender_mode(host, true, http_proxy) {
+        if let Some(mut sender) = self.take_ready_h2_sender_mode(host, true, &proxy_spec) {
             if !sender.is_closed() {
                 match timeout(H2_POOL_PROBE_TIMEOUT, sender.ready()).await {
                     Ok(Ok(())) => {
@@ -351,41 +370,41 @@ impl UpstreamPool {
                         return match timeout(send_timeout, sender.send_request(boxed_req)).await {
                             Ok(Ok(resp)) => Ok(resp.map(|b| b.boxed())),
                             Ok(Err(e)) => {
-                                self.evict_h2_sender_mode(host, true, http_proxy);
+                                self.evict_h2_sender_mode(host, true, &proxy_spec);
                                 Err(format!("pooled system h2 send failed: {e}"))
                             }
                             Err(_) => {
-                                self.evict_h2_sender_mode(host, true, http_proxy);
+                                self.evict_h2_sender_mode(host, true, &proxy_spec);
                                 Err("pooled system h2 send timeout".to_string())
                             }
                         };
                     }
-                    _ => self.evict_h2_sender_mode(host, true, http_proxy),
+                    _ => self.evict_h2_sender_mode(host, true, &proxy_spec),
                 }
             } else {
-                self.evict_h2_sender_mode(host, true, http_proxy);
+                self.evict_h2_sender_mode(host, true, &proxy_spec);
             }
         }
 
-        self.connect_and_send_system(host, boxed_req, http_proxy, listen_port)
+        self.connect_and_send_system(host, boxed_req, &proxy_spec, listen_port)
             .await
     }
 
     fn take_ready_h2_sender(&self, host: &str) -> Option<H2Sender> {
-        self.take_ready_h2_sender_mode(host, false, None)
+        self.take_ready_h2_sender_mode(host, false, &SystemProxySpec::Direct)
     }
 
     fn take_ready_h2_sender_mode(
         &self,
         host: &str,
         system_bridge: bool,
-        http_proxy: Option<SocketAddr>,
+        proxy_spec: &SystemProxySpec,
     ) -> Option<H2Sender> {
         let key = PoolKey {
             host: crate::ca::normalize_host(host),
             network_gen: net_bind::network_gen(),
             system_bridge,
-            http_proxy,
+            proxy_spec: proxy_spec.clone(),
         };
         let mut guard = self.h2_pool.lock();
         if let Some(sender) = guard.get(&key) {
@@ -398,7 +417,7 @@ impl UpstreamPool {
     }
 
     fn store_h2_sender(&self, host: &str, net_gen: u64, sender: H2Sender) {
-        self.store_h2_sender_mode(host, net_gen, false, None, sender);
+        self.store_h2_sender_mode(host, net_gen, false, &SystemProxySpec::Direct, sender);
     }
 
     fn store_h2_sender_mode(
@@ -406,31 +425,31 @@ impl UpstreamPool {
         host: &str,
         net_gen: u64,
         system_bridge: bool,
-        http_proxy: Option<SocketAddr>,
+        proxy_spec: &SystemProxySpec,
         sender: H2Sender,
     ) {
         let key = PoolKey {
             host: crate::ca::normalize_host(host),
             network_gen: net_gen,
             system_bridge,
-            http_proxy,
+            proxy_spec: proxy_spec.clone(),
         };
         self.h2_pool.lock().insert(key, sender);
     }
 
     fn evict_h2_sender(&self, host: &str) {
-        self.evict_h2_sender_mode(host, false, None);
+        self.evict_h2_sender_mode(host, false, &SystemProxySpec::Direct);
     }
 
     fn evict_h2_sender_mode(
         &self,
         host: &str,
         system_bridge: bool,
-        http_proxy: Option<SocketAddr>,
+        proxy_spec: &SystemProxySpec,
     ) {
         let clean = crate::ca::normalize_host(host);
         self.h2_pool.lock().retain(|k, _| {
-            !(k.host == clean && k.system_bridge == system_bridge && k.http_proxy == http_proxy)
+            !(k.host == clean && k.system_bridge == system_bridge && &k.proxy_spec == proxy_spec)
         });
     }
 
@@ -575,14 +594,14 @@ impl UpstreamPool {
         &self,
         host: &str,
         mut req: Request<BoxReqBody>,
-        http_proxy: Option<SocketAddr>,
+        proxy_spec: &SystemProxySpec,
         listen_port: u16,
     ) -> Result<Response<BoxRespBody>, String> {
         let send_timeout = upstream_send_timeout_for_path(req.method(), req.uri().path());
         let host_lock = self.host_connect_lock(host);
         let conn = {
             let _guard = host_lock.lock().await;
-            if let Some(mut sender) = self.take_ready_h2_sender_mode(host, true, http_proxy) {
+            if let Some(mut sender) = self.take_ready_h2_sender_mode(host, true, proxy_spec) {
                 if !sender.is_closed() {
                     match timeout(H2_POOL_PROBE_TIMEOUT, sender.ready()).await {
                         Ok(Ok(())) => {
@@ -590,22 +609,22 @@ impl UpstreamPool {
                             return match timeout(send_timeout, sender.send_request(req)).await {
                                 Ok(Ok(resp)) => Ok(resp.map(|b| b.boxed())),
                                 Ok(Err(e)) => {
-                                    self.evict_h2_sender_mode(host, true, http_proxy);
+                                    self.evict_h2_sender_mode(host, true, proxy_spec);
                                     Err(format!("system h2 coalesced send error: {e}"))
                                 }
                                 Err(_) => {
-                                    self.evict_h2_sender_mode(host, true, http_proxy);
+                                    self.evict_h2_sender_mode(host, true, proxy_spec);
                                     Err("system h2 coalesced send timeout".to_string())
                                 }
                             };
                         }
-                        _ => self.evict_h2_sender_mode(host, true, http_proxy),
+                        _ => self.evict_h2_sender_mode(host, true, proxy_spec),
                     }
                 } else {
-                    self.evict_h2_sender_mode(host, true, http_proxy);
+                    self.evict_h2_sender_mode(host, true, proxy_spec);
                 }
             }
-            self.establish_tls_system(host, http_proxy, listen_port)
+            self.establish_tls_system(host, proxy_spec, listen_port)
                 .await?
         };
 
@@ -660,17 +679,17 @@ impl UpstreamPool {
                 .ready()
                 .await
                 .map_err(|e| format!("system h2 sender ready: {e}"))?;
-            self.store_h2_sender_mode(&clean_host, net_gen, true, http_proxy, sender.clone());
+            self.store_h2_sender_mode(&clean_host, net_gen, true, proxy_spec, sender.clone());
 
             normalize_for_h2(host, &mut req);
             match timeout(send_timeout, sender.send_request(req)).await {
                 Ok(Ok(resp)) => Ok(resp.map(|b| b.boxed())),
                 Ok(Err(e)) => {
-                    self.evict_h2_sender_mode(&clean_host, true, http_proxy);
+                    self.evict_h2_sender_mode(&clean_host, true, proxy_spec);
                     Err(format!("system h2 send: {e}"))
                 }
                 Err(_) => {
-                    self.evict_h2_sender_mode(&clean_host, true, http_proxy);
+                    self.evict_h2_sender_mode(&clean_host, true, proxy_spec);
                     Err("system h2 send timeout".to_string())
                 }
             }
@@ -699,13 +718,14 @@ impl UpstreamPool {
     async fn establish_tls_system(
         &self,
         host: &str,
-        http_proxy: Option<SocketAddr>,
+        proxy_spec: &SystemProxySpec,
         listen_port: u16,
     ) -> Result<EstablishedTls, String> {
         let net_gen = net_bind::network_gen();
         let sni_host = strip_default_https_port(host);
-        let tcp = crate::proxy::connect_passthrough_target(sni_host, 443, http_proxy, listen_port)
-            .await?;
+        let tcp =
+            crate::proxy::connect_passthrough_with_spec(sni_host, 443, proxy_spec, listen_port)
+                .await?;
 
         let mut cfg = self
             .connector

@@ -1145,6 +1145,8 @@ export async function refreshCurrentUserSession(): Promise<{ profile: UserProfil
     trustLevel: Number(cu.trust_level ?? 1),
     canUseTemplates: typeof cu.can_use_templates === "boolean" ? cu.can_use_templates : undefined,
     userTitle: cu.title ? String(cu.title) : null,
+    admin: Boolean(cu.admin),
+    moderator: Boolean(cu.moderator),
   };
   if (profile.avatarTemplate) {
     userAvatarMemoryCache.set(profile.username.toLowerCase(), profile.avatarTemplate);

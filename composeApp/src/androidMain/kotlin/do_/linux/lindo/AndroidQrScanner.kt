@@ -254,6 +254,7 @@ private class Camera2QrController(
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
     private var imageReader: ImageReader? = null
+    private var previewSurface: Surface? = null
     private var previewSize: Size = Size(640, 480)
     private val lastAnalyzeMs = AtomicLong(0L)
     private val released = AtomicBoolean(false)
@@ -302,24 +303,26 @@ private class Camera2QrController(
 
             val reader = ImageReader.newInstance(yuvSize.width, yuvSize.height, ImageFormat.YUV_420_888, 2)
             reader.setOnImageAvailableListener({ r ->
-                val img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
+                if (released.get()) return@setOnImageAvailableListener
+                val img = runCatching { r.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
                 try {
                     val now = System.currentTimeMillis()
                     if (released.get() || matched.get() || now - lastAnalyzeMs.get() < 180L) return@setOnImageAvailableListener
                     lastAnalyzeMs.set(now)
-                    val yBytes = AndroidQrDecoder.extractTightYPlane(img) ?: return@setOnImageAvailableListener
-                    val decoded = AndroidQrDecoder.decodeQrFromYuv(yBytes, img.width, img.height)
+                    val yBytes = runCatching { AndroidQrDecoder.extractTightYPlane(img) }.getOrNull() ?: return@setOnImageAvailableListener
+                    val decoded = runCatching { AndroidQrDecoder.decodeQrFromYuv(yBytes, img.width, img.height) }.getOrNull()
                     if (decoded != null && matched.compareAndSet(false, true)) {
                         onDecoded?.invoke(decoded)
                     }
                 } finally {
-                    img.close()
+                    runCatching { img.close() }
                 }
             }, handler)
             imageReader = reader
 
             surface.setDefaultBufferSize(previewSize.width, previewSize.height)
-            val previewSurface = Surface(surface)
+            val surfaceObj = Surface(surface)
+            previewSurface = surfaceObj
             val readerSurface = reader.surface
 
             manager.openCamera(cameraId, object : CameraDevice.StateCallback() {
@@ -331,13 +334,13 @@ private class Camera2QrController(
                     cameraDevice = camera
                     runCatching {
                         val reqBuilder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
-                            addTarget(previewSurface)
+                            addTarget(surfaceObj)
                             addTarget(readerSurface)
                             set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
                         }
                         @Suppress("DEPRECATION")
                         camera.createCaptureSession(
-                            listOf(previewSurface, readerSurface),
+                            listOf(surfaceObj, readerSurface),
                             object : CameraCaptureSession.StateCallback() {
                                 override fun onConfigured(session: CameraCaptureSession) {
                                     if (released.get()) {
@@ -387,15 +390,38 @@ private class Camera2QrController(
 
     fun release() {
         if (!released.compareAndSet(false, true)) return
-        runCatching { captureSession?.close() }
+        val session = captureSession
         captureSession = null
-        runCatching { cameraDevice?.close() }
+        val device = cameraDevice
         cameraDevice = null
-        runCatching { imageReader?.close() }
+        val reader = imageReader
         imageReader = null
-        runCatching { bgThread?.quitSafely() }
+        val surfaceObj = previewSurface
+        previewSurface = null
+        val thread = bgThread
         bgThread = null
+        val handler = bgHandler
         bgHandler = null
         textureView = null
+        val closeCameraResources = {
+            runCatching { session?.close() }
+            runCatching { device?.close() }
+            runCatching { reader?.setOnImageAvailableListener(null, null) }
+            runCatching { reader?.close() }
+            runCatching { surfaceObj?.release() }
+        }
+        if (handler != null && thread != null && thread.isAlive) {
+            val posted = handler.post {
+                closeCameraResources()
+                runCatching { thread.quitSafely() }
+            }
+            if (!posted) {
+                closeCameraResources()
+                runCatching { thread.quitSafely() }
+            }
+        } else {
+            closeCameraResources()
+            runCatching { thread?.quitSafely() }
+        }
     }
 }

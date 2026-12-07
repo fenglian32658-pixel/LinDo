@@ -10,7 +10,8 @@ class LinDoApplication : Application() {
         super.attachBaseContext(base)
         LinDoDiagnosticLogger.configurePersistence(
             directory = java.io.File(filesDir, "logs"),
-            platformInfo = "Android SDK ${android.os.Build.VERSION.SDK_INT} (${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL})"
+            platformInfo = "Android SDK ${android.os.Build.VERSION.SDK_INT} (${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL})",
+            loadAsync = true
         )
         LinDoDiagnosticLogger.installUncaughtExceptionHandler()
         LinDoDiagnosticLogger.info(DiagnosticCategory.SYSTEM, "Startup",

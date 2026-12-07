@@ -53,3 +53,5 @@ tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"
+webview2-com = "0.39"
+windows-core = "0.62"

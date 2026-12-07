@@ -1,5 +1,10 @@
 use crate::legacy;
-use lindo_ech::proxy::GatewayRouteMode;
+use lindo_ech::proxy::{
+    parse_proxy_bypass_list, parse_upstream_proxy, redact_proxy_string, GatewayRouteMode,
+    SystemProxySpec, UpstreamProxy,
+};
+#[cfg(not(target_os = "macos"))]
+use lindo_ech::proxy::UpstreamProxyScheme;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::ffi::{c_char, CStr};
@@ -59,6 +64,10 @@ pub struct NetEnv {
     pub local_ip: String,
     pub sys_proxy: bool,
     pub http_proxy: Option<SocketAddr>,
+    pub upstream_proxy: Option<UpstreamProxy>,
+    pub pac_url: Option<String>,
+    pub proxy_bypass: String,
+    pub raw_proxy_server: String,
     pub tun_active: bool,
     pub route_iface: String,
 }
@@ -66,18 +75,80 @@ pub struct NetEnv {
 impl NetEnv {
     pub fn signature(&self) -> String {
         let proxy_str = self
-            .http_proxy
-            .map(|a| a.to_string())
+            .upstream_proxy
+            .as_ref()
+            .map(|p| p.display_redacted())
+            .or_else(|| self.http_proxy.map(|a| a.to_string()))
             .unwrap_or_default();
+        let pac_str = self.pac_url.as_deref().unwrap_or("");
         format!(
-            "{}|{}|{}|{}|{}",
-            self.sys_proxy, proxy_str, self.tun_active, self.local_ip, self.route_iface
+            "{}|{}|{}|{}|{}|{}|{}|{}",
+            self.sys_proxy,
+            proxy_str,
+            pac_str,
+            self.proxy_bypass,
+            self.raw_proxy_server,
+            self.tun_active,
+            self.local_ip,
+            self.route_iface
         )
     }
 
     pub fn has_proxy_or_vpn(&self) -> bool {
         self.sys_proxy || self.tun_active
     }
+
+    pub fn display_proxy(&self) -> String {
+        if let Some(p) = &self.upstream_proxy {
+            p.display_redacted()
+        } else if let Some(addr) = self.http_proxy {
+            addr.to_string()
+        } else if let Some(pac) = &self.pac_url {
+            format!("pac:{}", redact_proxy_string(pac))
+        } else if self.sys_proxy && !self.raw_proxy_server.is_empty() {
+            format!("raw:{}", redact_proxy_string(&self.raw_proxy_server))
+        } else {
+            String::new()
+        }
+    }
+}
+
+pub fn build_system_route_for_env(env: &NetEnv) -> GatewayRouteMode {
+    let bypass = parse_proxy_bypass_list(&env.proxy_bypass);
+    let static_proxy = env
+        .upstream_proxy
+        .clone()
+        .or_else(|| env.http_proxy.map(UpstreamProxy::from_socket_addr));
+    if let Some(pac_url) = env
+        .pac_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        // Match WinINET/Chromium precedence: evaluate AutoConfigURL (PAC) first,
+        // falling back to manual ProxyServer (with ProxyOverride bypass) if PAC fails.
+        return GatewayRouteMode::SystemPassThroughSpec {
+            spec: SystemProxySpec::WindowsPac {
+                pac_url: pac_url.to_string(),
+                fallback_proxy: static_proxy,
+                bypass,
+            },
+        };
+    }
+    if let Some(proxy) = static_proxy {
+        return GatewayRouteMode::SystemPassThroughSpec {
+            spec: SystemProxySpec::Proxy { proxy, bypass },
+        };
+    }
+    if env.sys_proxy && !env.raw_proxy_server.trim().is_empty() {
+        return GatewayRouteMode::SystemPassThroughSpec {
+            spec: SystemProxySpec::Unresolvable(format!(
+                "unparseable proxy server: {}",
+                redact_proxy_string(&env.raw_proxy_server)
+            )),
+        };
+    }
+    GatewayRouteMode::SystemPassThrough { http_proxy: None }
 }
 
 #[no_mangle]
@@ -269,6 +340,8 @@ pub fn detect_net_env() -> NetEnv {
             env.sys_proxy = v.get("sysProxy").and_then(|x| x.as_bool()).unwrap_or(false);
             let proxy_raw = v.get("httpProxy").and_then(|x| x.as_str()).unwrap_or("");
             env.http_proxy = parse_http_proxy_addr(proxy_raw);
+            env.upstream_proxy = parse_upstream_proxy(proxy_raw);
+            env.raw_proxy_server = redact_proxy_string(proxy_raw);
             env.route_iface = v
                 .get("routeIface")
                 .and_then(|x| x.as_str())
@@ -292,15 +365,35 @@ pub fn detect_net_env() -> NetEnv {
     let local_ip = probe_default_route_ipv4();
     let mut sys_proxy = false;
     let mut http_proxy = None;
+    let mut upstream_proxy = None;
+    let mut pac_url = None;
+    let mut proxy_bypass = String::new();
+    let mut raw_proxy_server = String::new();
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     if let Ok(key) = hkcu.open_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings")
     {
         let enable: u32 = key.get_value("ProxyEnable").unwrap_or(0);
         let pac: String = key.get_value("AutoConfigURL").unwrap_or_default();
         let server: String = key.get_value("ProxyServer").unwrap_or_default();
-        sys_proxy = enable != 0 || !pac.trim().is_empty();
+        let bypass: String = key.get_value("ProxyOverride").unwrap_or_default();
+        let clean_pac = pac.trim().to_string();
+        let clean_server = server.trim().to_string();
+        if !clean_pac.is_empty() {
+            pac_url = Some(clean_pac);
+        }
+        sys_proxy = enable != 0 || pac_url.is_some();
         if enable != 0 {
-            http_proxy = parse_http_proxy_addr(&server);
+            proxy_bypass = bypass.trim().to_string();
+            if !clean_server.is_empty() {
+                raw_proxy_server = redact_proxy_string(&clean_server);
+                upstream_proxy = parse_upstream_proxy(&clean_server);
+                http_proxy = parse_http_proxy_addr(&clean_server).or_else(|| {
+                    upstream_proxy
+                        .as_ref()
+                        .filter(|p| p.scheme == UpstreamProxyScheme::Http)
+                        .and_then(|p| p.as_socket_addr())
+                });
+            }
         }
     }
     let tun_active = is_fake_or_tun_ip(&local_ip);
@@ -308,6 +401,10 @@ pub fn detect_net_env() -> NetEnv {
         local_ip,
         sys_proxy,
         http_proxy,
+        upstream_proxy,
+        pac_url,
+        proxy_bypass,
+        raw_proxy_server,
         tun_active,
         route_iface: if tun_active {
             "tun".to_string()
@@ -361,11 +458,24 @@ pub fn detect_net_env() -> NetEnv {
         .ok()
         .filter(|s| !s.trim().is_empty())
         .or_else(|| std::env::var("https_proxy").ok().filter(|s| !s.trim().is_empty()))
+        .or_else(|| std::env::var("ALL_PROXY").ok().filter(|s| !s.trim().is_empty()))
+        .or_else(|| std::env::var("all_proxy").ok().filter(|s| !s.trim().is_empty()))
         .or_else(|| std::env::var("HTTP_PROXY").ok().filter(|s| !s.trim().is_empty()))
         .or_else(|| std::env::var("http_proxy").ok().filter(|s| !s.trim().is_empty()))
         .unwrap_or_default();
-    let http_proxy = parse_http_proxy_addr(&env_proxy_raw);
-    let sys_proxy = http_proxy.is_some();
+    let proxy_bypass = std::env::var("NO_PROXY")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("no_proxy").ok().filter(|s| !s.trim().is_empty()))
+        .unwrap_or_default();
+    let upstream_proxy = parse_upstream_proxy(&env_proxy_raw);
+    let http_proxy = parse_http_proxy_addr(&env_proxy_raw).or_else(|| {
+        upstream_proxy
+            .as_ref()
+            .filter(|p| p.scheme == UpstreamProxyScheme::Http)
+            .and_then(|p| p.as_socket_addr())
+    });
+    let sys_proxy = upstream_proxy.is_some() || !env_proxy_raw.trim().is_empty();
 
     #[cfg(target_os = "linux")]
     let route_iface = probe_linux_route_iface();
@@ -382,6 +492,10 @@ pub fn detect_net_env() -> NetEnv {
         local_ip,
         sys_proxy,
         http_proxy,
+        upstream_proxy,
+        pac_url: None,
+        proxy_bypass,
+        raw_proxy_server: redact_proxy_string(&env_proxy_raw),
         tun_active,
         route_iface,
     }
@@ -483,23 +597,33 @@ pub fn ensure_linux_ech_reconciled(initial_mode: &str) {
 }
 
 #[cfg(target_os = "windows")]
+static WINDOWS_WEBVIEW_ARGS_LOCK: OnceLock<(String, std::path::PathBuf)> = OnceLock::new();
+
+#[cfg(target_os = "windows")]
 pub fn windows_webview_proxy_args(initial_mode: &str) -> Option<(String, std::path::PathBuf)> {
-    let mode = EchRoutingMode::from_pref(initial_mode);
-    let _snap = reconcile_with_mode(mode);
-    let port = lindo_ech::current_gateway_port();
-    let spki = lindo_ech::current_ca_spki_sha256();
-    if port == 0 || spki.is_empty() {
-        return None;
-    }
-    let data_dir = legacy::lindo_home_dir().join("webview2-forum");
-    let _ = fs::create_dir_all(&data_dir);
-    let args = format!(
-        "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection \
-         --proxy-server=http://127.0.0.1:{port} \
-         --proxy-bypass-list=<-loopback> \
-         --ignore-certificate-errors-spki-list={spki}"
-    );
-    Some((args, data_dir))
+    // WebView2 requires every window sharing the same `data_directory` to pass identical
+    // `additional_browser_args` (otherwise secondary windows fail with ERROR_INVALID_STATE).
+    // Pin the args once for the process lifetime and always preserve the `webview2-forum` profile dir.
+    let pair = WINDOWS_WEBVIEW_ARGS_LOCK.get_or_init(|| {
+        let mode = EchRoutingMode::from_pref(initial_mode);
+        let _snap = reconcile_with_mode(mode);
+        let port = lindo_ech::current_gateway_port();
+        let spki = lindo_ech::current_ca_spki_sha256();
+        let data_dir = legacy::lindo_home_dir().join("webview2-forum");
+        let _ = fs::create_dir_all(&data_dir);
+        let args = if port > 0 && !spki.is_empty() {
+            format!(
+                "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection \
+                 --proxy-server=http://127.0.0.1:{port} \
+                 --proxy-bypass-list=<-loopback> \
+                 --ignore-certificate-errors-spki-list={spki}"
+            )
+        } else {
+            "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection".to_string()
+        };
+        (args, data_dir)
+    });
+    Some(pair.clone())
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -551,9 +675,7 @@ pub fn reconcile_with_mode(mode: EchRoutingMode) -> EchDesktopSnapshot {
         let target_route = if should_ech {
             GatewayRouteMode::EchDirect
         } else {
-            GatewayRouteMode::SystemPassThrough {
-                http_proxy: env.http_proxy,
-            }
+            build_system_route_for_env(&env)
         };
         if lindo_ech::current_gateway_port() == 0 {
             if let Err(e) = ensure_ca_material().and_then(|(cert, key)| {
@@ -568,9 +690,7 @@ pub fn reconcile_with_mode(mode: EchRoutingMode) -> EchDesktopSnapshot {
             let effective_route = if should_ech {
                 GatewayRouteMode::EchDirect
             } else {
-                GatewayRouteMode::SystemPassThrough {
-                    http_proxy: env.http_proxy,
-                }
+                build_system_route_for_env(&env)
             };
             lindo_ech::set_gateway_route_mode(effective_route.clone());
             if had_running_gateway
@@ -615,9 +735,7 @@ pub fn reconcile_with_mode(mode: EchRoutingMode) -> EchDesktopSnapshot {
             }
         } else if supported {
             if lindo_ech::current_gateway_port() > 0 {
-                lindo_ech::set_gateway_route_mode(GatewayRouteMode::SystemPassThrough {
-                    http_proxy: env.http_proxy,
-                });
+                lindo_ech::set_gateway_route_mode(build_system_route_for_env(&env));
                 lindo_ech::rotate_sticky_ip();
                 lindo_ech::notify_network_changed();
             }
@@ -645,9 +763,7 @@ pub fn reconcile_with_mode(mode: EchRoutingMode) -> EchDesktopSnapshot {
         let target_route = if should_ech {
             GatewayRouteMode::EchDirect
         } else {
-            GatewayRouteMode::SystemPassThrough {
-                http_proxy: env.http_proxy,
-            }
+            build_system_route_for_env(&env)
         };
         if lindo_ech::current_gateway_port() == 0 {
             if let Err(e) = ensure_ca_material().and_then(|(cert, key)| {
@@ -661,9 +777,7 @@ pub fn reconcile_with_mode(mode: EchRoutingMode) -> EchDesktopSnapshot {
             let effective_route = if should_ech {
                 GatewayRouteMode::EchDirect
             } else {
-                GatewayRouteMode::SystemPassThrough {
-                    http_proxy: env.http_proxy,
-                }
+                build_system_route_for_env(&env)
             };
             lindo_ech::set_gateway_route_mode(effective_route.clone());
             if had_running_gateway
@@ -713,10 +827,7 @@ pub fn reconcile_with_mode(mode: EchRoutingMode) -> EchDesktopSnapshot {
     } else {
         format_status_subtitle(supported, mode, is_ech_active, &env, vpn_yielded, &sticky_ip)
     };
-    let http_proxy_str = env
-        .http_proxy
-        .map(|a| a.to_string())
-        .unwrap_or_default();
+    let http_proxy_str = env.display_proxy();
     let diag_line = format_diag_line(
         mode,
         is_ech_active,
@@ -791,7 +902,7 @@ pub fn refresh_status_snapshot(mode_pref: &str) -> EchDesktopSnapshot {
     if prev.mode == mode.as_str() {
         // Pull fresh live counters/stickyIp/network flags from native gateway if active
         let env = detect_net_env();
-        if cfg!(target_os = "linux") {
+        if cfg!(any(target_os = "linux", target_os = "windows")) {
             let need_reconcile = lindo_ech::current_gateway_port() == 0
                 || *last_env_sig_lock().lock().unwrap() != env.signature();
             if need_reconcile {
@@ -830,10 +941,7 @@ pub fn refresh_status_snapshot(mode_pref: &str) -> EchDesktopSnapshot {
             );
         let subtitle =
             format_status_subtitle(prev.supported, mode, is_ech_active, &env, prev.vpn_yielded, &sticky_ip);
-        let http_proxy_str = env
-            .http_proxy
-            .map(|a| a.to_string())
-            .unwrap_or_default();
+        let http_proxy_str = env.display_proxy();
         let diag_line = format_diag_line(
             mode,
             is_ech_active,
@@ -914,6 +1022,7 @@ mod tests {
             http_proxy: None,
             tun_active: false,
             route_iface: "en0".to_string(),
+            ..Default::default()
         };
         let sys_proxy_env = NetEnv {
             sys_proxy: true,
@@ -985,6 +1094,7 @@ mod tests {
             http_proxy: None,
             tun_active: false,
             route_iface: "en0".to_string(),
+            ..Default::default()
         };
         assert_eq!(
             format_status_subtitle(true, EchRoutingMode::SmartAuto, false, &env, false, ""),
@@ -1006,5 +1116,101 @@ mod tests {
         assert!(!is_linux_tun_iface_name("wlan0"));
         assert!(!is_linux_tun_iface_name("enp8s0"));
         assert!(!is_linux_tun_iface_name(""));
+    }
+
+    #[test]
+    fn test_windows_pac_socks5_and_hostname_proxy_route_building_and_signatures() {
+        let pac_env = NetEnv {
+            sys_proxy: true,
+            pac_url: Some("http://127.0.0.1:7890/pac".to_string()),
+            proxy_bypass: "localhost;<local>".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            build_system_route_for_env(&pac_env),
+            GatewayRouteMode::SystemPassThroughSpec {
+                spec: SystemProxySpec::WindowsPac {
+                    pac_url: "http://127.0.0.1:7890/pac".to_string(),
+                    fallback_proxy: None,
+                    bypass: vec!["localhost".to_string(), "<local>".to_string()],
+                }
+            }
+        );
+
+        let pac_env_changed = NetEnv {
+            pac_url: Some("http://127.0.0.1:7891/pac".to_string()),
+            ..pac_env.clone()
+        };
+        assert_ne!(pac_env.signature(), pac_env_changed.signature());
+
+        let socks_env = NetEnv {
+            sys_proxy: true,
+            upstream_proxy: parse_upstream_proxy("socks=127.0.0.1:1080"),
+            raw_proxy_server: "socks=127.0.0.1:1080".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            build_system_route_for_env(&socks_env),
+            GatewayRouteMode::SystemPassThroughSpec {
+                spec: SystemProxySpec::Proxy {
+                    proxy: UpstreamProxy::socks5("127.0.0.1", 1080),
+                    bypass: Vec::new(),
+                }
+            }
+        );
+
+        let hostname_env = NetEnv {
+            sys_proxy: true,
+            upstream_proxy: parse_upstream_proxy("proxy.corp.local:8080"),
+            raw_proxy_server: "proxy.corp.local:8080".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            build_system_route_for_env(&hostname_env),
+            GatewayRouteMode::SystemPassThroughSpec {
+                spec: SystemProxySpec::Proxy {
+                    proxy: UpstreamProxy::http("proxy.corp.local", 8080),
+                    bypass: Vec::new(),
+                }
+            }
+        );
+
+        let pac_with_fallback = NetEnv {
+            sys_proxy: true,
+            pac_url: Some("http://127.0.0.1:7890/pac".to_string()),
+            upstream_proxy: parse_upstream_proxy("127.0.0.1:7890"),
+            proxy_bypass: "localhost;<local>".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            build_system_route_for_env(&pac_with_fallback),
+            GatewayRouteMode::SystemPassThroughSpec {
+                spec: SystemProxySpec::WindowsPac {
+                    pac_url: "http://127.0.0.1:7890/pac".to_string(),
+                    fallback_proxy: Some(UpstreamProxy::http("127.0.0.1", 7890)),
+                    bypass: vec!["localhost".to_string(), "<local>".to_string()],
+                }
+            }
+        );
+
+        let broken_proxy_env = NetEnv {
+            sys_proxy: true,
+            raw_proxy_server: "ftp://alice:s3cr3t@unsupported.proxy:21".to_string(),
+            ..Default::default()
+        };
+        let shown = broken_proxy_env.display_proxy();
+        assert!(shown.contains("ftp://***@unsupported.proxy:21"));
+        assert!(!shown.contains("s3cr3t"));
+        assert!(!shown.contains("alice"));
+        match build_system_route_for_env(&broken_proxy_env) {
+            GatewayRouteMode::SystemPassThroughSpec {
+                spec: SystemProxySpec::Unresolvable(msg),
+            } => {
+                assert!(msg.contains("ftp://***@unsupported.proxy:21"));
+                assert!(!msg.contains("s3cr3t"));
+                assert!(!msg.contains("alice"));
+            }
+            other => panic!("expected Unresolvable route, got {other:?}"),
+        }
     }
 }

@@ -1,7 +1,5 @@
 #![cfg(target_os = "windows")]
 
-use cookie::time::Duration as CookieDuration;
-use cookie::Cookie;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
@@ -10,6 +8,12 @@ use tauri::webview::PageLoadEvent;
 use tauri::{AppHandle, Manager, Theme, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 use tokio::sync::oneshot;
 use url::Url;
+use webview2_com::Microsoft::Web::WebView2::Win32::{
+    ICoreWebView2Cookie, ICoreWebView2CookieManager, ICoreWebView2_2,
+    COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX,
+};
+use webview2_com::{take_pwstr, GetCookiesCompletedHandler};
+use windows_core::{Interface, HSTRING, PCWSTR, PWSTR};
 
 const BRIDGE_WINDOW_LABEL: &str = "lindo-bridge-host";
 const BROWSER_WINDOW_LABEL: &str = "lindo-forum-browser";
@@ -20,20 +24,10 @@ static BRIDGE_ORIGIN_404: AtomicBool = AtomicBool::new(false);
 static BRIDGE_INTERACTIVE: AtomicBool = AtomicBool::new(false);
 static BRIDGE_CHALLENGE_SEEN: AtomicBool = AtomicBool::new(false);
 static POST_CHALLENGE_NAVS: AtomicU64 = AtomicU64::new(0);
-static BRIDGE_LAST_TEARDOWN_MS: AtomicU64 = AtomicU64::new(0);
 static EVAL_SEQ: AtomicU64 = AtomicU64::new(1);
 static RELOAD_EPOCH: AtomicU64 = AtomicU64::new(0);
 static PROTOCOL_REGISTERED: OnceLock<()> = OnceLock::new();
 static CACHED_BRIDGE_UA: OnceLock<std::sync::Mutex<String>> = OnceLock::new();
-
-const WEBVIEW2_TEARDOWN_COOLDOWN_MS: u64 = 1_200;
-
-fn now_wall_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
 
 fn configure_forum_webview<'a, R: tauri::Runtime, M: Manager<R>>(
     mut builder: WebviewWindowBuilder<'a, R, M>,
@@ -48,6 +42,10 @@ fn configure_forum_webview<'a, R: tauri::Runtime, M: Manager<R>>(
         builder = builder
             .data_directory(data_dir)
             .additional_browser_args(&args);
+    } else {
+        let data_dir = crate::legacy::lindo_home_dir().join("webview2-forum");
+        let _ = std::fs::create_dir_all(&data_dir);
+        builder = builder.data_directory(data_dir);
     }
     let host = app.clone();
     let load_host = app.clone();
@@ -151,9 +149,9 @@ fn ensure_bridge_window(app: &AppHandle) -> Result<WebviewWindow, String> {
     if let Some(existing) = app.get_webview_window(BRIDGE_WINDOW_LABEL) {
         return Ok(existing);
     }
-    let init_url: Url = "https://linux.do/"
+    let init_url: Url = "about:blank"
         .parse()
-        .map_err(|e| format!("Invalid forum URL: {e}"))?;
+        .map_err(|e| format!("Invalid init URL: {e}"))?;
 
     // Preserve genuine Edge WebView2 User-Agent and untouched document DOM (zero initialization scripts).
     let wv = configure_forum_webview(
@@ -374,22 +372,222 @@ fn purge_storage_auth_js(wv: &WebviewWindow) {
 
 
 
-fn build_host_only_forum_cookie(name: String, value: String, persistent: bool) -> Cookie<'static> {
-    let mut builder = Cookie::build((name, value))
-        .domain("linux.do")
-        .path("/")
-        .secure(true)
-        .http_only(true);
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WinForumCookie {
+    name: String,
+    value: String,
+    /// Exact raw WebView2 domain including leading dot (e.g. `".linux.do"` vs host-only `"linux.do"`).
+    /// NEVER pass through `cookie::Cookie::domain()`, which strips the leading dot and breaks
+    /// both `hostOnly` detection and WebView2 `DeleteCookie` for dot-prefixed domains!
+    domain: String,
+    path: String,
+}
+
+impl WinForumCookie {
+    fn clean_domain(&self) -> &str {
+        self.domain
+            .strip_prefix('.')
+            .unwrap_or(&self.domain)
+            .trim_end_matches('.')
+    }
+
+    fn host_only(&self) -> bool {
+        !self.domain.starts_with('.')
+    }
+}
+
+unsafe fn extract_win32_cookie(ck: &ICoreWebView2Cookie) -> Result<WinForumCookie, String> {
+    let mut name = PWSTR::null();
+    ck.Name(&mut name)
+        .map_err(|e| format!("读取 Cookie 名称失败: {e}"))?;
+    let name = take_pwstr(name);
+
+    let mut value = PWSTR::null();
+    ck.Value(&mut value)
+        .map_err(|e| format!("读取 Cookie 值失败: {e}"))?;
+    let value = take_pwstr(value);
+
+    let mut domain = PWSTR::null();
+    ck.Domain(&mut domain)
+        .map_err(|e| format!("读取 Cookie 域名失败: {e}"))?;
+    let domain = take_pwstr(domain);
+
+    let mut path = PWSTR::null();
+    ck.Path(&mut path)
+        .map_err(|e| format!("读取 Cookie 路径失败: {e}"))?;
+    let path = take_pwstr(path);
+
+    Ok(WinForumCookie {
+        name,
+        value,
+        domain: if domain.is_empty() {
+            "linux.do".to_string()
+        } else {
+            domain
+        },
+        path: if path.is_empty() {
+            "/".to_string()
+        } else {
+            path
+        },
+    })
+}
+
+async fn with_cookie_manager_cookies<F>(
+    wv: &WebviewWindow,
+    uri: Option<&'static str>,
+    op: F,
+) -> Result<Vec<WinForumCookie>, String>
+where
+    F: FnOnce(&ICoreWebView2CookieManager, Vec<(WinForumCookie, ICoreWebView2Cookie)>) -> Result<Vec<WinForumCookie>, String>
+        + Send
+        + 'static,
+{
+    let (tx, rx) = oneshot::channel::<Result<Vec<WinForumCookie>, String>>();
+    let tx_cell = std::sync::Arc::new(std::sync::Mutex::new(Some(tx)));
+    let op_cell = std::sync::Mutex::new(Some(op));
+
+    wv.with_webview(move |platform_wv| {
+        let send_err = |cell: &std::sync::Arc<std::sync::Mutex<Option<oneshot::Sender<Result<Vec<WinForumCookie>, String>>>>>, msg: String| {
+            if let Ok(mut g) = cell.lock() {
+                if let Some(sender) = g.take() {
+                    let _ = sender.send(Err(msg));
+                }
+            }
+        };
+
+        let cookie_manager = unsafe {
+            let core = match platform_wv.controller().CoreWebView2() {
+                Ok(c) => c,
+                Err(e) => {
+                    send_err(&tx_cell, format!("获取 CoreWebView2 失败: {e}"));
+                    return;
+                }
+            };
+            let wv2: ICoreWebView2_2 = match core.cast() {
+                Ok(v) => v,
+                Err(e) => {
+                    send_err(&tx_cell, format!("转换 ICoreWebView2_2 失败: {e}"));
+                    return;
+                }
+            };
+            match wv2.CookieManager() {
+                Ok(cm) => cm,
+                Err(e) => {
+                    send_err(&tx_cell, format!("获取 WebView2 CookieManager 失败: {e}"));
+                    return;
+                }
+            }
+        };
+
+        let uri_hstring = uri.map(HSTRING::from);
+        let uri_pcwstr = uri_hstring
+            .as_ref()
+            .map(|h| PCWSTR::from_raw(h.as_ptr()))
+            .unwrap_or(PCWSTR::null());
+
+        let cm_for_cb = cookie_manager.clone();
+        let tx_for_cb = std::sync::Arc::clone(&tx_cell);
+        let op_for_cb = op_cell;
+
+        let handler = GetCookiesCompletedHandler::create(Box::new(move |error_code, list| {
+            let outcome: Result<Vec<WinForumCookie>, String> = (|| {
+                error_code.map_err(|e| format!("读取 WebView2 Cookie 失败: {e}"))?;
+                let mut raw_items = Vec::new();
+                if let Some(list) = list {
+                    unsafe {
+                        let mut count = 0u32;
+                        list.Count(&mut count)
+                            .map_err(|e| format!("读取 Cookie 数量失败: {e}"))?;
+                        raw_items.reserve(count as usize);
+                        for idx in 0..count {
+                            if let Ok(ck) = list.GetValueAtIndex(idx) {
+                                if let Ok(meta) = extract_win32_cookie(&ck) {
+                                    raw_items.push((meta, ck));
+                                }
+                            }
+                        }
+                    }
+                }
+                let Some(cb) = op_for_cb.lock().ok().and_then(|mut g| g.take()) else {
+                    return Err("WebView2 Cookie 回调已消耗".to_string());
+                };
+                cb(&cm_for_cb, raw_items)
+            })();
+            if let Ok(mut g) = tx_for_cb.lock() {
+                if let Some(sender) = g.take() {
+                    let _ = sender.send(outcome);
+                }
+            }
+            Ok(())
+        }));
+
+        let call_res = unsafe { cookie_manager.GetCookies(uri_pcwstr, &handler) };
+
+        if let Err(e) = call_res {
+            send_err(&tx_cell, format!("调用 WebView2 GetCookies 失败: {e}"));
+        }
+    })
+    .map_err(|e| format!("调度 WebView2 Cookie 操作失败: {e}"))?;
+
+    tokio::time::timeout(Duration::from_secs(6), rx)
+        .await
+        .map_err(|_| "WebView2 Cookie 操作超时".to_string())?
+        .map_err(|_| "WebView2 Cookie 回调通道已关闭".to_string())?
+}
+
+unsafe fn add_host_only_forum_cookie_win32(
+    cm: &ICoreWebView2CookieManager,
+    name: &str,
+    value: &str,
+    persistent: bool,
+) -> Result<(), String> {
+    let ck = cm
+        .CreateCookie(
+            &HSTRING::from(name),
+            &HSTRING::from(value),
+            &HSTRING::from("linux.do"),
+            &HSTRING::from("/"),
+        )
+        .map_err(|e| format!("创建 WebView2 Cookie 失败: {e}"))?;
+    let _ = ck.SetIsHttpOnly(true);
+    let _ = ck.SetIsSecure(true);
+    let _ = ck.SetSameSite(COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX);
     if persistent {
-        builder = builder.max_age(CookieDuration::days(60));
+        let expires = (chrono::Utc::now().timestamp() + 60 * 86_400) as f64;
+        let _ = ck.SetExpires(expires);
     }
-    let mut c = builder.build();
-    // Clearing explicit domain makes cookie::Cookie host-only when associated with `https://linux.do/` where supported;
-    // WebView2 requires a target domain on AddOrUpdateCookie, so we normalize and deduplicate strictly to `linux.do` (no leading dot!).
-    if c.domain().is_none() {
-        c.set_domain("linux.do");
-    }
-    c
+    cm.AddOrUpdateCookie(&ck)
+        .map_err(|e| format!("写入 WebView2 Cookie 失败: {e}"))
+}
+
+async fn read_forum_cookies_native(wv: &WebviewWindow) -> Result<Vec<WinForumCookie>, String> {
+    with_cookie_manager_cookies(wv, Some("https://linux.do/"), |_cm, items| {
+        Ok(items
+            .into_iter()
+            .map(|(meta, _)| meta)
+            .filter(|c| is_forum_host(Some(c.clean_domain())))
+            .collect())
+    })
+    .await
+}
+
+pub(crate) async fn clear_connect_cookies_native(wv: &WebviewWindow) -> Result<(), String> {
+    // Pass `None` (`PCWSTR::null()`) so WebView2 returns ALL profile cookies, including both
+    // `connect.linux.do` host-only cookies AND dot-prefixed `.connect.linux.do` domain cookies.
+    with_cookie_manager_cookies(wv, None, |cm, items| {
+        for (meta, raw) in items {
+            if meta.clean_domain().eq_ignore_ascii_case("connect.linux.do") {
+                unsafe {
+                    cm.DeleteCookie(&raw)
+                        .map_err(|e| format!("清理 Connect 会话失败: {e}"))?;
+                }
+            }
+        }
+        Ok(Vec::new())
+    })
+    .await?;
+    Ok(())
 }
 
 pub async fn native_call(
@@ -413,10 +611,14 @@ pub async fn native_call(
             Ok(json!({}))
         }
         "resetAccountBrowser" => {
-            crate::bridge::reset_account_browser(
-                app.get_webview_window(BROWSER_WINDOW_LABEL),
-                ensure_bridge_window(&app)?,
-            ).await
+            if let Some(browser) = app.get_webview_window(BROWSER_WINDOW_LABEL) {
+                browser
+                    .destroy()
+                    .map_err(|e| format!("关闭旧账号网页失败: {e}"))?;
+            }
+            let store = ensure_bridge_window(&app)?;
+            clear_connect_cookies_native(&store).await?;
+            Ok(json!({}))
         }
         "openBrowser" => {
             let raw_url = params.get("url").and_then(|v| v.as_str()).unwrap_or("");
@@ -435,10 +637,11 @@ pub async fn native_call(
             VERIFY_CANCELLED.store(false, Ordering::SeqCst);
             let dark = params.get("dark").and_then(|v| v.as_bool()).unwrap_or(true);
             let login = params.get("login").and_then(|v| v.as_bool()).unwrap_or(false);
+            let forum_connection = params.get("forumConnection").and_then(|v| v.as_bool()).unwrap_or(false);
             let _ = wv.set_theme(Some(if dark { Theme::Dark } else { Theme::Light }));
             let _ = wv.set_title(if login { "登录 LINUX DO" } else { "安全确认" });
             let _ = wv.set_resizable(true);
-            if login {
+            if login || forum_connection {
                 let _ = wv.set_min_size(Some(tauri::LogicalSize::new(420.0, 460.0)));
                 let _ = wv.set_size(tauri::LogicalSize::new(540.0, 620.0));
             } else {
@@ -516,14 +719,6 @@ pub async fn native_call(
             Ok(json!({}))
         }
         "navigate" => {
-            // Respect 1200ms WebView2 teardown cooldown to prevent 0xc0000005 recreate crashes
-            let last_teardown = BRIDGE_LAST_TEARDOWN_MS.load(Ordering::Relaxed);
-            if last_teardown > 0 {
-                let elapsed = now_wall_ms().saturating_sub(last_teardown);
-                if elapsed < WEBVIEW2_TEARDOWN_COOLDOWN_MS {
-                    tokio::time::sleep(Duration::from_millis(WEBVIEW2_TEARDOWN_COOLDOWN_MS - elapsed)).await;
-                }
-            }
             let wv = ensure_bridge_window(&app)?;
             VERIFY_CANCELLED.store(false, Ordering::SeqCst);
             BRIDGE_LOADING.store(true, Ordering::Relaxed);
@@ -600,30 +795,21 @@ pub async fn native_call(
         }
         "cookies" => {
             let wv = ensure_bridge_window(&app)?;
-            tokio::task::spawn_blocking(move || {
-                let forum_url: Url = "https://linux.do/".parse().unwrap();
-                let list = wv
-                    .cookies_for_url(forum_url)
-                    .map_err(|e| format!("读取 WebView2 Cookie 失败: {e}"))?;
-                let mut out = Vec::new();
-                for c in list {
-                    let dom = c.domain().unwrap_or("linux.do");
-                    let clean_dom = dom.strip_prefix('.').unwrap_or(dom);
-                    if is_forum_host(Some(clean_dom)) {
-                        let host_only = !dom.starts_with('.');
-                        out.push(json!({
-                            "name": c.name(),
-                            "value": c.value(),
-                            "domain": dom,
-                            "path": c.path().unwrap_or("/"),
-                            "hostOnly": host_only
-                        }));
-                    }
-                }
-                Ok(json!({ "cookies": out }))
-            })
-            .await
-            .map_err(|e| format!("Cookie 线程异常: {e}"))?
+            let list = read_forum_cookies_native(&wv).await?;
+            let out: Vec<Value> = list
+                .into_iter()
+                .map(|c| {
+                    let host_only = c.host_only();
+                    json!({
+                        "name": c.name,
+                        "value": c.value,
+                        "domain": c.domain,
+                        "path": c.path,
+                        "hostOnly": host_only
+                    })
+                })
+                .collect();
+            Ok(json!({ "cookies": out }))
         }
         "setCookies" => {
             let wv = ensure_bridge_window(&app)?;
@@ -633,51 +819,51 @@ pub async fn native_call(
                 .cloned()
                 .unwrap_or_default();
 
-            tokio::task::spawn_blocking(move || {
-                let forum_url: Url = "https://linux.do/".parse().unwrap();
-                // Site-owned Cloudflare cookies remain 100% managed by WebView2's native store; never delete or synthesize them.
-                let target_names: std::collections::HashSet<String> = incoming
-                    .iter()
-                    .filter_map(|i| {
-                        let name = i.get("name")?.as_str()?;
-                        if !matches!(name, "_t" | "_forum_session") {
-                            None
-                        } else {
-                            Some(name.to_string())
-                        }
-                    })
-                    .collect();
-
-                if target_names.is_empty() {
-                    return Ok(json!({}));
-                }
-
-                if let Ok(existing) = wv.cookies_for_url(forum_url) {
-                    for c in existing {
-                        if target_names.contains(c.name()) {
-                            let _ = wv.delete_cookie(c);
-                        }
-                    }
-                }
-
-                for item in incoming {
-                    let Some(name) = item.get("name").and_then(|v| v.as_str()) else {
-                        continue;
-                    };
-                    let Some(val) = item.get("value").and_then(|v| v.as_str()) else {
-                        continue;
-                    };
+            // Site-owned Cloudflare cookies remain 100% managed by WebView2's native store; never delete or synthesize them.
+            let target_pairs: Vec<(String, String)> = incoming
+                .iter()
+                .filter_map(|i| {
+                    let name = i.get("name")?.as_str()?;
+                    let val = i.get("value")?.as_str()?;
                     if val.is_empty() || !matches!(name, "_t" | "_forum_session") {
-                        continue;
+                        None
+                    } else {
+                        Some((name.to_string(), val.to_string()))
                     }
-                    let persistent = name == "_t";
-                    let ck = build_host_only_forum_cookie(name.to_string(), val.to_string(), persistent);
-                    let _ = wv.set_cookie(ck);
+                })
+                .collect();
+
+            let target_names: std::collections::HashSet<String> =
+                target_pairs.iter().map(|(n, _)| n.clone()).collect();
+            if target_names.is_empty() {
+                return Ok(json!({}));
+            }
+
+            // Enumerate all profile cookies (`None`) so both host-only `linux.do` and dot-prefixed
+            // `.linux.do` variants across any path are cleanly deleted before writing fresh host-only cookies.
+            with_cookie_manager_cookies(&wv, None, move |cm, items| {
+                for (meta, raw) in items {
+                    if meta.clean_domain().eq_ignore_ascii_case("linux.do")
+                        && target_names.contains(&meta.name)
+                    {
+                        unsafe {
+                            let _ = cm.DeleteCookie(&raw);
+                        }
+                    }
                 }
-                Ok(json!({}))
+                for (name, val) in target_pairs {
+                    let persistent = name == "_t";
+                    unsafe {
+                        if let Err(err) = add_host_only_forum_cookie_win32(cm, &name, &val, persistent) {
+                            log::warn!("[win_webview_bridge] setCookies failed for {name}: {err}");
+                            return Err(err);
+                        }
+                    }
+                }
+                Ok(Vec::new())
             })
-            .await
-            .map_err(|e| format!("写入 Cookie 线程异常: {e}"))?
+            .await?;
+            Ok(json!({}))
         }
         "sweepAuthCookies" => {
             let wv = ensure_bridge_window(&app)?;
@@ -695,98 +881,120 @@ pub async fn native_call(
                 .unwrap_or("")
                 .to_string();
 
-            tokio::task::spawn_blocking(move || {
-                let forum_url: Url = "https://linux.do/".parse().unwrap();
-                let existing = wv.cookies_for_url(forum_url).unwrap_or_default();
-
-                if mode == "clear" {
-                    for c in existing {
-                        if matches!(c.name(), "_t" | "_forum_session" | "authentication_data" | "_rt") {
-                            let _ = wv.delete_cookie(c);
+            if mode == "clear" {
+                with_cookie_manager_cookies(&wv, None, move |cm, items| {
+                    for (meta, raw) in items {
+                        if is_forum_host(Some(meta.clean_domain()))
+                            && matches!(
+                                meta.name.as_str(),
+                                "_t" | "_forum_session" | "authentication_data" | "_rt"
+                            )
+                        {
+                            unsafe {
+                                let _ = cm.DeleteCookie(&raw);
+                            }
                         }
                     }
-                    return Ok(json!({ "cleared": true }));
-                }
+                    Ok(Vec::new())
+                })
+                .await?;
+                return Ok(json!({ "cleared": true }));
+            }
 
-                // Strictly deduplicate Discourse `_t` / `_forum_session` when needed; never touch `cf_clearance`!
-                let mut t_variants = Vec::new();
-                let mut fs_variants = Vec::new();
-                for c in existing {
-                    if c.name() == "_t" && !c.value().is_empty() {
-                        t_variants.push(c);
-                    } else if c.name() == "_forum_session" && !c.value().is_empty() {
-                        fs_variants.push(c);
+            // Strictly deduplicate Discourse `_t` / `_forum_session` when needed (including dot-prefixed `.linux.do`
+            // and any non-root paths); never touch `cf_clearance`!
+            let swept_marker = with_cookie_manager_cookies(
+                &wv,
+                None,
+                move |cm, items| {
+                    let mut t_variants = Vec::new();
+                    let mut fs_variants = Vec::new();
+                    for (meta, raw) in items {
+                        if !meta.clean_domain().eq_ignore_ascii_case("linux.do") {
+                            continue;
+                        }
+                        if meta.name == "_t" && !meta.value.is_empty() {
+                            t_variants.push((meta, raw));
+                        } else if meta.name == "_forum_session" && !meta.value.is_empty() {
+                            fs_variants.push((meta, raw));
+                        }
                     }
-                }
 
-                let t_needs = t_variants.len() > 1
-                    || t_variants
-                        .first()
-                        .and_then(|c| c.domain())
-                        .map(|d| d.starts_with('.'))
-                        .unwrap_or(false);
-                let fs_needs = fs_variants.len() > 1
-                    || fs_variants
-                        .first()
-                        .and_then(|c| c.domain())
-                        .map(|d| d.starts_with('.'))
-                        .unwrap_or(false);
+                    let t_needs =
+                        t_variants.len() > 1 || t_variants.iter().any(|(m, _)| !m.host_only());
+                    let fs_needs =
+                        fs_variants.len() > 1 || fs_variants.iter().any(|(m, _)| !m.host_only());
 
-                if !t_needs && !fs_needs {
-                    return Ok(json!({ "swept": false }));
-                }
-
-                let winner_t = if t_needs {
-                    t_variants
-                        .iter()
-                        .find(|c| !preferred_t.is_empty() && c.value() == preferred_t)
-                        .or_else(|| {
-                            t_variants
-                                .iter()
-                                .rev()
-                                .find(|c| !c.domain().unwrap_or("").starts_with('.'))
-                        })
-                        .or_else(|| t_variants.last())
-                        .map(|c| c.value().to_string())
-                } else {
-                    None
-                };
-
-                let winner_fs = if fs_needs {
-                    fs_variants
-                        .iter()
-                        .rev()
-                        .find(|c| !c.domain().unwrap_or("").starts_with('.'))
-                        .or_else(|| fs_variants.last())
-                        .map(|c| c.value().to_string())
-                } else {
-                    None
-                };
-
-                if t_needs {
-                    for c in t_variants {
-                        let _ = wv.delete_cookie(c);
+                    if !t_needs && !fs_needs {
+                        return Ok(Vec::new());
                     }
-                }
-                if fs_needs {
-                    for c in fs_variants {
-                        let _ = wv.delete_cookie(c);
+
+                    let winner_t = if t_needs {
+                        t_variants
+                            .iter()
+                            .find(|(m, _)| !preferred_t.is_empty() && m.value == preferred_t)
+                            .or_else(|| t_variants.iter().rev().find(|(m, _)| m.host_only()))
+                            .or_else(|| t_variants.last())
+                            .map(|(m, _)| m.value.clone())
+                    } else {
+                        None
+                    };
+
+                    let winner_fs = if fs_needs {
+                        fs_variants
+                            .iter()
+                            .rev()
+                            .find(|(m, _)| m.host_only())
+                            .or_else(|| fs_variants.last())
+                            .map(|(m, _)| m.value.clone())
+                    } else {
+                        None
+                    };
+
+                    if t_needs {
+                        for (_, raw) in t_variants {
+                            unsafe {
+                                let _ = cm.DeleteCookie(&raw);
+                            }
+                        }
                     }
-                }
-                if let Some(wt) = winner_t {
-                    let _ = wv.set_cookie(build_host_only_forum_cookie("_t".to_string(), wt, true));
-                }
-                if let Some(wfs) = winner_fs {
-                    let _ = wv.set_cookie(build_host_only_forum_cookie(
-                        "_forum_session".to_string(),
-                        wfs,
-                        false,
-                    ));
-                }
-                Ok(json!({ "swept": true }))
-            })
-            .await
-            .map_err(|e| format!("清理 Cookie 线程异常: {e}"))?
+                    if fs_needs {
+                        for (_, raw) in fs_variants {
+                            unsafe {
+                                let _ = cm.DeleteCookie(&raw);
+                            }
+                        }
+                    }
+                    if let Some(wt) = winner_t {
+                        unsafe {
+                            if let Err(err) = add_host_only_forum_cookie_win32(cm, "_t", &wt, true) {
+                                log::warn!("[win_webview_bridge] sweepAuthCookies failed restoring _t: {err}");
+                                return Err(err);
+                            }
+                        }
+                    }
+                    if let Some(wfs) = winner_fs {
+                        unsafe {
+                            if let Err(err) =
+                                add_host_only_forum_cookie_win32(cm, "_forum_session", &wfs, false)
+                            {
+                                log::warn!(
+                                    "[win_webview_bridge] sweepAuthCookies failed restoring _forum_session: {err}"
+                                );
+                                return Err(err);
+                            }
+                        }
+                    }
+                    Ok(vec![WinForumCookie {
+                        name: "swept".to_string(),
+                        value: "1".to_string(),
+                        domain: "linux.do".to_string(),
+                        path: "/".to_string(),
+                    }])
+                },
+            )
+            .await?;
+            Ok(json!({ "swept": !swept_marker.is_empty() }))
         }
         "clearCookies" | "deleteCookie" => {
             let wv = ensure_bridge_window(&app)?;
@@ -797,19 +1005,22 @@ pub async fn native_call(
                 .unwrap_or("")
                 .to_string();
 
-            tokio::task::spawn_blocking(move || {
-                let forum_url: Url = "https://linux.do/".parse().unwrap();
-                if let Ok(existing) = wv.cookies_for_url(forum_url) {
-                    for c in existing {
-                        if is_clear_all || c.name() == target_name {
-                            let _ = wv.delete_cookie(c);
+            // Enumerate all profile cookies (`None`) and filter by `is_forum_host` so dot-prefixed
+            // `.linux.do`, `.connect.linux.do`, `connect.linux.do`, and non-root paths are all deleted cleanly.
+            with_cookie_manager_cookies(&wv, None, move |cm, items| {
+                for (meta, raw) in items {
+                    if is_forum_host(Some(meta.clean_domain()))
+                        && (is_clear_all || meta.name == target_name)
+                    {
+                        unsafe {
+                            let _ = cm.DeleteCookie(&raw);
                         }
                     }
                 }
-                Ok(json!({}))
+                Ok(Vec::new())
             })
-            .await
-            .map_err(|e| format!("删除 Cookie 线程异常: {e}"))?
+            .await?;
+            Ok(json!({}))
         }
         "setVerifyMask" => {
             // Never inject overlay DOM nodes into Cloudflare `/challenge` documents on Windows WebView2:

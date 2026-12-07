@@ -314,7 +314,9 @@ internal fun DebugDiagnosticsSheet(
                             .clickable {
                                 val report = LinDoDiagnosticLogger.buildExportReport(selectedTab.category)
                                 val fileName = LinDoDiagnosticLogger.defaultExportFileName()
-                                val handled = LinDoDiagnosticLogger.requestExport(fileName, report)
+                                val handled = LinDoDiagnosticLogger.requestExport(fileName, report) { _, msg ->
+                                    statusBanner = msg
+                                }
                                 if (handled) {
                                     statusBanner = LinDoMessagesCopy.EXPORT_DIALOG_OPENED.format(fileName)
                                 } else {

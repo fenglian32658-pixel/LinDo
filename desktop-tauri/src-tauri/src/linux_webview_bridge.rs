@@ -564,12 +564,23 @@ struct LinuxForumCookie {
 
 impl LinuxForumCookie {
     fn clean_domain(&self) -> &str {
-        self.domain.strip_prefix('.').unwrap_or(&self.domain)
+        self.domain
+            .strip_prefix('.')
+            .unwrap_or(&self.domain)
+            .trim_end_matches('.')
     }
 
     fn host_only(&self) -> bool {
         !self.domain.starts_with('.')
     }
+}
+
+fn is_connect_cookie_domain(domain: &str) -> bool {
+    domain
+        .strip_prefix('.')
+        .unwrap_or(domain)
+        .trim_end_matches('.')
+        .eq_ignore_ascii_case("connect.linux.do")
 }
 
 fn soup_to_linux_cookie(mut sc: soup::Cookie) -> LinuxForumCookie {
@@ -627,7 +638,10 @@ fn linux_to_soup_cookie(ck: &LinuxForumCookie) -> soup::Cookie {
     sc
 }
 
-async fn read_forum_cookies_async(wv: &WebviewWindow) -> Result<Vec<LinuxForumCookie>, String> {
+async fn read_cookies_for_uri_async(
+    wv: &WebviewWindow,
+    uri: &'static str,
+) -> Result<Vec<LinuxForumCookie>, String> {
     let (tx, rx) = oneshot::channel::<Result<Vec<LinuxForumCookie>, String>>();
     wv.with_webview(move |platform_wv| {
         use webkit2gtk::{CookieManagerExt, WebViewExt, WebsiteDataManagerExt};
@@ -636,17 +650,12 @@ async fn read_forum_cookies_async(wv: &WebviewWindow) -> Result<Vec<LinuxForumCo
             .website_data_manager()
             .and_then(|dm| dm.cookie_manager())
         else {
-            let _ = tx.send(Ok(Vec::new()));
+            let _ = tx.send(Err("获取 WebKitGTK CookieManager 失败".to_string()));
             return;
         };
-        cm.cookies("https://linux.do/", None::<&gio::Cancellable>, move |res| {
+        cm.cookies(uri, None::<&gio::Cancellable>, move |res| {
             let mapped = res
-                .map(|list| {
-                    list.into_iter()
-                        .map(soup_to_linux_cookie)
-                        .filter(|c| is_forum_host(Some(c.clean_domain())))
-                        .collect::<Vec<_>>()
-                })
+                .map(|list| list.into_iter().map(soup_to_linux_cookie).collect::<Vec<_>>())
                 .map_err(|e| format!("读取 WebKitGTK Cookie 失败: {e}"));
             let _ = tx.send(mapped);
         });
@@ -659,6 +668,41 @@ async fn read_forum_cookies_async(wv: &WebviewWindow) -> Result<Vec<LinuxForumCo
         .map_err(|_| "WebKitGTK Cookie 通道已关闭".to_string())?
 }
 
+async fn read_forum_cookies_async(wv: &WebviewWindow) -> Result<Vec<LinuxForumCookie>, String> {
+    Ok(read_cookies_for_uri_async(wv, "https://linux.do/")
+        .await?
+        .into_iter()
+        .filter(|c| is_forum_host(Some(c.clean_domain())))
+        .collect())
+}
+
+pub(crate) async fn clear_connect_cookies_native(wv: &WebviewWindow) -> Result<(), String> {
+    // Query libsoup directly via `CookieManagerExt::cookies` (never `wry`'s `cookie::Cookie`,
+    // which strips leading dots and fails to delete `.connect.linux.do` domain cookies).
+    // Only delete cookies whose domain is `connect.linux.do` or `.connect.linux.do`,
+    // leaving `.linux.do` / `linux.do` cookies untouched.
+    let mut seen = std::collections::HashSet::new();
+    let mut to_delete = Vec::new();
+    for uri in [
+        "https://connect.linux.do/",
+        "https://connect.linux.do/oauth2/authorize",
+        "https://connect.linux.do/login",
+        "https://connect.linux.do/session",
+    ] {
+        let list = read_cookies_for_uri_async(wv, uri).await?;
+        for c in list {
+            if is_connect_cookie_domain(&c.domain)
+                && seen.insert((c.name.clone(), c.domain.clone(), c.path.clone()))
+            {
+                to_delete.push(c);
+            }
+        }
+    }
+    delete_forum_cookies_best_effort(wv, "clearConnectCookies", to_delete)
+        .await
+        .map_err(|e| format!("清理 Connect 会话失败: {e}"))
+}
+
 async fn set_forum_cookie_async(wv: &WebviewWindow, ck: LinuxForumCookie) -> Result<(), String> {
     let (tx, rx) = oneshot::channel::<Result<(), String>>();
     wv.with_webview(move |platform_wv| {
@@ -668,7 +712,7 @@ async fn set_forum_cookie_async(wv: &WebviewWindow, ck: LinuxForumCookie) -> Res
             .website_data_manager()
             .and_then(|dm| dm.cookie_manager())
         else {
-            let _ = tx.send(Ok(()));
+            let _ = tx.send(Err("获取 WebKitGTK CookieManager 失败".to_string()));
             return;
         };
         let mut sc = linux_to_soup_cookie(&ck);
@@ -677,8 +721,10 @@ async fn set_forum_cookie_async(wv: &WebviewWindow, ck: LinuxForumCookie) -> Res
         });
     })
     .map_err(|e| format!("调度写入 Cookie 失败: {e}"))?;
-    let _ = tokio::time::timeout(Duration::from_secs(4), rx).await;
-    Ok(())
+    tokio::time::timeout(Duration::from_secs(4), rx)
+        .await
+        .map_err(|_| "写入 WebKitGTK Cookie 超时".to_string())?
+        .map_err(|_| "写入 WebKitGTK Cookie 通道已关闭".to_string())?
 }
 
 async fn delete_forum_cookie_async(wv: &WebviewWindow, ck: LinuxForumCookie) -> Result<(), String> {
@@ -690,7 +736,7 @@ async fn delete_forum_cookie_async(wv: &WebviewWindow, ck: LinuxForumCookie) -> 
             .website_data_manager()
             .and_then(|dm| dm.cookie_manager())
         else {
-            let _ = tx.send(Ok(()));
+            let _ = tx.send(Err("获取 WebKitGTK CookieManager 失败".to_string()));
             return;
         };
         let mut sc = linux_to_soup_cookie(&ck);
@@ -699,8 +745,32 @@ async fn delete_forum_cookie_async(wv: &WebviewWindow, ck: LinuxForumCookie) -> 
         });
     })
     .map_err(|e| format!("调度删除 Cookie 失败: {e}"))?;
-    let _ = tokio::time::timeout(Duration::from_secs(4), rx).await;
-    Ok(())
+    tokio::time::timeout(Duration::from_secs(4), rx)
+        .await
+        .map_err(|_| "删除 WebKitGTK Cookie 超时".to_string())?
+        .map_err(|_| "删除 WebKitGTK Cookie 通道已关闭".to_string())?
+}
+
+async fn delete_forum_cookies_best_effort(
+    wv: &WebviewWindow,
+    op_label: &str,
+    cookies: Vec<LinuxForumCookie>,
+) -> Result<(), String> {
+    let mut first_err: Option<String> = None;
+    for c in cookies {
+        let name = c.name.clone();
+        if let Err(err) = delete_forum_cookie_async(wv, c).await {
+            log::warn!("[linux_webview_bridge] {op_label} failed deleting {name}: {err}");
+            if first_err.is_none() {
+                first_err = Some(err);
+            }
+        }
+    }
+    if let Some(err) = first_err {
+        Err(err)
+    } else {
+        Ok(())
+    }
 }
 
 #[allow(deprecated)]
@@ -941,10 +1011,14 @@ pub async fn native_call(
             Ok(json!({}))
         }
         "resetAccountBrowser" => {
-            crate::bridge::reset_account_browser(
-                app.get_webview_window(BROWSER_WINDOW_LABEL),
-                ensure_bridge_window(&app)?,
-            ).await
+            if let Some(browser) = app.get_webview_window(BROWSER_WINDOW_LABEL) {
+                browser
+                    .destroy()
+                    .map_err(|e| format!("关闭旧账号网页失败: {e}"))?;
+            }
+            let store = ensure_bridge_window(&app)?;
+            clear_connect_cookies_native(&store).await?;
+            Ok(json!({}))
         }
         "openBrowser" => {
             let raw_url = params.get("url").and_then(|v| v.as_str()).unwrap_or("");
@@ -1171,43 +1245,39 @@ pub async fn native_call(
                 .cloned()
                 .unwrap_or_default();
 
-            let target_names: std::collections::HashSet<String> = incoming
+            let target_pairs: Vec<(String, String)> = incoming
                 .iter()
                 .filter_map(|i| {
                     let name = i.get("name")?.as_str()?;
-                    if !matches!(name, "_t" | "_forum_session") {
+                    let val = i.get("value")?.as_str()?;
+                    if val.is_empty() || !matches!(name, "_t" | "_forum_session") {
                         None
                     } else {
-                        Some(name.to_string())
+                        Some((name.to_string(), val.to_string()))
                     }
                 })
                 .collect();
 
+            let target_names: std::collections::HashSet<String> =
+                target_pairs.iter().map(|(n, _)| n.clone()).collect();
             if target_names.is_empty() {
                 return Ok(json!({}));
             }
 
-            if let Ok(existing) = read_forum_cookies_async(&wv).await {
-                for c in existing {
-                    if target_names.contains(&c.name) {
-                        let _ = delete_forum_cookie_async(&wv, c).await;
-                    }
-                }
-            }
+            let to_delete: Vec<LinuxForumCookie> = read_forum_cookies_async(&wv)
+                .await?
+                .into_iter()
+                .filter(|c| target_names.contains(&c.name))
+                .collect();
+            delete_forum_cookies_best_effort(&wv, "setCookies", to_delete).await?;
 
-            for item in incoming {
-                let Some(name) = item.get("name").and_then(|v| v.as_str()) else {
-                    continue;
-                };
-                let Some(val) = item.get("value").and_then(|v| v.as_str()) else {
-                    continue;
-                };
-                if val.is_empty() || !matches!(name, "_t" | "_forum_session") {
-                    continue;
-                }
+            for (name, val) in target_pairs {
                 let persistent = name == "_t";
-                let ck = build_host_only_forum_cookie(name.to_string(), val.to_string(), persistent);
-                let _ = set_forum_cookie_async(&wv, ck).await;
+                let ck = build_host_only_forum_cookie(name.clone(), val, persistent);
+                if let Err(err) = set_forum_cookie_async(&wv, ck).await {
+                    log::warn!("[linux_webview_bridge] setCookies failed for {name}: {err}");
+                    return Err(err);
+                }
             }
             Ok(json!({}))
         }
@@ -1227,14 +1297,19 @@ pub async fn native_call(
                 .unwrap_or("")
                 .to_string();
 
-            let existing = read_forum_cookies_async(&wv).await.unwrap_or_default();
+            let existing = read_forum_cookies_async(&wv).await?;
 
             if mode == "clear" {
-                for c in existing {
-                    if matches!(c.name.as_str(), "_t" | "_forum_session" | "authentication_data" | "_rt") {
-                        let _ = delete_forum_cookie_async(&wv, c).await;
-                    }
-                }
+                let to_delete: Vec<LinuxForumCookie> = existing
+                    .into_iter()
+                    .filter(|c| {
+                        matches!(
+                            c.name.as_str(),
+                            "_t" | "_forum_session" | "authentication_data" | "_rt"
+                        )
+                    })
+                    .collect();
+                delete_forum_cookies_best_effort(&wv, "sweepAuthCookies(clear)", to_delete).await?;
                 return Ok(json!({ "cleared": true }));
             }
 
@@ -1282,28 +1357,40 @@ pub async fn native_call(
                 None
             };
 
+            let mut to_delete = Vec::new();
             if t_needs {
-                for c in t_variants {
-                    let _ = delete_forum_cookie_async(&wv, c).await;
-                }
+                to_delete.extend(t_variants);
             }
             if fs_needs {
-                for c in fs_variants {
-                    let _ = delete_forum_cookie_async(&wv, c).await;
+                to_delete.extend(fs_variants);
+            }
+            let delete_res =
+                delete_forum_cookies_best_effort(&wv, "sweepAuthCookies(dedupe)", to_delete).await;
+            if let Some(wt) = winner_t {
+                if let Err(err) = set_forum_cookie_async(
+                    &wv,
+                    build_host_only_forum_cookie("_t".to_string(), wt, true),
+                )
+                .await
+                {
+                    log::warn!("[linux_webview_bridge] sweepAuthCookies failed restoring _t: {err}");
+                    return Err(err);
                 }
             }
-            if let Some(wt) = winner_t {
-                let _ =
-                    set_forum_cookie_async(&wv, build_host_only_forum_cookie("_t".to_string(), wt, true))
-                        .await;
-            }
             if let Some(wfs) = winner_fs {
-                let _ = set_forum_cookie_async(
+                if let Err(err) = set_forum_cookie_async(
                     &wv,
                     build_host_only_forum_cookie("_forum_session".to_string(), wfs, false),
                 )
-                .await;
+                .await
+                {
+                    log::warn!(
+                        "[linux_webview_bridge] sweepAuthCookies failed restoring _forum_session: {err}"
+                    );
+                    return Err(err);
+                }
             }
+            delete_res?;
             Ok(json!({ "swept": true }))
         }
         "clearCookies" | "deleteCookie" => {
@@ -1315,13 +1402,12 @@ pub async fn native_call(
                 .unwrap_or("")
                 .to_string();
 
-            if let Ok(existing) = read_forum_cookies_async(&wv).await {
-                for c in existing {
-                    if is_clear_all || c.name == target_name {
-                        let _ = delete_forum_cookie_async(&wv, c).await;
-                    }
-                }
-            }
+            let to_delete: Vec<LinuxForumCookie> = read_forum_cookies_async(&wv)
+                .await?
+                .into_iter()
+                .filter(|c| is_clear_all || c.name == target_name)
+                .collect();
+            delete_forum_cookies_best_effort(&wv, method, to_delete).await?;
             Ok(json!({}))
         }
         "setVerifyMask" => Ok(json!({})),
@@ -1358,6 +1444,19 @@ mod tests {
 
         let mut rebuilt_host = linux_to_soup_cookie(&parsed_host);
         assert_eq!(rebuilt_host.domain().as_deref(), Some("linux.do"));
+
+        // Connect cookies must preserve leading dots (`.connect.linux.do`) and never match `.linux.do`.
+        let sc_connect_dom = soup::Cookie::new("_connect_session", "sess1", ".connect.linux.do", "/", 3600);
+        let parsed_connect_dom = soup_to_linux_cookie(sc_connect_dom);
+        assert_eq!(parsed_connect_dom.domain, ".connect.linux.do");
+        assert!(is_connect_cookie_domain(&parsed_connect_dom.domain));
+        let mut rebuilt_connect_dom = linux_to_soup_cookie(&parsed_connect_dom);
+        assert_eq!(rebuilt_connect_dom.domain().as_deref(), Some(".connect.linux.do"));
+
+        assert!(is_connect_cookie_domain("connect.linux.do"));
+        assert!(is_connect_cookie_domain(".connect.linux.do"));
+        assert!(!is_connect_cookie_domain(".linux.do"));
+        assert!(!is_connect_cookie_domain("linux.do"));
     }
 
     #[test]

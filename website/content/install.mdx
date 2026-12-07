@@ -38,6 +38,10 @@ import { Steps, Callout } from "nextra/components";
 
 支持 Windows 10 / 11（64 位）。普通用户推荐下载 **安装程序（`-setup.exe`）** 按向导完成安装；企业或批量部署环境也可选择 **MSI 安装包（`.msi`）**。
 
+<Callout type="warning">
+  正式包由公开的 GitHub Actions 自动构建且暂未购买商业代码签名证书。若首次运行安装程序时 Windows Defender SmartScreen 弹出“Windows 已保护你的电脑”，请点击**更多信息 → 仍要运行**；安装前也可对照 `SHA256SUMS.txt` 校验文件哈希。
+</Callout>
+
 
 ## Linux
 

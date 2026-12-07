@@ -6,12 +6,22 @@
     });
     try {
         const me = await get('/session/current.json', 'application/json');
-        if (me.redirected || me.headers.get('cf-mitigated') ||
-            !(me.headers.get('content-type') || '').includes('application/json')) return false;
-        const body = await me.json();
-        if (!body || typeof body !== 'object' || Array.isArray(body)) return false;
-        const rejected = me.status === 401 || me.status === 404;
-        const guest = me.status === 200 && body.current_user === null;
+        if (me.redirected || me.headers.get('cf-mitigated')) return false;
+        const rawText = (await me.text()).trim();
+        const ct = (me.headers.get('content-type') || '').toLowerCase();
+        let rejected = false;
+        let guest = false;
+        if (me.status === 404 && rawText === '') {
+            // Discourse SessionController.current returns an empty HTTP 404 body for guests.
+            rejected = true;
+        } else if (ct.includes('application/json') && rawText.startsWith('{')) {
+            const body = JSON.parse(rawText);
+            if (!body || typeof body !== 'object' || Array.isArray(body)) return false;
+            const errType = typeof body.error_type === 'string' ? body.error_type.toLowerCase() : '';
+            rejected = me.status === 401 || me.status === 404 ||
+                (me.status === 403 && (errType === 'invalid_access' || errType === 'not_logged_in'));
+            guest = me.status === 200 && body.current_user === null;
+        }
         if (!rejected && !guest) return false;
         const home = await get('/', 'text/html');
         if (home.status !== 200 || home.redirected || home.headers.get('cf-mitigated') ||

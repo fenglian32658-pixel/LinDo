@@ -2,7 +2,21 @@ import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
 import { App } from "../App";
-import { clearTopicDetailCache, publishReply, publishTopic, siteRequest } from "../lib/api";
+import {
+  GlobalSearchModal,
+  ProfileSettingsView,
+  PublicUserCardModal,
+  SiteBadgesModal,
+} from "../components/SecondaryScreens";
+import {
+  clearTopicDetailCache,
+  markSingleNotificationRead,
+  publishReply,
+  publishTopic,
+  resetNotificationReadState,
+  siteRequest,
+} from "../lib/api";
+import { discourseMessageBus } from "../lib/messageBus";
 import { initialVerificationStatus, verificationStatus } from "../lib/verificationStatus";
 
 const { listeners, invoke } = vi.hoisted(() => ({
@@ -319,6 +333,533 @@ it("narrow window returns from a message topic back to Messages without resettin
     await act(async () => root.unmount());
     node.remove();
     clearTopicDetailCache();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("recovers DiscoverView hot topics and ProfileSettingsView sub-sheets after verification and drains pending reads", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("IntersectionObserver", class { observe() {} unobserve() {} disconnect() {} });
+  clearTopicDetailCache();
+  resetNotificationReadState();
+
+  let topReads = 0;
+  let bookmarkReads = 0;
+  let markReadCalls = 0;
+  let verifyResolves = 0;
+
+  invoke.mockReset().mockImplementation(async (cmd: string, args) => {
+    if (cmd === "bootstrap_state") {
+      return { platform: "macos", isAuthorized: true, state: { currentUser: { id: 1, username: "reader" } } };
+    }
+    if (cmd === "site_verify") {
+      verifyResolves += 1;
+      // Match real Rust bridge.rs order: emit `lindo://verified` BEFORE returning `true`!
+      listeners.get("lindo://verified")?.({ payload: { refreshBlocked: true } });
+      await new Promise((r) => setTimeout(r, 5));
+      return true;
+    }
+    if (cmd === "site_request") {
+      const path = new URL(args.url).pathname;
+      if (path === "/notifications/mark-read.json") {
+        markReadCalls += 1;
+        return markReadCalls === 1
+          ? { status: 403, isChallenge: true, body: "" }
+          : { status: 200, body: '{"success":"OK"}' };
+      }
+      if (path === "/top.json") {
+        topReads += 1;
+        return topReads === 1
+          ? { status: 403, isChallenge: true, body: "" }
+          : { status: 200, body: JSON.stringify({ topic_list: { topics: [{ id: 88, title: "验证恢复后的热门榜", posts_count: 5, views: 99 }] } }) };
+      }
+      if (path.includes("/bookmarks.json")) {
+        bookmarkReads += 1;
+        return bookmarkReads === 1
+          ? { status: 403, isChallenge: true, body: "" }
+          : {
+              status: 200,
+              body: JSON.stringify({
+                user_bookmark_list: {
+                  bookmarks: [{ id: 1, topic_id: 301, title: "恢复后的书签条目", linked_post_number: 1 }],
+                },
+              }),
+            };
+      }
+      return { status: 200, body: "{}" };
+    }
+    return {};
+  });
+
+  // Queue a failed notification mark-read so handleTriggerVerify must drain it on completion.
+  await markSingleNotificationRead(707);
+  expect(markReadCalls).toBe(1);
+
+  const node = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(node);
+  const buttonContaining = (label: string) =>
+    [...node.querySelectorAll("button")].find((el) => el.textContent?.includes(label));
+
+  try {
+    await act(async () => root.render(React.createElement(App)));
+
+    // 1. DiscoverView shows 去验证 on 403 challenge and reloads after verification + drains mark-read
+    await act(async () => buttonContaining("发现")!.click());
+    expect(node.textContent).toContain("去验证");
+    await act(async () => {
+      buttonContaining("去验证")!.click();
+      await new Promise((r) => setTimeout(r, 25));
+    });
+    expect(verifyResolves).toBe(1);
+    expect(topReads).toBe(2);
+    expect(markReadCalls).toBe(2);
+    expect(node.textContent).toContain("验证恢复后的热门榜");
+
+    // 2. ProfileSettingsView bookmarks sub-sheet shows 去验证 on 403 challenge and recovers on verify
+    await act(async () => buttonContaining("我的")!.click());
+    expect(buttonContaining("站点安全验证")).toBeUndefined();
+    await act(async () => buttonContaining("收藏")!.click());
+    expect(node.textContent).toContain("去验证");
+    await act(async () => {
+      buttonContaining("去验证")!.click();
+      await new Promise((r) => setTimeout(r, 25));
+    });
+    expect(verifyResolves).toBe(2);
+    expect(bookmarkReads).toBe(2);
+    expect(node.textContent).toContain("恢复后的书签条目");
+  } finally {
+    await act(async () => root.unmount());
+    node.remove();
+    clearTopicDetailCache();
+    resetNotificationReadState();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("narrow window DISCOVER reader subscribes to MessageBus and handles Cmd+[ back shortcut", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("IntersectionObserver", class { observe() {} unobserve() {} disconnect() {} });
+  const originalInnerWidth = window.innerWidth;
+  Object.defineProperty(window, "innerWidth", { value: 720, configurable: true, writable: true });
+  clearTopicDetailCache();
+
+  const subscribeSpy = vi.spyOn(discourseMessageBus, "subscribe");
+
+  invoke.mockReset().mockImplementation(async (cmd: string, args) => {
+    if (cmd === "bootstrap_state") {
+      return { platform: "macos", isAuthorized: true, state: { currentUser: { id: 1, username: "reader" } } };
+    }
+    if (cmd === "site_request") {
+      const path = new URL(args.url).pathname;
+      if (path === "/top.json") {
+        return { status: 200, body: JSON.stringify({ topic_list: { topics: [{ id: 456, title: "发现页窄窗话题", posts_count: 1, views: 10 }] } }) };
+      }
+      if (path.startsWith("/t/456")) {
+        return {
+          status: 200,
+          body: JSON.stringify({
+            id: 456,
+            title: "发现页窄窗话题",
+            slug: "discover-narrow",
+            posts_count: 1,
+            post_stream: {
+              stream: [5001],
+              posts: [{ id: 5001, post_number: 1, username: "alice", cooked: "<p>窄窗正文内容</p>", created_at: "2026-12-06T00:00:00Z" }],
+            },
+          }),
+        };
+      }
+      return { status: 200, body: "{}" };
+    }
+    return {};
+  });
+
+  const node = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(node);
+  const buttonContaining = (label: string) =>
+    [...node.querySelectorAll("button")].find((el) => el.textContent?.includes(label));
+
+  try {
+    await act(async () => root.render(React.createElement(App)));
+    await act(async () => buttonContaining("发现")!.click());
+    expect(node.textContent).toContain("发现页窄窗话题");
+
+    // Open topic from Discover in narrow overlay
+    await act(async () => buttonContaining("发现页窄窗话题")!.click());
+    expect(node.textContent).toContain("窄窗正文内容");
+    expect(subscribeSpy).toHaveBeenCalledWith("/topic/456", expect.any(Function));
+
+    // Cmd+[ closes narrow reader overlay back to Discover
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "[", metaKey: true, bubbles: true }));
+    });
+    expect(node.textContent).not.toContain("窄窗正文内容");
+    expect(node.textContent).toContain("热门话题");
+  } finally {
+    subscribeSpy.mockRestore();
+    Object.defineProperty(window, "innerWidth", { value: originalInnerWidth, configurable: true, writable: true });
+    await act(async () => root.unmount());
+    node.remove();
+    clearTopicDetailCache();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("ProfileSettingsView keeps activityError and bookmarksError visible with verify/retry when list has <25 items and !hasMore", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  let activityCalls = 0;
+  let bookmarkCalls = 0;
+  const onTriggerVerify = vi.fn();
+
+  invoke.mockReset().mockImplementation(async (cmd: string, args) => {
+    if (cmd === "site_request") {
+      const url = new URL(args.url);
+      if (url.pathname === "/user_actions.json") {
+        activityCalls += 1;
+        // 1st call ("全部" filter): returns 2 items (< 25, so activityHasMore === false)
+        if (activityCalls === 1) {
+          return {
+            status: 200,
+            body: JSON.stringify({
+              user_actions: [
+                { topic_id: 101, post_number: 1, title: "已加载的动态条目", action_type: 4, created_at: "2026-12-06T00:00:00Z" },
+              ],
+            }),
+          };
+        }
+        // 2nd call (switching filter): hits 403 challenge while old list (<25 items) remains rendered
+        if (activityCalls === 2) {
+          return { status: 403, isChallenge: true, body: "" };
+        }
+        // 3rd call (after verification): recovers
+        return {
+          status: 200,
+          body: JSON.stringify({
+            user_actions: [
+              { topic_id: 202, post_number: 2, title: "筛选恢复后的新动态", action_type: 5, created_at: "2026-12-06T01:00:00Z" },
+            ],
+          }),
+        };
+      }
+      if (url.pathname.includes("/bookmarks.json")) {
+        bookmarkCalls += 1;
+        // 1st call: returns 1 item with hasMore=false
+        if (bookmarkCalls === 1) {
+          return {
+            status: 200,
+            body: JSON.stringify({
+              user_bookmark_list: {
+                bookmarks: [{ id: 1, topic_id: 301, title: "已有书签条目", linked_post_number: 1 }],
+              },
+            }),
+          };
+        }
+        // 2nd call (re-entering bookmarks): hits 403 challenge while previous item stays rendered and !bookmarksHasMore
+        return { status: 403, isChallenge: true, body: "" };
+      }
+      if (url.pathname.includes("/follow/following.json")) {
+        return {
+          status: 200,
+          body: JSON.stringify([{ username: "friend1", name: "已关注好友", avatar_template: "", trust_level: 2 }]),
+        };
+      }
+      if (url.pathname.includes("/follow/followers.json")) {
+        return { status: 403, isChallenge: true, body: "" };
+      }
+      if (url.pathname.includes("/user-badges/")) {
+        return {
+          status: 200,
+          body: JSON.stringify({
+            badges: [{ id: 10, name: "铜质初见徽章", description: "测试", badge_type_id: 3 }],
+            user_badges: [{ badge_id: 10 }],
+          }),
+        };
+      }
+      if (url.pathname === "/badges.json") {
+        return { status: 403, isChallenge: true, body: "" };
+      }
+      return { status: 200, body: "{}" };
+    }
+    return {};
+  });
+
+  const node = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(node);
+  const baseProps = {
+    isAuthorized: true,
+    isDark: true,
+    currentUser: {
+      userId: 1,
+      username: "reader",
+      displayName: "Reader",
+      avatarTemplate: "",
+      trustLevel: 2,
+    },
+    savedAccounts: [],
+    preferences: {} as any,
+    readFloors: {},
+    drafts: {},
+    knownTopics: [],
+    onUpdatePreferences: vi.fn(),
+    onToggleDark: vi.fn(),
+    onRequestLogin: vi.fn(),
+    onOpenAuthSheet: vi.fn(),
+    onOpenQrLoginSheet: vi.fn(),
+    onRequestGuestLogin: vi.fn(),
+    onOpenInAppUrl: vi.fn(),
+    onRequestLogout: vi.fn(),
+    onOpenTopicById: vi.fn(),
+    onResumeComposerDraft: vi.fn(),
+    onInspectUser: vi.fn(),
+    onHistoryCleared: vi.fn(),
+    onDraftsChanged: vi.fn(),
+    onProfileUpdated: vi.fn(),
+    cfAttentionNeeded: false,
+    verifyActive: false,
+    lastVerifiedAtMs: null as number | null,
+    onTriggerVerify,
+  };
+
+  const buttonContaining = (label: string) =>
+    [...node.querySelectorAll("button")].find((el) => el.textContent?.includes(label));
+
+  try {
+    await act(async () => root.render(React.createElement(ProfileSettingsView, baseProps)));
+
+    // Open 活动 -> loads 1 item (<25 -> !activityHasMore)
+    await act(async () => buttonContaining("活动")!.click());
+    expect(node.textContent).toContain("已加载的动态条目");
+
+    // Switch filter to 回复 -> fails with 403 while list still has 1 item & !activityHasMore
+    await act(async () => buttonContaining("回复")!.click());
+    expect(node.textContent).toContain("已加载的动态条目");
+    const verifyBtn = buttonContaining("去验证");
+    const retryBtn = buttonContaining("重试");
+    expect(verifyBtn).toBeDefined();
+    expect(retryBtn).toBeDefined();
+    await act(async () => verifyBtn!.click());
+    expect(onTriggerVerify).toHaveBeenCalledTimes(1);
+
+    // Verification completes -> auto-reloads activity filter
+    await act(async () =>
+      root.render(React.createElement(ProfileSettingsView, { ...baseProps, lastVerifiedAtMs: 1001 }))
+    );
+    expect(activityCalls).toBe(3);
+    expect(node.textContent).toContain("筛选恢复后的新动态");
+
+    // Close 活动 and open 收藏 -> loads 1 bookmark (!bookmarksHasMore), close and re-open -> fails with 403 while item stays rendered
+    const closeSubSheetBtn = () => node.querySelector<HTMLButtonElement>('button[aria-label="关闭"]');
+    await act(async () => closeSubSheetBtn()!.click());
+    await act(async () => buttonContaining("收藏")!.click());
+    expect(node.textContent).toContain("已有书签条目");
+    await act(async () => closeSubSheetBtn()!.click());
+    await act(async () => buttonContaining("收藏")!.click());
+    expect(node.textContent).toContain("已有书签条目");
+    expect(buttonContaining("去验证")).toBeDefined();
+    expect(buttonContaining("重试")).toBeDefined();
+
+    // Close 收藏 and open 关注 -> loads 1 following user, switch to 我的粉丝 -> fails with 403 and exposes verify/retry
+    await act(async () => closeSubSheetBtn()!.click());
+    await act(async () => buttonContaining("关注")!.click());
+    expect(node.textContent).toContain("已关注好友");
+    const followersTabBtn = [...node.querySelectorAll("button")].find(
+      (el) => el.textContent?.trim() === "我的粉丝"
+    );
+    expect(followersTabBtn).toBeDefined();
+    await act(async () => followersTabBtn!.click());
+    expect(buttonContaining("去验证")).toBeDefined();
+    expect(buttonContaining("重试")).toBeDefined();
+
+    // Close 关注 and open 徽章 -> loads 1 bronze badge, filter by 金质 (filteredBadges.length === 0),
+    // switch to 全站徽章 -> fails with 403 -> badgesError banner with verify/retry must STILL render!
+    await act(async () => closeSubSheetBtn()!.click());
+    await act(async () => buttonContaining("徽章")!.click());
+    expect(node.textContent).toContain("铜质初见徽章");
+    const goldTierBtn = [...node.querySelectorAll("button")].find(
+      (el) => el.textContent?.trim() === "金"
+    );
+    expect(goldTierBtn).toBeDefined();
+    await act(async () => goldTierBtn!.click());
+    expect(node.textContent).toContain("暂无匹配的徽章数据");
+    const siteBadgesTabBtn = [...node.querySelectorAll("button")].find(
+      (el) => el.textContent?.trim() === "全站徽章"
+    );
+    expect(siteBadgesTabBtn).toBeDefined();
+    await act(async () => siteBadgesTabBtn!.click());
+    expect(buttonContaining("去验证")).toBeDefined();
+    expect(buttonContaining("重试")).toBeDefined();
+  } finally {
+    await act(async () => root.unmount());
+    node.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("GlobalSearchModal, PublicUserCardModal, and SiteBadgesModal offer verify/retry actions and auto-recover on lastVerifiedAtMs", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  let searchCalls = 0;
+  let profileCalls = 0;
+  let badgesCalls = 0;
+  const onTriggerVerify = vi.fn();
+
+  invoke.mockReset().mockImplementation(async (cmd: string, args) => {
+    if (cmd === "site_request") {
+      const url = new URL(args.url);
+      if (url.pathname === "/search.json") {
+        searchCalls += 1;
+        return searchCalls === 1
+          ? { status: 403, isChallenge: true, body: "" }
+          : {
+              status: 200,
+              body: JSON.stringify({
+                posts: [{ id: 1, topic_id: 901, post_number: 1, username: "bob", blurb: "搜索命中摘要", created_at: "2026-12-06T00:00:00Z" }],
+                topics: [{ id: 901, title: "搜索恢复后的话题", posts_count: 3, like_count: 2 }],
+              }),
+            };
+      }
+      if (url.pathname === "/u/targetuser.json" || url.pathname === "/u/targetuser/card.json") {
+        if (url.pathname === "/u/targetuser.json") {
+          profileCalls += 1;
+        }
+        return profileCalls === 1
+          ? { status: 403, isChallenge: true, body: "" }
+          : {
+              status: 200,
+              body: JSON.stringify({
+                user: { id: 42, username: "targetuser", name: "恢复后的用户", trust_level: 3, avatar_template: "" },
+              }),
+            };
+      }
+      if (url.pathname === "/u/targetuser/summary.json") {
+        return { status: 200, body: JSON.stringify({ user_summary: {} }) };
+      }
+      if (url.pathname === "/badges.json") {
+        badgesCalls += 1;
+        return badgesCalls === 1
+          ? { status: 403, isChallenge: true, body: "" }
+          : {
+              status: 200,
+              body: JSON.stringify({
+                badges: [{ id: 7, name: "恢复后的徽章", description: "站点验证恢复测试", badge_type_id: 1 }],
+              }),
+            };
+      }
+      return { status: 200, body: "{}" };
+    }
+    return {};
+  });
+
+  const node = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(node);
+  const buttonContaining = (label: string) =>
+    [...node.querySelectorAll("button")].find((el) => el.textContent?.includes(label));
+
+  try {
+    // 1. SiteBadgesModal: shows 去验证 + 重试 on 403 and recovers when lastVerifiedAtMs advances
+    await act(async () =>
+      root.render(
+        React.createElement(SiteBadgesModal, {
+          lastVerifiedAtMs: null,
+          onTriggerVerify,
+          onInspectBadge: vi.fn(),
+          onClose: vi.fn(),
+        })
+      )
+    );
+    expect(buttonContaining("去验证")).toBeDefined();
+    expect(buttonContaining("重试")).toBeDefined();
+    await act(async () => buttonContaining("去验证")!.click());
+    expect(onTriggerVerify).toHaveBeenCalledTimes(1);
+    await act(async () =>
+      root.render(
+        React.createElement(SiteBadgesModal, {
+          lastVerifiedAtMs: 2001,
+          onTriggerVerify,
+          onInspectBadge: vi.fn(),
+          onClose: vi.fn(),
+        })
+      )
+    );
+    expect(badgesCalls).toBe(2);
+    expect(node.textContent).toContain("恢复后的徽章");
+
+    // 2. PublicUserCardModal: shows 去验证 + 重试 on 403 and recovers when lastVerifiedAtMs advances
+    await act(async () =>
+      root.render(
+        React.createElement(PublicUserCardModal, {
+          username: "targetuser",
+          isAuthorized: true,
+          currentUsername: "reader",
+          lastVerifiedAtMs: 2001,
+          onTriggerVerify,
+          onStartPm: vi.fn(),
+          onOpenTopic: vi.fn(),
+          onClose: vi.fn(),
+        })
+      )
+    );
+    expect(buttonContaining("去验证")).toBeDefined();
+    expect(buttonContaining("重试")).toBeDefined();
+    await act(async () => buttonContaining("去验证")!.click());
+    expect(onTriggerVerify).toHaveBeenCalledTimes(2);
+    await act(async () =>
+      root.render(
+        React.createElement(PublicUserCardModal, {
+          username: "targetuser",
+          isAuthorized: true,
+          currentUsername: "reader",
+          lastVerifiedAtMs: 2002,
+          onTriggerVerify,
+          onStartPm: vi.fn(),
+          onOpenTopic: vi.fn(),
+          onClose: vi.fn(),
+        })
+      )
+    );
+    expect(profileCalls).toBe(2);
+    expect(node.textContent).toContain("恢复后的用户");
+
+    // 3. GlobalSearchModal: shows 去验证 + 重试 on 403 and recovers when lastVerifiedAtMs advances
+    await act(async () =>
+      root.render(
+        React.createElement(GlobalSearchModal, {
+          categories: [],
+          lastVerifiedAtMs: 2002,
+          onTriggerVerify,
+          onSelectHit: vi.fn(),
+          onClose: vi.fn(),
+        })
+      )
+    );
+    // Click hot search keyword "Claude" (triggers immediate search with 0ms delay)
+    await act(async () => buttonContaining("Claude")!.click());
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(searchCalls).toBe(1);
+    expect(buttonContaining("去验证")).toBeDefined();
+    expect(buttonContaining("重试")).toBeDefined();
+    await act(async () => buttonContaining("去验证")!.click());
+    expect(onTriggerVerify).toHaveBeenCalledTimes(3);
+    await act(async () =>
+      root.render(
+        React.createElement(GlobalSearchModal, {
+          categories: [],
+          lastVerifiedAtMs: 2003,
+          onTriggerVerify,
+          onSelectHit: vi.fn(),
+          onClose: vi.fn(),
+        })
+      )
+    );
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(searchCalls).toBe(2);
+    expect(node.textContent).toContain("搜索恢复后的话题");
+  } finally {
+    await act(async () => root.unmount());
+    node.remove();
     vi.unstubAllGlobals();
   }
 });

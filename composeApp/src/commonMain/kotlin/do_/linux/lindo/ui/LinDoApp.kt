@@ -2056,6 +2056,8 @@ internal fun LinDoApp(
     }
     var primaryLoginRunning by remember { mutableStateOf(false) }
     var showGlobalSearchSheet by remember { mutableStateOf(false) }
+    var savedGlobalSearchState by remember { mutableStateOf<GlobalSearchSessionState?>(null) }
+    var returnToGlobalSearchAfterInspect by remember { mutableStateOf(false) }
     var showCreateTopicSheet by remember { mutableStateOf(false) }
     var showNotificationsSheet by remember { mutableStateOf(false) }
     var showActivitiesSheet by remember { mutableStateOf(false) }
@@ -2342,8 +2344,16 @@ internal fun LinDoApp(
         }
     }
 
+    fun openFreshGlobalSearch() {
+        savedGlobalSearchState = null
+        returnToGlobalSearchAfterInspect = false
+        showGlobalSearchSheet = true
+    }
+
     fun dismissCoveringSheets() {
         showGlobalSearchSheet = false
+        savedGlobalSearchState = null
+        returnToGlobalSearchAfterInspect = false
         showNotificationsSheet = false
         showActivitiesSheet = false
         showBookmarksSheet = false
@@ -2737,6 +2747,7 @@ internal fun LinDoApp(
         topic: TopicSummary,
         targetPostNumber: Int? = null,
         isManualRetry: Boolean = false,
+        bypassCache: Boolean = false,
         bypassComposerGuard: Boolean = false,
         returnSheet: MobileDetailReturnSheet? = null
     ) {
@@ -2753,6 +2764,7 @@ internal fun LinDoApp(
         }
         if (
             !isManualRetry &&
+            !bypassCache &&
             targetPostNumber == null &&
             isWideLayout &&
             currentTab == MainTab.HOME &&
@@ -2770,6 +2782,7 @@ internal fun LinDoApp(
                     topic = topic,
                     targetPostNumber = targetPostNumber,
                     isManualRetry = isManualRetry,
+                    bypassCache = bypassCache,
                     bypassComposerGuard = true,
                     returnSheet = returnSheet
                 )
@@ -2789,7 +2802,7 @@ internal fun LinDoApp(
             mobileDetailReturnSheet = null
         }
         val nowOpenMs = System.currentTimeMillis()
-        if (!isManualRetry && !hadDetailError && targetPostNumber == null) {
+        if (!isManualRetry && !bypassCache && !hadDetailError && targetPostNumber == null) {
             val cachedEntry = topicDetailUiCache[topic.id]
             if (cachedEntry != null &&
                 nowOpenMs - cachedEntry.first <= 90_000L &&
@@ -2812,7 +2825,7 @@ internal fun LinDoApp(
                 return
             }
         }
-        val keepReader = isManualRetry && activeTopicSummary?.id == topic.id && activeTopicDetail?.posts?.isNotEmpty() == true
+        val keepReader = isManualRetry && (isWideLayout || wasMobileShowingDetail) && activeTopicSummary?.id == topic.id && activeTopicDetail?.posts?.isNotEmpty() == true
         if (!keepReader) {
             targetFloorJumpNonce++
             activeTopicDetail = null
@@ -3309,6 +3322,8 @@ internal fun LinDoApp(
                 resetSessionUiState()
                 topics = emptyList()
                 discoverHotTopics = emptyList()
+                savedGlobalSearchState = null
+                returnToGlobalSearchAfterInspect = false
                 activeTopicDetail = null
                 activeTopicSummary = null
                 activeTargetPostNumber = null
@@ -3331,7 +3346,8 @@ internal fun LinDoApp(
             loadTopics(currentSort, selectedCategoryId, selectedTag, currentTopPeriod)
             syncUserProfile(background = true, force = true)
             if (!switchedUser) {
-                activeTopicSummary?.let { openTopic(it, activeTargetPostNumber) }
+                topicDetailUiCache.clear()
+                activeTopicSummary?.let { openTopic(it, activeTargetPostNumber, bypassCache = true) }
             }
         } else if (!nowAuth && wasAuthorized) {
             val expiredUser = UserApiKeyAuthManager.expiredSessionUsername
@@ -3354,6 +3370,8 @@ internal fun LinDoApp(
             } else {
                 topics = emptyList()
                 discoverHotTopics = emptyList()
+                savedGlobalSearchState = null
+                returnToGlobalSearchAfterInspect = false
                 activeTopicDetail = null
                 activeTopicSummary = null
                 activeTargetPostNumber = null
@@ -3620,7 +3638,7 @@ internal fun LinDoApp(
                 originalPoster = TopicUser(id = 0, username = "linuxdo")
             )
         }
-        openTopic(existing, targetPostNumber, returnSheet = returnSheet)
+        openTopic(existing, targetPostNumber, bypassCache = forceRefresh, returnSheet = returnSheet)
     }
 
     fun selectCategoryWithGuestGuard(cid: Int?, navigateToHome: Boolean = false) {
@@ -4015,6 +4033,10 @@ internal fun LinDoApp(
                 }
                 inspectedUsername != null -> {
                     inspectedUsername = null
+                    if (returnToGlobalSearchAfterInspect) {
+                        returnToGlobalSearchAfterInspect = false
+                        showGlobalSearchSheet = true
+                    }
                     true
                 }
                 pendingEditDraft != null -> {
@@ -4027,6 +4049,7 @@ internal fun LinDoApp(
                 }
                 showGlobalSearchSheet -> {
                     showGlobalSearchSheet = false
+                    savedGlobalSearchState = null
                     true
                 }
                 showCreateTopicSheet -> {
@@ -4632,7 +4655,7 @@ internal fun LinDoApp(
                                                             unreadNotificationCount = effectiveUnreadCount,
                                                             onRequestLogin = ::showLoginOptions,
                                                             onSearchChange = { searchQuery = it },
-                                                            onOpenGlobalSearch = { showGlobalSearchSheet = true },
+                                                            onOpenGlobalSearch = ::openFreshGlobalSearch,
                                                             onOpenCreateTopic = {
                                                                 if (isAuthorized) {
                                                                     pendingNewTopicDraft = null
@@ -4763,7 +4786,7 @@ internal fun LinDoApp(
                                             currentTab = MainTab.HOME
                                             openTopic(topic)
                                         },
-                                        onOpenGlobalSearch = { showGlobalSearchSheet = true },
+                                        onOpenGlobalSearch = ::openFreshGlobalSearch,
                                         onOpenWebUrl = { openSmartUrl(it) }
                                     )
                                 }
@@ -4963,7 +4986,7 @@ internal fun LinDoApp(
                                                 unreadNotificationCount = effectiveUnreadCount,
                                                 onRequestLogin = ::showLoginOptions,
                                                 onSearchChange = { searchQuery = it },
-                                                onOpenGlobalSearch = { showGlobalSearchSheet = true },
+                                                onOpenGlobalSearch = ::openFreshGlobalSearch,
                                                 onOpenCreateTopic = {
                                                     if (isAuthorized) {
                                                         pendingNewTopicDraft = null
@@ -5014,7 +5037,7 @@ internal fun LinDoApp(
                                                 onSelectTopic = { topic ->
                                                     openTopic(topic)
                                                 },
-                                                onOpenGlobalSearch = { showGlobalSearchSheet = true },
+                                                onOpenGlobalSearch = ::openFreshGlobalSearch,
                                                 onOpenWebUrl = { openSmartUrl(it) }
                                             )
                                         }
@@ -5171,17 +5194,25 @@ internal fun LinDoApp(
                 if (showGlobalSearchSheet) {
                     GlobalSearchModalSheet(
                         initialQuery = searchQuery,
-                        onDismiss = { showGlobalSearchSheet = false },
+                        savedState = savedGlobalSearchState,
+                        onSaveState = { savedGlobalSearchState = it },
+                        onDismiss = {
+                            showGlobalSearchSheet = false
+                            savedGlobalSearchState = null
+                        },
                         onSelectResult = { tid, title, postNum ->
                             showGlobalSearchSheet = false
                             openTopicById(tid, title, postNum, returnSheet = MobileDetailReturnSheet.GlobalSearch)
                         },
                         onInspectUser = { uname ->
                             showGlobalSearchSheet = false
+                            returnToGlobalSearchAfterInspect = true
                             inspectedUsername = uname
                         },
                         onSelectTag = { tag ->
                             showGlobalSearchSheet = false
+                            savedGlobalSearchState = null
+                            returnToGlobalSearchAfterInspect = false
                             selectTagExternally(tag)
                         }
                     )
@@ -5543,10 +5574,17 @@ internal fun LinDoApp(
                     PublicUserCardSheet(
                         username = uname,
                         currentUsername = fullUserProfile?.username ?: currentUser?.username.orEmpty(),
-                        onDismiss = { inspectedUsername = null },
+                        onDismiss = {
+                            inspectedUsername = null
+                            if (returnToGlobalSearchAfterInspect) {
+                                returnToGlobalSearchAfterInspect = false
+                                showGlobalSearchSheet = true
+                            }
+                        },
                         onSendPrivateMessage = { targetUser ->
                             if (isAuthorized) {
                                 inspectedUsername = null
+                                returnToGlobalSearchAfterInspect = false
                                 pmInitialDraft = null
                                 pmInitialRecipient = targetUser
                                 showPrivateMessagesSheet = true
@@ -5559,6 +5597,7 @@ internal fun LinDoApp(
                         },
                         onSelectTopicId = { tid, title, postNum ->
                             inspectedUsername = null
+                            returnToGlobalSearchAfterInspect = false
                             openTopicById(tid, title, postNum, returnSheet = MobileDetailReturnSheet.UserProfile(uname))
                         },
                         onInspectBadge = { badge ->
@@ -5566,6 +5605,7 @@ internal fun LinDoApp(
                         },
                         onOpenUserBadges = { targetUser ->
                             inspectedUsername = null
+                            returnToGlobalSearchAfterInspect = false
                             badgesCenterUsername = targetUser
                             showBadgesCenterSheet = true
                         },
@@ -5771,13 +5811,17 @@ internal fun LinDoApp(
                                     if (completingLogin && UserApiKeyAuthManager.isAuthorized()) {
                                         windowOtp?.let(LinuxDoRepository::completeQrLogin)
                                         windowOtp = null
-                                        currentTab = MainTab.HOME
-                                        LinDoDiagnosticLogger.info(DiagnosticCategory.AUTH, "WebLogin", "已关闭登录页并返回首页")
-                                        mobileShowingDetail = false
-                                        mobileDetailReturnSheet = null
-                                        activeTopicSummary = null
-                                        activeTopicDetail = null
-                                        activeTargetPostNumber = null
+                                        if (wasAlreadyAuth || activeTopicSummary == null) {
+                                            currentTab = MainTab.HOME
+                                            LinDoDiagnosticLogger.info(DiagnosticCategory.AUTH, "WebLogin", "已关闭登录页并返回首页")
+                                            mobileShowingDetail = false
+                                            mobileDetailReturnSheet = null
+                                            activeTopicSummary = null
+                                            activeTopicDetail = null
+                                            activeTargetPostNumber = null
+                                        } else {
+                                            LinDoDiagnosticLogger.info(DiagnosticCategory.AUTH, "WebLogin", "已关闭登录页并保留当前阅读话题")
+                                        }
                                     }
                                     if (UserApiKeyAuthManager.isAuthorized()) {
                                         showAuthSheet = false
@@ -9382,6 +9426,7 @@ internal fun CommunityTopicReaderPane(
     var fetchingJumpWindow by remember(summary.id) { mutableStateOf(false) }
     var navigationError by remember(summary.id) { mutableStateOf<String?>(null) }
     var filterError by remember(summary.id) { mutableStateOf<String?>(null) }
+    var failedFilterTargetMode by remember(summary.id) { mutableStateOf<TopicRepliesFilterMode?>(null) }
     var pendingReturnFloor by remember(summary.id) { mutableStateOf<Int?>(null) }
     var replyReturnFloor by remember(summary.id) { mutableStateOf<Int?>(null) }
     var highlightedFloor by remember(summary.id) { mutableStateOf<Int?>(null) }
@@ -9869,6 +9914,7 @@ internal fun CommunityTopicReaderPane(
         val prevMode = filterMode
         filterMode = targetMode
         filterError = null
+        failedFilterTargetMode = null
 
         // Instant 0ms restore when switching back to 全部 if cached snapshot exists
         val cached = cachedAllDetail
@@ -9902,6 +9948,7 @@ internal fun CommunityTopicReaderPane(
                 val error = filtered.loadError
                 if (error == null) {
                     navigationError = null
+                    failedFilterTargetMode = null
                     pendingJumpFloor = null
                     pendingReturnFloor = null
                     replyReturnFloor = null
@@ -9917,12 +9964,14 @@ internal fun CommunityTopicReaderPane(
                 } else {
                     filterMode = prevMode
                     filterError = error
+                    failedFilterTargetMode = targetMode
                 }
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
             } catch (err: Throwable) {
                 filterMode = prevMode
                 filterError = err.message?.takeIf { it.isNotBlank() } ?: LinDoCommonCopy.LOAD_FAILED.text
+                failedFilterTargetMode = targetMode
             } finally {
                 changingReaderFilter = false
             }
@@ -9933,6 +9982,10 @@ internal fun CommunityTopicReaderPane(
         switchReaderFilterMode(
             if (filterMode == TopicRepliesFilterMode.ONLY_OP) TopicRepliesFilterMode.ALL else TopicRepliesFilterMode.ONLY_OP
         )
+    }
+
+    fun retryFailedReaderFilter() {
+        switchReaderFilterMode(resolveRetryFilterMode(filterMode, failedFilterTargetMode))
     }
 
     LaunchedEffect(netRestoreVer, siteVerifyVer) {
@@ -9970,9 +10023,10 @@ internal fun CommunityTopicReaderPane(
             }
             if (filterError != null && (activeVerify || isTransientRecoverableLoadError(filterError))) {
                 if (!changingReaderFilter && !fetchingJumpWindow && !isLoadingMorePosts) {
-                    toggleOnlyOpMode()
+                    retryFailedReaderFilter()
                 } else {
                     filterError = null
+                    failedFilterTargetMode = null
                 }
             }
         }
@@ -10583,10 +10637,10 @@ internal fun CommunityTopicReaderPane(
         filterError?.let { message ->
             if (inFloatingGlass) {
                 Box(Modifier.fillMaxWidth().floatingGlass(palette, shape = stripGlassShape).clip(stripGlassShape)) {
-                    LinDoLoadFailure(message, ::toggleOnlyOpMode)
+                    LinDoLoadFailure(message, ::retryFailedReaderFilter)
                 }
             } else {
-                LinDoLoadFailure(message, ::toggleOnlyOpMode)
+                LinDoLoadFailure(message, ::retryFailedReaderFilter)
             }
         }
     }
@@ -19814,6 +19868,34 @@ private fun WorkbenchToolChip(
     }
 }
 
+internal fun resolveRetryFilterMode(
+    currentMode: TopicRepliesFilterMode,
+    failedTarget: TopicRepliesFilterMode?
+): TopicRepliesFilterMode =
+    failedTarget ?: if (currentMode == TopicRepliesFilterMode.ONLY_OP) TopicRepliesFilterMode.ALL else TopicRepliesFilterMode.ONLY_OP
+
+internal data class GlobalSearchSessionState(
+    val query: String,
+    val committedQuery: String,
+    val submittedQuery: String,
+    val sortOrder: SearchSortOrder,
+    val advInTitle: Boolean,
+    val advSolved: Boolean,
+    val advRecentDays: Int,
+    val showAdvancedPanel: Boolean,
+    val advCategorySlug: String,
+    val advTag: String,
+    val advAuthor: String,
+    val results: List<CommunitySearchResult>,
+    val userHits: List<CommunitySearchUserHit>,
+    val tagHits: List<CommunitySearchTagHit>,
+    val currentPage: Int,
+    val hasMoreResults: Boolean,
+    val firstVisibleItemIndex: Int,
+    val firstVisibleItemScrollOffset: Int,
+    val effectiveQuery: String
+)
+
 /**
  * 官方功能 3：全站实时搜索抽屉（联动 `/search/query.json` + `/search.json` + 自动防抖与热门搜索词）
  */
@@ -19825,7 +19907,9 @@ internal fun GlobalSearchModalSheet(
     onSelectResult: (Int, String, Int?) -> Unit,
     initialResults: List<CommunitySearchResult> = emptyList(),
     onInspectUser: ((String) -> Unit)? = null,
-    onSelectTag: ((String) -> Unit)? = null
+    onSelectTag: ((String) -> Unit)? = null,
+    savedState: GlobalSearchSessionState? = null,
+    onSaveState: ((GlobalSearchSessionState) -> Unit)? = null
 ) {
     val palette = LocalPalette.current
     val keyboardController = LocalSoftwareKeyboardController.current
@@ -19835,32 +19919,44 @@ internal fun GlobalSearchModalSheet(
     val siteVerifyVer = LocalSiteVerificationRestoreVersion.current
     var lastHandledSiteVerifyVer by remember { mutableIntStateOf(siteVerifyVer) }
 
-    var query by remember { mutableStateOf(initialQuery) }
-    var committedQuery by remember { mutableStateOf(initialQuery) }
-    var sortOrder by remember { mutableStateOf(SearchSortOrder.RELEVANCE) }
-    var advInTitle by remember { mutableStateOf(false) }
-    var advSolved by remember { mutableStateOf(false) }
-    var advRecentDays by remember { mutableIntStateOf(0) } // 0=不限, 7=近7天, 30=近30天, 365=近一年
-    var showAdvancedPanel by remember { mutableStateOf(false) }
-    var advCategorySlug by remember { mutableStateOf("") }
-    var advTag by remember { mutableStateOf("") }
-    var advAuthor by remember { mutableStateOf("") }
-    var results by remember { mutableStateOf(initialResults) }
-    var userHits by remember { mutableStateOf<List<CommunitySearchUserHit>>(emptyList()) }
-    var tagHits by remember { mutableStateOf<List<CommunitySearchTagHit>>(emptyList()) }
+    var query by remember { mutableStateOf(savedState?.query ?: initialQuery) }
+    var committedQuery by remember { mutableStateOf(savedState?.committedQuery ?: initialQuery) }
+    var sortOrder by remember { mutableStateOf(savedState?.sortOrder ?: SearchSortOrder.RELEVANCE) }
+    var advInTitle by remember { mutableStateOf(savedState?.advInTitle ?: false) }
+    var advSolved by remember { mutableStateOf(savedState?.advSolved ?: false) }
+    var advRecentDays by remember { mutableIntStateOf(savedState?.advRecentDays ?: 0) } // 0=不限, 7=近7天, 30=近30天, 365=近一年
+    var showAdvancedPanel by remember { mutableStateOf(savedState?.showAdvancedPanel ?: false) }
+    var advCategorySlug by remember { mutableStateOf(savedState?.advCategorySlug ?: "") }
+    var advTag by remember { mutableStateOf(savedState?.advTag ?: "") }
+    var advAuthor by remember { mutableStateOf(savedState?.advAuthor ?: "") }
+    var results by remember { mutableStateOf(savedState?.results ?: initialResults) }
+    var userHits by remember { mutableStateOf(savedState?.userHits ?: emptyList()) }
+    var tagHits by remember { mutableStateOf(savedState?.tagHits ?: emptyList()) }
     var loadError by remember { mutableStateOf<String?>(null) }
     var reloadToken by remember { mutableIntStateOf(0) }
     var manualRecoveryRequested by remember { mutableStateOf(false) }
     var isSearching by remember { mutableStateOf(false) }
-    var currentPage by remember { mutableIntStateOf(1) }
-    var hasMoreResults by remember { mutableStateOf(false) }
+    var currentPage by remember { mutableIntStateOf(savedState?.currentPage ?: 1) }
+    var hasMoreResults by remember { mutableStateOf(savedState?.hasMoreResults ?: false) }
     var isLoadingMore by remember { mutableStateOf(false) }
     var loadMoreError by remember { mutableStateOf(false) }
     var loadMoreJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    var skipInitialRestoredFetch by remember {
+        mutableStateOf(
+            savedState != null && (
+                savedState.results.isNotEmpty() ||
+                    savedState.userHits.isNotEmpty() ||
+                    savedState.tagHits.isNotEmpty()
+                )
+        )
+    }
     val searchScope = rememberCoroutineScope()
-    val listState = rememberLazyListState()
+    val listState = rememberLazyListState(
+        initialFirstVisibleItemIndex = savedState?.firstVisibleItemIndex ?: 0,
+        initialFirstVisibleItemScrollOffset = savedState?.firstVisibleItemScrollOffset ?: 0
+    )
 
-    var submittedQuery by remember { mutableStateOf(initialQuery.trim()) }
+    var submittedQuery by remember { mutableStateOf(savedState?.submittedQuery ?: initialQuery.trim()) }
     fun effectiveSubmittedSearchQuery(rawBase: String = submittedQuery): String {
         val afterDate = if (advRecentDays > 0) {
             java.time.LocalDate.now().minusDays(advRecentDays.toLong()).toString()
@@ -19878,10 +19974,33 @@ internal fun GlobalSearchModalSheet(
         )
     }
 
+    fun snapshotSessionState(): GlobalSearchSessionState = GlobalSearchSessionState(
+        query = query,
+        committedQuery = committedQuery,
+        submittedQuery = submittedQuery,
+        sortOrder = sortOrder,
+        advInTitle = advInTitle,
+        advSolved = advSolved,
+        advRecentDays = advRecentDays,
+        showAdvancedPanel = showAdvancedPanel,
+        advCategorySlug = advCategorySlug,
+        advTag = advTag,
+        advAuthor = advAuthor,
+        results = results,
+        userHits = userHits,
+        tagHits = tagHits,
+        currentPage = currentPage,
+        hasMoreResults = hasMoreResults,
+        firstVisibleItemIndex = listState.firstVisibleItemIndex,
+        firstVisibleItemScrollOffset = listState.firstVisibleItemScrollOffset,
+        effectiveQuery = effectiveSubmittedSearchQuery(submittedQuery)
+    )
+
     fun performSearch(targetQuery: String = query, isManualRetry: Boolean = false) {
         keyboardController?.hide()
         loadMoreJob?.cancel()
         isLoadingMore = false
+        skipInitialRestoredFetch = false
         committedQuery = targetQuery
         submittedQuery = targetQuery.trim()
         loadMoreError = false
@@ -19892,8 +20011,8 @@ internal fun GlobalSearchModalSheet(
     }
 
     fun loadMoreSearchResults() {
-        val q = submittedQuery.trim()
-        if (q.isBlank() || isSearching || isLoadingMore || !hasMoreResults) return
+        val effectiveQ = effectiveSubmittedSearchQuery(submittedQuery)
+        if (effectiveQ.isBlank() || isSearching || isLoadingMore || !hasMoreResults) return
         val retryingAfterError = loadMoreError
         val nextPage = currentPage + 1
         isLoadingMore = true
@@ -19903,7 +20022,7 @@ internal fun GlobalSearchModalSheet(
                 if (retryingAfterError) {
                     LinuxDoRepository.prepareForManualRecovery()
                 }
-                val pageResult = LinuxDoRepository.searchCommunityPage(effectiveSubmittedSearchQuery(q), sortOrder.wireOrder, page = nextPage)
+                val pageResult = LinuxDoRepository.searchCommunityPage(effectiveQ, sortOrder.wireOrder, page = nextPage)
                 val nextItems = pageResult.items
                 if (nextItems.isEmpty()) {
                     hasMoreResults = false
@@ -19932,14 +20051,20 @@ internal fun GlobalSearchModalSheet(
     LaunchedEffect(committedQuery) {
         val trimmed = committedQuery.trim()
         if (trimmed.isBlank()) {
-            loadMoreJob?.cancel()
-            submittedQuery = ""
-            results = emptyList()
-            loadError = null
-            isSearching = false
-            currentPage = 1
-            hasMoreResults = false
-            isLoadingMore = false
+            if (effectiveSubmittedSearchQuery("").isBlank()) {
+                loadMoreJob?.cancel()
+                submittedQuery = ""
+                results = emptyList()
+                userHits = emptyList()
+                tagHits = emptyList()
+                loadError = null
+                isSearching = false
+                currentPage = 1
+                hasMoreResults = false
+                isLoadingMore = false
+            } else {
+                submittedQuery = ""
+            }
             return@LaunchedEffect
         }
         if (trimmed != submittedQuery) {
@@ -19954,14 +20079,30 @@ internal fun GlobalSearchModalSheet(
         loadMoreError = false
         val effectiveQuery = effectiveSubmittedSearchQuery(submittedQuery)
         if (effectiveQuery.isBlank()) {
+            skipInitialRestoredFetch = false
             manualRecoveryRequested = false
+            results = emptyList()
             userHits = emptyList()
             tagHits = emptyList()
+            loadError = null
+            hasMoreResults = false
             return@LaunchedEffect
         }
+        if (
+            skipInitialRestoredFetch &&
+            reloadToken == 0 &&
+            savedState != null &&
+            effectiveQuery == savedState.effectiveQuery &&
+            sortOrder == savedState.sortOrder
+        ) {
+            skipInitialRestoredFetch = false
+            manualRecoveryRequested = false
+            return@LaunchedEffect
+        }
+        skipInitialRestoredFetch = false
         val hasExtraFilter = advInTitle || advSolved || advRecentDays != 0 ||
             advCategorySlug.isNotBlank() || advTag.isNotBlank() || advAuthor.isNotBlank()
-        if (initialResults.isNotEmpty() && reloadToken == 0 && sortOrder == SearchSortOrder.RELEVANCE && !hasExtraFilter && submittedQuery == initialQuery.trim()) {
+        if (savedState == null && initialResults.isNotEmpty() && reloadToken == 0 && sortOrder == SearchSortOrder.RELEVANCE && !hasExtraFilter && submittedQuery == initialQuery.trim()) {
             manualRecoveryRequested = false
             return@LaunchedEffect
         }
@@ -19998,7 +20139,7 @@ internal fun GlobalSearchModalSheet(
         if (activeVerify || passiveRestore) {
             lastHandledSiteVerifyVer = siteVerifyVer
             lastHandledNetRestoreVer = netRestoreVer
-            if (submittedQuery.isNotBlank() && !isSearching && loadError != null && (activeVerify || isTransientRecoverableLoadError(loadError))) {
+            if (effectiveSubmittedSearchQuery(submittedQuery).isNotBlank() && !isSearching && loadError != null && (activeVerify || isTransientRecoverableLoadError(loadError))) {
                 manualRecoveryRequested = true
                 reloadToken++
             } else if (loadMoreError && !isSearching && !isLoadingMore) {
@@ -20022,7 +20163,7 @@ internal fun GlobalSearchModalSheet(
     }
 
     LaunchedEffect(Unit) {
-        if (initialQuery.isBlank()) {
+        if (savedState == null && initialQuery.isBlank()) {
             delay(120L)
             runCatching { focusRequester.requestFocus() }
         }
@@ -20120,12 +20261,18 @@ internal fun GlobalSearchModalSheet(
                                 query = ""
                                 committedQuery = ""
                                 searchFieldValue = TextFieldValue("")
-                                submittedQuery = ""
-                                results = emptyList()
-                                loadError = null
-                                currentPage = 1
-                                hasMoreResults = false
-                                isLoadingMore = false
+                                if (effectiveSubmittedSearchQuery("").isBlank()) {
+                                    submittedQuery = ""
+                                    results = emptyList()
+                                    userHits = emptyList()
+                                    tagHits = emptyList()
+                                    loadError = null
+                                    currentPage = 1
+                                    hasMoreResults = false
+                                    isLoadingMore = false
+                                } else {
+                                    submittedQuery = ""
+                                }
                                 focusRequester.requestFocus()
                             }) {
                                 Icon(
@@ -20138,8 +20285,9 @@ internal fun GlobalSearchModalSheet(
                         }
                     }
 
+                    val canSubmitSearch = effectiveSubmittedSearchQuery(query).isNotBlank()
                     TextButton(
-                        enabled = query.isNotBlank(),
+                        enabled = canSubmitSearch,
                         onClick = { performSearch() },
                         contentPadding = PaddingValues(horizontal = 8.dp)
                     ) {
@@ -20147,7 +20295,7 @@ internal fun GlobalSearchModalSheet(
                             text = LinDoCommonCopy.SEARCH.text,
                             fontSize = 14.sp,
                             fontWeight = FontWeight.SemiBold,
-                            color = if (query.isNotBlank()) palette.activeChipText else palette.inkTertiary
+                            color = if (canSubmitSearch) palette.activeChipText else palette.inkTertiary
                         )
                     }
                 }
@@ -20337,6 +20485,7 @@ internal fun GlobalSearchModalSheet(
                                             .background(palette.subtleSurface)
                                             .clickable {
                                                 if (onInspectUser != null) {
+                                                    onSaveState?.invoke(snapshotSessionState())
                                                     onInspectUser(u.username)
                                                 } else {
                                                     query = "@${u.username}"
@@ -20384,7 +20533,7 @@ internal fun GlobalSearchModalSheet(
                     }
                 }
             }
-            if (query.isBlank() && results.isEmpty() && !isSearching) {
+            if (effectiveSubmittedSearchQuery(query).isBlank() && results.isEmpty() && !isSearching && loadError == null) {
                 item {
                     val hotKeywordRows = remember {
                         listOf(
@@ -20502,7 +20651,10 @@ internal fun GlobalSearchModalSheet(
                         modifier = Modifier
                             .fillMaxWidth()
                             .background(palette.cardSurface)
-                            .clickable { onSelectResult(item.topicId, item.title, item.postNumber) }
+                            .clickable {
+                                onSaveState?.invoke(snapshotSessionState())
+                                onSelectResult(item.topicId, item.title, item.postNumber)
+                            }
                             .padding(horizontal = 16.dp, vertical = 13.dp)
                     ) {
                         Row(

@@ -278,5 +278,15 @@ class SessionRetentionRegressionTest {
         assertEquals(listOf("https://linux.do/session/current.json", "https://linux.do/session/current.json", "https://linux.do/"), requests)
         assertFalse(UserApiKeyAuthManager.isAuthorized())
         assertTrue(SavedAccounts.accounts.single().needsLogin)
+
+        // 3. Stale browser cookie sync after logout (allowAuthCookies = false) must NEVER resurrect `_t`
+        //    or re-authorize the logged-out session, while still allowing `cf_clearance` updates.
+        CookieSentinel.syncFromAuthoritativeBrowserCookieString(
+            "_t=stale_resurrected_token; _forum_session=stale_sess; cf_clearance=cf_guest_ok",
+            allowAuthCookies = false
+        )
+        assertFalse(UserApiKeyAuthManager.isAuthorized(), "Logged-out cookie sync must never resurrect _t session")
+        assertNull(CookieSentinel.resolveWinningCookies(targetHost = "linux.do")["_t"])
+        assertEquals("cf_guest_ok", CookieSentinel.resolveWinningCookies(targetHost = "linux.do")["cf_clearance"]?.value)
     }
 }
