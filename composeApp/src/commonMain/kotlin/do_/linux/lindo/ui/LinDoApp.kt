@@ -14898,18 +14898,18 @@ internal fun CommunityMessagesScreen(
         internalCategoryFilter = target
         onSelectCategoryFilter?.invoke(target)
     }
-    val initialCachedNotifications = remember {
+    val initialCachedNotifPage = remember {
         if (isAuthorized) {
-            LinuxDoRepository.getCachedRecentNotifications(
+            LinuxDoRepository.getCachedRecentNotificationsPage(
                 username.takeIf { it.isNotBlank() } ?: UserApiKeyAuthManager.currentUser?.username
             )
         } else {
-            emptyList()
+            LinuxDoRepository.NotificationFeedPage(emptyList(), null)
         }
     }
-    var notifications by remember { mutableStateOf(initialCachedNotifications) }
-    var notifOffset by remember { mutableIntStateOf(initialCachedNotifications.size) }
-    var hasMoreNotifications by remember { mutableStateOf(true) }
+    var notifications by remember { mutableStateOf(initialCachedNotifPage.items) }
+    var nextNotifPageUrl by remember { mutableStateOf(initialCachedNotifPage.nextPageUrl) }
+    var hasMoreNotifications by remember { mutableStateOf(initialCachedNotifPage.hasMore) }
     var isLoadingMoreNotifications by remember { mutableStateOf(false) }
     var loadMoreNotifJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
 
@@ -14947,7 +14947,8 @@ internal fun CommunityMessagesScreen(
     var filterAutoFetches by remember(categoryFilter, reloadToken) { mutableIntStateOf(0) }
 
     fun loadMoreNotifications(isManualRetry: Boolean = false) {
-        if (isLoading || isLoadingMoreNotifications || !hasMoreNotifications || !isAuthorized) return
+        val cursorUrl = nextNotifPageUrl
+        if (isLoading || isLoadingMoreNotifications || !hasMoreNotifications || cursorUrl.isNullOrBlank() || !isAuthorized) return
         val retryingAfterError = isManualRetry || loadMoreNotifError
         isLoadingMoreNotifications = true
         loadMoreNotifError = false
@@ -14956,12 +14957,13 @@ internal fun CommunityMessagesScreen(
                 if (retryingAfterError) {
                     LinuxDoRepository.prepareForManualRecovery()
                 }
-                val nextBatch = LinuxDoRepository.fetchUserNotifications(offset = notifOffset)
-                val merged = (notifications + nextBatch).distinctBy { it.id }
+                val nextPage = LinuxDoRepository.fetchUserNotificationsPage(nextPageUrl = cursorUrl)
+                val merged = (notifications + nextPage.items).distinctBy { it.id }
                 val addedCount = merged.size - notifications.size
                 notifications = merged
-                notifOffset += nextBatch.size
-                hasMoreNotifications = nextBatch.size >= 55 && addedCount > 0
+                val resolvedNext = nextPage.nextPageUrl?.takeUnless { it == cursorUrl }
+                nextNotifPageUrl = resolvedNext
+                hasMoreNotifications = !resolvedNext.isNullOrBlank() && addedCount > 0
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
@@ -15016,8 +15018,8 @@ internal fun CommunityMessagesScreen(
         if (!isAuthorized) {
             manualRecoveryRequested = false
             notifications = emptyList()
-            notifOffset = 0
-            hasMoreNotifications = true
+            nextNotifPageUrl = null
+            hasMoreNotifications = false
             privateMessages = emptyList()
             pmPage = 0
             hasMorePm = true
@@ -15029,21 +15031,22 @@ internal fun CommunityMessagesScreen(
             lastLoadedMessagesUser.isNotBlank() &&
             !username.equals(lastLoadedMessagesUser, ignoreCase = true)
         ) {
-            val cachedForUser = LinuxDoRepository.getCachedRecentNotifications(username)
-            notifications = cachedForUser
-            notifOffset = cachedForUser.size
-            hasMoreNotifications = true
+            val cachedPage = LinuxDoRepository.getCachedRecentNotificationsPage(username)
+            notifications = cachedPage.items
+            nextNotifPageUrl = cachedPage.nextPageUrl
+            hasMoreNotifications = cachedPage.hasMore
             privateMessages = emptyList()
             pmPage = 0
             hasMorePm = true
             loadError = null
         } else if (notifications.isEmpty()) {
-            val cachedForUser = LinuxDoRepository.getCachedRecentNotifications(
+            val cachedPage = LinuxDoRepository.getCachedRecentNotificationsPage(
                 username.takeIf { it.isNotBlank() } ?: UserApiKeyAuthManager.currentUser?.username
             )
-            if (cachedForUser.isNotEmpty()) {
-                notifications = cachedForUser
-                notifOffset = cachedForUser.size
+            if (cachedPage.items.isNotEmpty()) {
+                notifications = cachedPage.items
+                nextNotifPageUrl = cachedPage.nextPageUrl
+                hasMoreNotifications = cachedPage.hasMore
             }
         }
         if (username.isNotBlank()) {
@@ -15059,13 +15062,13 @@ internal fun CommunityMessagesScreen(
                 LinuxDoRepository.prepareForManualRecovery()
             }
             if (subTab == MessagesSubTab.NOTIFICATIONS) {
-                val loaded = LinuxDoRepository.fetchUserNotifications(offset = 0)
-                notifications = loaded
-                notifOffset = loaded.size
-                hasMoreNotifications = loaded.size >= 55
+                val page = LinuxDoRepository.fetchUserNotificationsPage()
+                notifications = page.items
+                nextNotifPageUrl = page.nextPageUrl
+                hasMoreNotifications = page.hasMore
                 onUnreadCountSynced(
                     NotificationReadCoordinator.resolveAuthoritativeUnreadCount(
-                        pageZeroItems = loaded,
+                        pageZeroItems = page.items,
                         previousCachedCount = globalUnreadCount,
                         pageSizeLimit = 60
                     )
@@ -20808,10 +20811,10 @@ private fun UserNotificationsSheet(
     var showMarkAllConfirm by remember { mutableStateOf(false) }
     var markingAll by remember { mutableStateOf(false) }
     var markAllError by remember { mutableStateOf<String?>(null) }
-    val initialCachedNotifications = remember { LinuxDoRepository.getCachedRecentNotifications() }
-    var notifications by remember { mutableStateOf(initialCachedNotifications) }
-    var notifOffset by remember { mutableIntStateOf(initialCachedNotifications.size) }
-    var hasMore by remember { mutableStateOf(true) }
+    val initialCachedNotifPage = remember { LinuxDoRepository.getCachedRecentNotificationsPage() }
+    var notifications by remember { mutableStateOf(initialCachedNotifPage.items) }
+    var nextNotifPageUrl by remember { mutableStateOf(initialCachedNotifPage.nextPageUrl) }
+    var hasMore by remember { mutableStateOf(initialCachedNotifPage.hasMore) }
     var isLoadingMore by remember { mutableStateOf(false) }
     var loadMoreError by remember { mutableStateOf(false) }
     var loadMoreJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
@@ -20838,7 +20841,8 @@ private fun UserNotificationsSheet(
     }
 
     fun loadMore() {
-        if (isLoading || isLoadingMore || !hasMore) return
+        val cursorUrl = nextNotifPageUrl
+        if (isLoading || isLoadingMore || !hasMore || cursorUrl.isNullOrBlank()) return
         val retryingAfterError = loadMoreError
         isLoadingMore = true
         loadMoreError = false
@@ -20847,12 +20851,13 @@ private fun UserNotificationsSheet(
                 if (retryingAfterError) {
                     LinuxDoRepository.prepareForManualRecovery()
                 }
-                val nextBatch = LinuxDoRepository.fetchUserNotifications(offset = notifOffset)
-                val merged = (notifications + nextBatch).distinctBy { it.id }
+                val nextPage = LinuxDoRepository.fetchUserNotificationsPage(nextPageUrl = cursorUrl)
+                val merged = (notifications + nextPage.items).distinctBy { it.id }
                 val added = merged.size - notifications.size
                 notifications = merged
-                notifOffset += nextBatch.size
-                hasMore = nextBatch.size >= 55 && added > 0
+                val resolvedNext = nextPage.nextPageUrl?.takeUnless { it == cursorUrl }
+                nextNotifPageUrl = resolvedNext
+                hasMore = !resolvedNext.isNullOrBlank() && added > 0
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
@@ -20875,13 +20880,13 @@ private fun UserNotificationsSheet(
             if (shouldPrepareRecovery) {
                 LinuxDoRepository.prepareForManualRecovery()
             }
-            val loaded = LinuxDoRepository.fetchUserNotifications(offset = 0)
-            notifications = loaded
-            notifOffset = loaded.size
-            hasMore = loaded.size >= 55
+            val page = LinuxDoRepository.fetchUserNotificationsPage()
+            notifications = page.items
+            nextNotifPageUrl = page.nextPageUrl
+            hasMore = page.hasMore
             onUnreadCountSynced(
                 NotificationReadCoordinator.resolveAuthoritativeUnreadCount(
-                    pageZeroItems = loaded,
+                    pageZeroItems = page.items,
                     previousCachedCount = globalUnreadCount,
                     pageSizeLimit = 60
                 )

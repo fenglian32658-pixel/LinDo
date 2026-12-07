@@ -1771,7 +1771,7 @@ let lastTopicTrackVisitAtMs = 0;
 
 const SHORT_LIST_CACHE_TTL_MS = 12000;
 const shortFeedCache = new Map<string, { ts: number; data: { topics: TopicSummary[]; hasMore: boolean } }>();
-let shortNotifCache: { ts: number; items: NotificationItem[] } | null = null;
+let shortNotifCache: { ts: number; items: NotificationItem[]; nextPageUrl: string | null } | null = null;
 
 const MAX_TRACKED_NOTIF_IDS = 1000;
 const MAX_PENDING_MARK_READ_IDS = 500;
@@ -2869,23 +2869,67 @@ export async function reportTopicTimings(topicId: number, postNumbers: number[])
 const CONSOLIDATED_COUNT_RE =
   /^(\d+)\s*(?:个|条|位|次)?\s*(?:新)?(?:回复|消息|用户|人|发言|赞|replies|users|messages|notifications).*$/i;
 
-export async function fetchNotifications(offset = 0, forceRefresh = false): Promise<NotificationItem[]> {
-  const cleanOffset = Math.max(0, offset);
+export interface NotificationPageResult {
+  items: NotificationItem[];
+  nextPageUrl: string | null;
+}
+
+export function normalizeNotificationsLoadMoreUrl(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const withoutFragment = trimmed.split("#")[0].trim();
+  const lower = withoutFragment.toLowerCase();
+  let relPath: string;
+  if (lower.startsWith("https://linux.do/")) {
+    relPath = withoutFragment.slice("https://linux.do".length);
+  } else if (withoutFragment.startsWith("/") && !withoutFragment.startsWith("//")) {
+    relPath = withoutFragment;
+  } else {
+    return null;
+  }
+  const queryIdx = relPath.indexOf("?");
+  if (queryIdx < 0) return null;
+  const path = relPath.slice(0, queryIdx);
+  const query = relPath.slice(queryIdx + 1).trim();
+  if (!query) return null;
+  if (path !== "/notifications" && path !== "/notifications.json") return null;
+  return `https://linux.do/notifications.json?${query}`;
+}
+
+export async function fetchNotificationsPage(
+  nextPageUrl: string | null = null,
+  forceRefresh = false
+): Promise<NotificationPageResult> {
+  const isFirstPage = !nextPageUrl;
   if (
-    cleanOffset === 0 &&
+    isFirstPage &&
     !forceRefresh &&
     Date.now() >= forceNextRetryUntilMs &&
     shortNotifCache &&
     Date.now() - shortNotifCache.ts <= SHORT_LIST_CACHE_TTL_MS
   ) {
-    return overlayNotificationsWithLocalState(shortNotifCache.items);
+    return {
+      items: overlayNotificationsWithLocalState(shortNotifCache.items),
+      nextPageUrl: shortNotifCache.nextPageUrl,
+    };
   }
-  // CRITICAL: Never combine `recent=true` with `offset` in Discourse (returns 400 InvalidParameters!).
-  // Use `offset=${cleanOffset}&limit=60&silent=true` exactly like composeApp LinDoNetworkStack.kt line 4243!
-  const data = await getJsonOrThrow(
-    `https://linux.do/notifications.json?offset=${cleanOffset}&limit=60&silent=true`
-  );
+  // Discourse removed `offset` pagination in NotificationsController#index (returns HTTP 400 InvalidParameters).
+  // Page 0 uses `limit=60&silent=true` without `offset`; subsequent pages follow server `load_more_notifications`.
+  let requestUrl: string;
+  if (isFirstPage) {
+    requestUrl = "https://linux.do/notifications.json?limit=60&silent=true";
+  } else {
+    const normalized = normalizeNotificationsLoadMoreUrl(nextPageUrl);
+    if (!normalized) {
+      throw new Error("无效的通知分页链接");
+    }
+    requestUrl = normalized;
+  }
+  const data = await getJsonOrThrow(requestUrl);
   const list: any[] = Array.isArray(data?.notifications) ? data.notifications : [];
+  const rawNextUrl = normalizeNotificationsLoadMoreUrl(data?.load_more_notifications);
+  const resolvedNextUrl = rawNextUrl && rawNextUrl !== requestUrl ? rawNextUrl : null;
 
   // Pass 1: warm user avatar cache across consolidated items
   for (const n of list) {
@@ -3021,8 +3065,8 @@ export async function fetchNotifications(offset = 0, forceRefresh = false): Prom
 
   const overlayed = overlayNotificationsWithLocalState(parsed);
 
-  if (cleanOffset === 0) {
-    shortNotifCache = { ts: Date.now(), items: overlayed };
+  if (isFirstPage) {
+    shortNotifCache = { ts: Date.now(), items: overlayed, nextPageUrl: resolvedNextUrl };
     const pageUnread = overlayed.filter((x) => !x.read).length;
     if (overlayed.length < 60 || pageUnread < overlayed.length) {
       const resolved = resolveAuthoritativeUnreadCount(overlayed, pageUnread, 60);
@@ -3033,7 +3077,27 @@ export async function fetchNotifications(offset = 0, forceRefresh = false): Prom
     }
   }
 
-  return overlayed;
+  return { items: overlayed, nextPageUrl: resolvedNextUrl };
+}
+
+export async function fetchNotifications(
+  nextPageUrl: string | null = null,
+  forceRefresh = false
+): Promise<NotificationItem[]> {
+  const page = await fetchNotificationsPage(nextPageUrl, forceRefresh);
+  return page.items;
+}
+
+function isPermanentPerItemNotificationReadError(res: {
+  status: number;
+  isChallenge: boolean;
+  isUnauthenticated: boolean;
+}): boolean {
+  return (
+    !res.isChallenge &&
+    !res.isUnauthenticated &&
+    (res.status === 400 || res.status === 404 || res.status === 410 || res.status === 422)
+  );
 }
 
 export async function drainPendingMarkReads(): Promise<void> {
@@ -3046,6 +3110,10 @@ export async function drainPendingMarkReads(): Promise<void> {
     const snapshot = Array.from(pendingMarkReadNotifIds);
     for (const id of snapshot) {
       if (!pendingMarkReadNotifIds.has(id)) continue;
+      if (!Number.isInteger(id) || id <= 0) {
+        pendingMarkReadNotifIds.delete(id);
+        continue;
+      }
       try {
         const res = await siteRequest(
           "https://linux.do/notifications/mark-read.json",
@@ -3056,6 +3124,9 @@ export async function drainPendingMarkReads(): Promise<void> {
         );
         if (res.status >= 200 && res.status < 300 && !res.isChallenge && !res.isUnauthenticated) {
           pendingMarkReadNotifIds.delete(id);
+        } else if (isPermanentPerItemNotificationReadError(res)) {
+          pendingMarkReadNotifIds.delete(id);
+          continue;
         } else {
           break;
         }
@@ -3079,6 +3150,7 @@ export async function markAllNotificationsRead(): Promise<void> {
       addBoundedSetId(locallyReadNotifIds, item.id, MAX_TRACKED_NOTIF_IDS);
     }
     shortNotifCache = {
+      ...shortNotifCache,
       ts: Date.now(),
       items: shortNotifCache.items.map((x) => ({ ...x, read: true })),
     };
@@ -3088,7 +3160,7 @@ export async function markAllNotificationsRead(): Promise<void> {
 }
 
 export async function markSingleNotificationRead(id: number): Promise<void> {
-  if (id <= 0) return;
+  if (!Number.isInteger(id) || id <= 0) return;
   applySingleNotifReadLocally(id);
   try {
     const res = await siteRequest(
@@ -3099,6 +3171,8 @@ export async function markSingleNotificationRead(id: number): Promise<void> {
       { silentDiag: true }
     );
     if (res.status >= 200 && res.status < 300 && !res.isChallenge && !res.isUnauthenticated) {
+      pendingMarkReadNotifIds.delete(id);
+    } else if (isPermanentPerItemNotificationReadError(res)) {
       pendingMarkReadNotifIds.delete(id);
     }
   } catch {

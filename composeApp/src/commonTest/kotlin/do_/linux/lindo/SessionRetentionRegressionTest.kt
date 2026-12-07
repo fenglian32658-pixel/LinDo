@@ -209,13 +209,14 @@ class SessionRetentionRegressionTest {
             }
         }
         val notifErr = assertFailsWith<ApiReadException> {
-            LinuxDoRepository.fetchUserNotifications(offset = 0)
+            LinuxDoRepository.fetchUserNotifications()
         }
         assertEquals(ApiFailureKind.Authentication, notifErr.kind)
         assertEquals(1, notifCalls, "Auth-only /notifications.json must not fire a redundant guest retry after 403 not_logged_in")
 
         // Verify auth-only URL classification: auth-only endpoints skip guest fallback, public feeds/topics keep it.
-        assertTrue(LinuxDoRepository.isAuthOnlyReadUrl("https://linux.do/notifications.json?offset=0&limit=60&silent=true"))
+        assertTrue(LinuxDoRepository.isAuthOnlyReadUrl("https://linux.do/notifications.json?limit=60&silent=true"))
+        assertTrue(LinuxDoRepository.isAuthOnlyReadUrl("https://linux.do/notifications.json?before_created_at=2026-12-06T00%3A00%3A00.000000Z&before_id=123&limit=60"))
         assertTrue(LinuxDoRepository.isAuthOnlyReadUrl("https://linux.do/drafts.json"))
         assertTrue(LinuxDoRepository.isAuthOnlyReadUrl("https://linux.do/u/reader/bookmarks.json?page=0"))
         assertTrue(LinuxDoRepository.isAuthOnlyReadUrl("https://linux.do/topics/private-messages/reader.json"))

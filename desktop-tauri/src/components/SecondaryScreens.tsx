@@ -70,7 +70,7 @@ import {
   deleteLocalDraftInRust,
   fetchBadgeDetailById,
   fetchCloudDrafts,
-  fetchNotifications,
+  fetchNotificationsPage,
   fetchPrivateMessages,
   fetchPublicUserProfile,
   markManualRetryIntent,
@@ -1670,6 +1670,7 @@ export const MessagesView: React.FC<{
   const [pmBox, setPmBox] = useState<"inbox" | "sent" | "archive">("inbox");
 
   const [items, setItems] = useState<NotificationItem[]>([]);
+  const [nextNotifsUrl, setNextNotifsUrl] = useState<string | null>(null);
   const [hasMoreNotifs, setHasMoreNotifs] = useState(false);
   const [loadingMoreNotifs, setLoadingMoreNotifs] = useState(false);
   const [notifsLoadMoreErr, setNotifsLoadMoreErr] = useState<string | null>(null);
@@ -1809,23 +1810,32 @@ export const MessagesView: React.FC<{
 
   const messageListRequest = useRef(0);
   const loadNotifications = async (forceRefresh = false) => {
-    if (!isAuthorized) return;
+    if (!isAuthorized) {
+      setItems([]);
+      setNextNotifsUrl(null);
+      setHasMoreNotifs(false);
+      setNotifsLoadMoreErr(null);
+      setLoadError(null);
+      return;
+    }
     const generation = ++messageListRequest.current;
     setLoadingMorePms(false);
     setLoadingMoreNotifs(false);
+    setNotifsLoadMoreErr(null);
     setLoading(true);
     setLoadError(null);
     setLoadErrorChallenge429(false);
     setRetryAt(0);
     loadErrorWaitingVerifyRef.current = false;
     try {
-      const list = await fetchNotifications(0, forceRefresh);
+      const page = await fetchNotificationsPage(null, forceRefresh);
       if (generation !== messageListRequest.current) return;
-      setItems(list);
-      setHasMoreNotifs(list.length >= 55);
-      const pageUnread = list.filter((x) => !x.read).length;
-      if (list.length < 60 || pageUnread < list.length) {
-        onSyncUnreadCount?.(resolveAuthoritativeUnreadCount(list, pageUnread, 60));
+      setItems(page.items);
+      setNextNotifsUrl(page.nextPageUrl);
+      setHasMoreNotifs(Boolean(page.nextPageUrl));
+      const pageUnread = page.items.filter((x) => !x.read).length;
+      if (page.items.length < 60 || pageUnread < page.items.length) {
+        onSyncUnreadCount?.(resolveAuthoritativeUnreadCount(page.items, pageUnread, 60));
       }
     } catch (err: any) {
       if (generation !== messageListRequest.current) return;
@@ -1839,18 +1849,23 @@ export const MessagesView: React.FC<{
   };
 
   const loadMoreNotifications = async () => {
-    if (!isAuthorized || loadingMoreNotifs || !hasMoreNotifs) return;
+    const cursorUrl = nextNotifsUrl;
+    if (!isAuthorized || loadingMoreNotifs || !hasMoreNotifs || !cursorUrl) return;
     const generation = messageListRequest.current;
     setLoadingMoreNotifs(true);
     setNotifsLoadMoreErr(null);
     try {
-      const more = await fetchNotifications(items.length);
+      const page = await fetchNotificationsPage(cursorUrl, true);
       if (generation !== messageListRequest.current) return;
+      const existingIds = new Set(items.map((x) => x.id));
+      const newlyAdded = page.items.filter((x) => !existingIds.has(x.id));
       setItems((prev) => {
         const seen = new Set(prev.map((x) => x.id));
-        return [...prev, ...more.filter((x) => !seen.has(x.id))];
+        return [...prev, ...page.items.filter((x) => !seen.has(x.id))];
       });
-      setHasMoreNotifs(more.length >= 55);
+      const resolvedNext = page.nextPageUrl && page.nextPageUrl !== cursorUrl ? page.nextPageUrl : null;
+      setNextNotifsUrl(resolvedNext);
+      setHasMoreNotifs(Boolean(resolvedNext) && newlyAdded.length > 0);
     } catch (err: any) {
       if (generation !== messageListRequest.current) return;
       setNotifsLoadMoreErr(err?.message || "加载更早通知失败，请重试");

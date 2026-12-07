@@ -19,7 +19,7 @@ class MacBrowserAuthorizationTest {
         assertEquals("https://linux.do/t/topic/123", MacBrowserTransport.verificationPageUrl("https://linux.do/t/topic/123/4.json"))
         assertEquals("https://linux.do/t/123", MacBrowserTransport.verificationPageUrl("https://linux.do/t/123/posts.json?post_ids[]=8"))
         assertEquals("https://linux.do/", MacBrowserTransport.verificationPageUrl("https://linux.do/session/current.json"))
-        assertEquals("https://linux.do/", MacBrowserTransport.verificationPageUrl("https://linux.do/notifications.json?offset=0"))
+        assertEquals("https://linux.do/", MacBrowserTransport.verificationPageUrl("https://linux.do/notifications.json?limit=60&silent=true"))
         assertEquals("https://linux.do/", MacBrowserTransport.verificationPageUrl("https://other.example/t/123.json"))
     }
 }

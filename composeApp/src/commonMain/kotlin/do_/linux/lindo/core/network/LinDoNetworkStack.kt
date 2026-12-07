@@ -2056,6 +2056,16 @@ object LinuxDoRepository {
     @Volatile
     private var recentNotificationsItems: List<UserNotificationItem> = emptyList()
 
+    @Volatile
+    private var recentNotificationsNextPageUrl: String? = null
+
+    data class NotificationFeedPage(
+        val items: List<UserNotificationItem>,
+        val nextPageUrl: String? = null
+    ) {
+        val hasMore: Boolean get() = !nextPageUrl.isNullOrBlank()
+    }
+
     private val pendingNotificationReadDrainActive = java.util.concurrent.atomic.AtomicBoolean(false)
 
     var notificationsStateVersion by mutableIntStateOf(0)
@@ -2162,7 +2172,8 @@ object LinuxDoRepository {
 
     private fun storeRecentNotificationsCache(
         username: String?,
-        items: List<UserNotificationItem>
+        items: List<UserNotificationItem>,
+        nextPageUrl: String? = null
     ): List<UserNotificationItem> {
         if (!UserApiKeyAuthManager.isAuthorized()) return items
         val resolvedOwner = username?.trim()?.takeIf { it.isNotEmpty() && it != "linuxdo_user" }
@@ -2175,6 +2186,7 @@ object LinuxDoRepository {
                 recentNotificationsItems != overlayed
             recentNotificationsOwner = resolvedOwner
             recentNotificationsItems = overlayed
+            recentNotificationsNextPageUrl = nextPageUrl
         }
         if (changed) {
             bumpNotificationsStateVersion()
@@ -2185,19 +2197,25 @@ object LinuxDoRepository {
         return overlayed
     }
 
-    fun getCachedRecentNotifications(
+    fun getCachedRecentNotificationsPage(
         username: String? = UserApiKeyAuthManager.currentUser?.username
-    ): List<UserNotificationItem> {
-        val clean = username?.trim()?.takeIf { it.isNotEmpty() && it != "linuxdo_user" } ?: return emptyList()
-        val cached = synchronized(recentNotificationsLock) {
+    ): NotificationFeedPage {
+        val clean = username?.trim()?.takeIf { it.isNotEmpty() && it != "linuxdo_user" }
+            ?: return NotificationFeedPage(emptyList(), null)
+        val (cached, cachedNextUrl) = synchronized(recentNotificationsLock) {
             if (recentNotificationsOwner.isNotEmpty() && clean.equals(recentNotificationsOwner, ignoreCase = true)) {
-                recentNotificationsItems
+                recentNotificationsItems to recentNotificationsNextPageUrl
             } else {
-                emptyList()
+                emptyList<UserNotificationItem>() to null
             }
         }
-        return if (cached.isEmpty()) cached else resolveOverlayedNotifications(clean, cached)
+        val overlayed = if (cached.isEmpty()) cached else resolveOverlayedNotifications(clean, cached)
+        return NotificationFeedPage(items = overlayed, nextPageUrl = cachedNextUrl)
     }
+
+    fun getCachedRecentNotifications(
+        username: String? = UserApiKeyAuthManager.currentUser?.username
+    ): List<UserNotificationItem> = getCachedRecentNotificationsPage(username).items
 
     var readTopicsVersion by mutableIntStateOf(0)
         private set
@@ -2367,6 +2385,7 @@ object LinuxDoRepository {
         synchronized(recentNotificationsLock) {
             recentNotificationsOwner = ""
             recentNotificationsItems = emptyList()
+            recentNotificationsNextPageUrl = null
         }
         NotificationReadCoordinator.clear()
         bumpNotificationsStateVersion()
@@ -2409,6 +2428,7 @@ object LinuxDoRepository {
         synchronized(recentNotificationsLock) {
             recentNotificationsOwner = ""
             recentNotificationsItems = emptyList()
+            recentNotificationsNextPageUrl = null
         }
         NotificationReadCoordinator.clear()
         bumpNotificationsStateVersion()
@@ -6107,14 +6127,33 @@ object LinuxDoRepository {
         }
     }
 
+    internal fun normalizeNotificationsLoadMoreUrl(raw: String?): String? {
+        val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val withoutFragment = trimmed.substringBefore('#').trim()
+        val lower = withoutFragment.lowercase()
+        val relPath = when {
+            lower.startsWith("https://linux.do/") -> withoutFragment.substring("https://linux.do".length)
+            withoutFragment.startsWith("/") && !withoutFragment.startsWith("//") -> withoutFragment
+            else -> return null
+        }
+        val queryIdx = relPath.indexOf('?')
+        if (queryIdx < 0) return null
+        val path = relPath.substring(0, queryIdx)
+        val query = relPath.substring(queryIdx + 1).trim()
+        if (query.isEmpty()) return null
+        if (path != "/notifications" && path != "/notifications.json") return null
+        return "https://linux.do/notifications.json?$query"
+    }
+
     private suspend fun probeRecentNotificationsQuietly(
         expectedUsername: String?,
         extraHeaders: Map<String, String>,
         expectedGeneration: Long = UserApiKeyAuthManager.sessionGeneration
     ): List<UserNotificationItem>? {
         if (isAuthFailureCooldownActive()) return null
+        val pageZeroUrl = "https://linux.do/notifications.json?limit=60&silent=true"
         val res = executeHttp(
-            url = "https://linux.do/notifications.json?offset=0&limit=60&silent=true",
+            url = pageZeroUrl,
             method = "GET",
             extraHeaders = extraHeaders,
             preserveFailure = true
@@ -6131,8 +6170,11 @@ object LinuxDoRepository {
         }
         val root = runCatching { json.parseToJsonElement(bodyTrimmed).jsonObject }.getOrNull() ?: return null
         val parsedItems = parseNotificationItemsFromRoot(root) ?: return null
+        val nextPageUrl = normalizeNotificationsLoadMoreUrl(
+            root["load_more_notifications"]?.jsonPrimitive?.contentOrNull
+        )?.takeUnless { it == pageZeroUrl }
         return if (UserApiKeyAuthManager.isAuthorized() && UserApiKeyAuthManager.sessionGeneration == expectedGeneration) {
-            storeRecentNotificationsCache(expectedUsername, parsedItems)
+            storeRecentNotificationsCache(expectedUsername, parsedItems, nextPageUrl)
         } else {
             resolveOverlayedNotifications(expectedUsername, parsedItems)
         }
@@ -6161,21 +6203,31 @@ object LinuxDoRepository {
     }
 
     /**
-     * 拉取当前登录用户的通知列表 (`/notifications.json?offset={offset}&limit=60&silent=true`)
+     * 拉取当前登录用户的通知列表（首页 `/notifications.json?limit=60&silent=true`，
+     * 翻页遵循 Discourse 服务端返回的 `load_more_notifications` 游标链接，严禁传入已废弃的 `offset` 参数）
      */
-    suspend fun fetchUserNotifications(offset: Int = 0): List<UserNotificationItem> = withContext(Dispatchers.IO) {
+    suspend fun fetchUserNotificationsPage(nextPageUrl: String? = null): NotificationFeedPage = withContext(Dispatchers.IO) {
         markForegroundPriority(1_800L)
         val startGen = UserApiKeyAuthManager.sessionGeneration
         val expectedUsername = UserApiKeyAuthManager.currentUser?.username
-        val cleanOffset = offset.coerceAtLeast(0)
-        val res = executeHttp("https://linux.do/notifications.json?offset=$cleanOffset&limit=60&silent=true", method = "GET", preserveFailure = true)
+        val isFirstPage = nextPageUrl.isNullOrBlank()
+        val targetUrl = if (isFirstPage) {
+            "https://linux.do/notifications.json?limit=60&silent=true"
+        } else {
+            normalizeNotificationsLoadMoreUrl(nextPageUrl)
+                ?: throw ApiReadException(ApiFailureKind.InvalidPayload)
+        }
+        val res = executeHttp(targetUrl, method = "GET", preserveFailure = true)
             ?: throw ApiReadException(ApiFailureKind.Connection)
         try {
             val root = readApiObject(res)
             val parsedItems = parseNotificationItemsFromRoot(root)
                 ?: throw ApiReadException(ApiFailureKind.InvalidPayload)
-            val overlayedItems = if (cleanOffset == 0 && UserApiKeyAuthManager.isAuthorized() && UserApiKeyAuthManager.sessionGeneration == startGen) {
-                val cached = storeRecentNotificationsCache(expectedUsername, parsedItems)
+            val resolvedNextUrl = normalizeNotificationsLoadMoreUrl(
+                root["load_more_notifications"]?.jsonPrimitive?.contentOrNull
+            )?.takeUnless { it == targetUrl }
+            val overlayedItems = if (isFirstPage && UserApiKeyAuthManager.isAuthorized() && UserApiKeyAuthManager.sessionGeneration == startGen) {
+                val cached = storeRecentNotificationsCache(expectedUsername, parsedItems, resolvedNextUrl)
                 val resolved = NotificationReadCoordinator.resolveAuthoritativeUnreadCount(
                     pageZeroItems = cached,
                     previousCachedCount = UserApiKeyAuthManager.cachedUnreadNotificationCount,
@@ -6186,7 +6238,7 @@ object LinuxDoRepository {
             } else {
                 resolveOverlayedNotifications(expectedUsername, parsedItems)
             }
-            overlayedItems
+            NotificationFeedPage(items = overlayedItems, nextPageUrl = resolvedNextUrl)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: ApiReadException) {
@@ -6195,6 +6247,9 @@ object LinuxDoRepository {
             throw ApiReadException(ApiFailureKind.InvalidPayload, error)
         }
     }
+
+    suspend fun fetchUserNotifications(nextPageUrl: String? = null): List<UserNotificationItem> =
+        fetchUserNotificationsPage(nextPageUrl).items
 
     /**
      * 拉取用户个人的历史发帖/回复/点赞动态 (`/user_actions.json?offset={offset}&username={username}`)

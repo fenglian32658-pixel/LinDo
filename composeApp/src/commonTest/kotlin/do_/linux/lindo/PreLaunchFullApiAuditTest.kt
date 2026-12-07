@@ -1046,8 +1046,10 @@ class PreLaunchFullApiAuditTest {
                     observedDraftUrls += "$method $url"
                 }
                 when {
-                    url == "https://linux.do/notifications.json?offset=0&limit=60&silent=true" ->
-                        200 to """{"notifications":[{"id":701,"notification_type":1,"read":false,"created_at":"2026-11-12T06:00:00.000Z","topic_id":5001,"post_number":3,"data":{"display_username":"alice","topic_title":"提及测试话题","excerpt":"@lucas 来看看"}}]}"""
+                    url == "https://linux.do/notifications.json?limit=60&silent=true" ->
+                        200 to """{"notifications":[{"id":701,"notification_type":1,"read":false,"created_at":"2026-11-12T06:00:00.000Z","topic_id":5001,"post_number":3,"data":{"display_username":"alice","topic_title":"提及测试话题","excerpt":"@lucas 来看看"}}],"load_more_notifications":"/notifications?before_created_at=2026-11-12T06%3A00%3A00.000000Z&before_id=701&limit=60&username=lucas"}"""
+                    url == "https://linux.do/notifications.json?before_created_at=2026-11-12T06%3A00%3A00.000000Z&before_id=701&limit=60&username=lucas" ->
+                        200 to """{"notifications":[{"id":700,"notification_type":2,"read":true,"created_at":"2026-11-11T05:00:00.000Z","topic_id":5000,"post_number":1,"data":{"display_username":"bob","topic_title":"更早的通知话题","excerpt":"早前的回复"}}]}"""
                     url == "https://linux.do/notifications/mark-read.json" && method == "PUT" ->
                         200 to """{"success":"OK"}"""
                     url == "https://linux.do/topics/private-messages/lucas.json" ->
@@ -1119,10 +1121,35 @@ class PreLaunchFullApiAuditTest {
                 }
             }
         ) {
-            // Notifications
-            val notifs = LinuxDoRepository.fetchUserNotifications(offset = 0)
-            assertEquals(1, notifs.size)
-            assertEquals("alice", notifs.single().actorUsername)
+            // Notifications (cursor pagination without legacy `offset` query param)
+            val notifPage0 = LinuxDoRepository.fetchUserNotificationsPage()
+            assertEquals(1, notifPage0.items.size)
+            assertEquals("alice", notifPage0.items.single().actorUsername)
+            assertEquals(
+                "https://linux.do/notifications.json?before_created_at=2026-11-12T06%3A00%3A00.000000Z&before_id=701&limit=60&username=lucas",
+                notifPage0.nextPageUrl
+            )
+            assertTrue(notifPage0.hasMore)
+            assertEquals(
+                notifPage0.nextPageUrl,
+                LinuxDoRepository.getCachedRecentNotificationsPage("lucas").nextPageUrl
+            )
+            val notifPage1 = LinuxDoRepository.fetchUserNotificationsPage(nextPageUrl = notifPage0.nextPageUrl)
+            assertEquals(1, notifPage1.items.size)
+            assertEquals("bob", notifPage1.items.single().actorUsername)
+            assertEquals(null, notifPage1.nextPageUrl)
+            assertFalse(notifPage1.hasMore)
+            // Verify load-more URL normalization rejects off-origin and malformed URLs
+            assertEquals(null, LinuxDoRepository.normalizeNotificationsLoadMoreUrl("https://evil.example/notifications?before_id=1"))
+            assertEquals(null, LinuxDoRepository.normalizeNotificationsLoadMoreUrl("//evil.example/notifications?before_id=1"))
+            assertEquals(null, LinuxDoRepository.normalizeNotificationsLoadMoreUrl("/notifications/mark-read?id=1"))
+            assertEquals(null, LinuxDoRepository.normalizeNotificationsLoadMoreUrl("/notifications"))
+            assertEquals(
+                "https://linux.do/notifications.json?before_created_at=2026-11-12T06%3A00%3A00.000000Z&before_id=701",
+                LinuxDoRepository.normalizeNotificationsLoadMoreUrl(
+                    "HTTPS://LINUX.DO/notifications?before_created_at=2026-11-12T06%3A00%3A00.000000Z&before_id=701#top"
+                )
+            )
             assertTrue(LinuxDoRepository.markSingleNotificationRead(701))
             assertTrue(LinuxDoRepository.markNotificationsRead())
             assertEquals(0, UserApiKeyAuthManager.fullProfileCache?.unreadNotifications)

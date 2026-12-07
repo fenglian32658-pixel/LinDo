@@ -14,8 +14,10 @@ vi.mock("@tauri-apps/api/window", () => ({
 import {
   drainPendingMarkReads,
   fetchNotifications,
+  fetchNotificationsPage,
   getShortCachedUnreadCount,
   markSingleNotificationRead,
+  normalizeNotificationsLoadMoreUrl,
   recordConfirmedTopicFloorForNotifications,
   resetNotificationReadState,
   resolveAuthoritativeUnreadCount,
@@ -109,7 +111,7 @@ describe("Notification read-state & 60-page sync refactor", () => {
       return {};
     });
 
-    const initial = await fetchNotifications(0, true);
+    const initial = await fetchNotifications(null, true);
     expect(initial.map((x) => x.read)).toEqual([false, false]);
 
     await markSingleNotificationRead(11);
@@ -118,7 +120,7 @@ describe("Notification read-state & 60-page sync refactor", () => {
 
     // Even if server hasn't persisted yet, forceRefresh still overlays locallyReadNotifIds
     // and drainPendingMarkReads keeps pending id until server 200
-    const reloadedWhileBlocked = await fetchNotifications(0, true);
+    const reloadedWhileBlocked = await fetchNotifications(null, true);
     expect(reloadedWhileBlocked.find((x) => x.id === 11)?.read).toBe(true);
     expect(reloadedWhileBlocked.find((x) => x.id === 12)?.read).toBe(false);
 
@@ -168,12 +170,12 @@ describe("Notification read-state & 60-page sync refactor", () => {
       return {};
     });
 
-    await fetchNotifications(0, true);
+    await fetchNotifications(null, true);
     const cleared = recordConfirmedTopicFloorForNotifications(500, 8);
     expect(cleared).toBe(1);
     expect(getShortCachedUnreadCount()).toBe(3);
 
-    const refreshed = await fetchNotifications(0, true);
+    const refreshed = await fetchNotifications(null, true);
     expect(refreshed.find((x) => x.id === 21)?.read).toBe(true);
     expect(refreshed.find((x) => x.id === 22)?.read).toBe(false);
     expect(refreshed.find((x) => x.id === 23)?.read).toBe(false);
@@ -188,14 +190,113 @@ describe("Notification read-state & 60-page sync refactor", () => {
       body: JSON.stringify({ notifications: [makeRawNotif(31, false, 700, 3)] }),
     });
 
-    await fetchNotifications(0, true);
+    await fetchNotifications(null, true);
     await markSingleNotificationRead(31);
     recordConfirmedTopicFloorForNotifications(700, 5);
-    expect((await fetchNotifications(0, false))[0].read).toBe(true);
+    expect((await fetchNotifications(null, false))[0].read).toBe(true);
 
     resetNotificationReadState();
-    const afterReset = await fetchNotifications(0, true);
+    const afterReset = await fetchNotifications(null, true);
     expect(afterReset[0].read).toBe(false);
+  });
+
+  it("paginates notifications via Discourse cursor load_more_notifications without sending offset=", async () => {
+    const requestedUrls: string[] = [];
+    invokeMock.mockImplementation(async (cmd: string, args: any) => {
+      if (cmd === "set_unread_badge") return null;
+      if (cmd === "site_request") {
+        const url = String(args?.url || "");
+        requestedUrls.push(url);
+        if (url === "https://linux.do/notifications.json?limit=60&silent=true") {
+          return {
+            status: 200,
+            isChallenge: false,
+            isUnauthenticated: false,
+            body: JSON.stringify({
+              notifications: [makeRawNotif(101, false)],
+              load_more_notifications:
+                "/notifications?before_created_at=2026-12-06T12%3A34%3A56.123456Z&before_id=101&limit=60&username=lucas",
+            }),
+          };
+        }
+        if (
+          url ===
+          "https://linux.do/notifications.json?before_created_at=2026-12-06T12%3A34%3A56.123456Z&before_id=101&limit=60&username=lucas"
+        ) {
+          return {
+            status: 200,
+            isChallenge: false,
+            isUnauthenticated: false,
+            body: JSON.stringify({
+              notifications: [makeRawNotif(100, true)],
+            }),
+          };
+        }
+      }
+      return { status: 400, isChallenge: false, isUnauthenticated: false, body: "{}" };
+    });
+
+    const page0 = await fetchNotificationsPage(null, true);
+    expect(page0.items.map((x) => x.id)).toEqual([101]);
+    expect(page0.nextPageUrl).toBe(
+      "https://linux.do/notifications.json?before_created_at=2026-12-06T12%3A34%3A56.123456Z&before_id=101&limit=60&username=lucas"
+    );
+
+    // Cached page 0 hit preserves nextPageUrl without issuing a duplicate request
+    const cachedPage0 = await fetchNotificationsPage(null, false);
+    expect(cachedPage0.nextPageUrl).toBe(page0.nextPageUrl);
+    expect(requestedUrls).toHaveLength(1);
+
+    const page1 = await fetchNotificationsPage(page0.nextPageUrl, true);
+    expect(page1.items.map((x) => x.id)).toEqual([100]);
+    expect(page1.nextPageUrl).toBeNull();
+    expect(requestedUrls.every((u) => !u.includes("offset="))).toBe(true);
+
+    // URL normalization safety checks
+    expect(normalizeNotificationsLoadMoreUrl("https://evil.com/notifications?before_id=1")).toBeNull();
+    expect(normalizeNotificationsLoadMoreUrl("//evil.com/notifications?before_id=1")).toBeNull();
+    expect(normalizeNotificationsLoadMoreUrl("/notifications/mark-read?id=1")).toBeNull();
+    expect(normalizeNotificationsLoadMoreUrl("/notifications")).toBeNull();
+    expect(
+      normalizeNotificationsLoadMoreUrl(
+        "HTTPS://LINUX.DO/notifications?before_created_at=2026-12-06T12%3A34%3A56.123456Z&before_id=101#frag"
+      )
+    ).toBe(
+      "https://linux.do/notifications.json?before_created_at=2026-12-06T12%3A34%3A56.123456Z&before_id=101"
+    );
+  });
+
+  it("discards permanent 4xx errors during drainPendingMarkReads so later notifications still drain", async () => {
+    const putIds: string[] = [];
+    let transientBlocked = true;
+    invokeMock.mockImplementation(async (cmd: string, args: any) => {
+      if (cmd === "set_unread_badge") return null;
+      if (cmd === "site_request" && args.url.includes("/notifications/mark-read.json")) {
+        const id = String(args?.form?.id || "");
+        putIds.push(id);
+        if (transientBlocked) {
+          return { status: 403, isChallenge: true, isUnauthenticated: false, body: "<html>cf</html>" };
+        }
+        if (id === "51") {
+          return { status: 404, isChallenge: false, isUnauthenticated: false, body: '{"errors":["not found"]}' };
+        }
+        return { status: 200, isChallenge: false, isUnauthenticated: false, body: '{"success":"OK"}' };
+      }
+      return {};
+    });
+
+    await markSingleNotificationRead(51);
+    await markSingleNotificationRead(52);
+    transientBlocked = false;
+    putIds.length = 0;
+
+    await drainPendingMarkReads();
+    expect(putIds).toEqual(["51", "52"]);
+    putIds.length = 0;
+
+    // 51 was permanently discarded on 404 and 52 succeeded on 200, so a subsequent drain makes zero requests
+    await drainPendingMarkReads();
+    expect(putIds).toEqual([]);
   });
 
   it("never triggers interactive site_verify modal when background saveCloudDraft hits 403 challenge", async () => {

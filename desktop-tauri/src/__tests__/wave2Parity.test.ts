@@ -736,10 +736,15 @@ describe("P1-7 & P1-8: PM composer/pagination + filtered Notifications, Bookmark
       data: { display_username: "alice", topic_title: `回复通知 #${i + 1}` },
     }));
 
+    const notifUrls: string[] = [];
     invokeMock.mockImplementation(async (cmd: string, args: any) => {
       if (cmd !== "site_request") return {};
       const url = String(args?.url || "");
-      if (url.includes("/notifications.json") && url.includes("offset=55")) {
+      if (url.includes("/notifications.json")) {
+        notifUrls.push(url);
+        expect(url).not.toContain("offset=");
+      }
+      if (url.includes("/notifications.json") && url.includes("before_id=8054")) {
         return jsonResponse({
           notifications: [
             {
@@ -755,7 +760,11 @@ describe("P1-7 & P1-8: PM composer/pagination + filtered Notifications, Bookmark
         });
       }
       if (url.includes("/notifications.json")) {
-        return jsonResponse({ notifications: notifsPage0 });
+        return jsonResponse({
+          notifications: notifsPage0,
+          load_more_notifications:
+            "/notifications?before_created_at=2026-11-26T00%3A00%3A00.000000Z&before_id=8054&limit=60&username=lucas",
+        });
       }
       if (url.includes("private-messages/lucas.json?page=1")) {
         return jsonResponse({ topic_list: { topics: pmPage1 }, users: [{ id: 1, username: "alice" }] });
@@ -798,6 +807,10 @@ describe("P1-7 & P1-8: PM composer/pagination + filtered Notifications, Bookmark
     });
     await flushPromises();
     expect(el.textContent).toContain("更早一页的提及通知");
+    expect(notifUrls).toEqual([
+      "https://linux.do/notifications.json?limit=60&silent=true",
+      "https://linux.do/notifications.json?before_created_at=2026-11-26T00%3A00%3A00.000000Z&before_id=8054&limit=60&username=lucas",
+    ]);
 
     // PM tab pagination (`P1-7`)
     await act(async () => {
