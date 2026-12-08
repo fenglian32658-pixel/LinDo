@@ -534,6 +534,20 @@ internal fun ingestSetCookieHeader(rawSetCookie: String, domain: String = "linux
  */
 internal object AndroidVerificationEnginePolicy {
     const val DEFAULT_FORUM_URL: String = "https://linux.do/"
+    const val CHALLENGE_FALLBACK_URL: String = "https://linux.do/challenge"
+
+    enum class ForumDocumentVerificationDecision {
+        COMPLETE,
+        WAIT_FOR_PAGE_FINISH,
+        ESCALATE_TO_CHALLENGE_ROUTE,
+        STAY_AND_PROMPT_NO_CHALLENGE
+    }
+
+    enum class ChallengeRouteResponseDecision {
+        IGNORE,
+        COMPLETE,
+        STAY_AND_PROMPT_NO_CHALLENGE
+    }
 
     data class ClearanceHygieneReport(
         val rawValueCount: Int,
@@ -571,10 +585,23 @@ internal object AndroidVerificationEnginePolicy {
         return if (topicId != null) "https://linux.do/t/$topicId" else resolved
     }
 
+    fun isChallengeFallbackUrl(url: String?): Boolean {
+        val raw = url?.trim().orEmpty().substringBefore('#')
+        if (raw.isEmpty()) return false
+        val parsed = runCatching { java.net.URI(raw) }.getOrNull() ?: return false
+        if (!parsed.scheme.equals("https", ignoreCase = true)) return false
+        if (!parsed.host.equals("linux.do", ignoreCase = true)) return false
+        if (parsed.port != -1 && parsed.port != 443) return false
+        val path = parsed.rawPath.orEmpty().trimEnd('/')
+        return path.equals("/challenge", ignoreCase = true)
+    }
+
     /**
      * When visible verification targets a sub-path (e.g. a restricted or deleted topic `/t/3304843`) and
      * Discourse origin returns a non-challenge HTTP 403/404/410 after Cloudflare lets the request through,
      * redirect once to the forum root so verification still completes only on a genuine 200 OK Discourse document.
+     *
+     * Explicitly excludes `/challenge` so a non-challenge 404 on `/challenge` can never loop back to `/`.
      */
     fun shouldFallbackSubpathHttpErrorToForumRoot(
         url: String?,
@@ -590,7 +617,84 @@ internal object AndroidVerificationEnginePolicy {
         if (!parsed.host.equals("linux.do", ignoreCase = true)) return false
         if (parsed.port != -1 && parsed.port != 443) return false
         val path = parsed.rawPath.orEmpty().trimEnd('/')
+        if (path.equals("/challenge", ignoreCase = true)) return false
         return path.isNotEmpty()
+    }
+
+    /**
+     * Returns true iff Chromium currently holds at least one non-empty `cf_clearance` cookie
+     * that has NOT been marked challenged by [CfClearanceAuthority].
+     */
+    fun hasHealthyUnchallengedClearance(
+        rawCookieHeader: String?,
+        rawCookieInfos: List<String> = emptyList(),
+        isChallenged: (String) -> Boolean
+    ): Boolean {
+        val allValues = LinkedHashSet<String>()
+        rawCookieHeader.orEmpty().split(';').forEach { segment ->
+            val trimmed = segment.trim()
+            val eq = trimmed.indexOf('=')
+            if (eq > 0 && trimmed.substring(0, eq).trim() == "cf_clearance") {
+                trimmed.substring(eq + 1).trim().takeIf { it.isNotEmpty() }?.let(allValues::add)
+            }
+        }
+        rawCookieInfos.forEach { raw ->
+            val pair = raw.substringBefore(';')
+            val eq = pair.indexOf('=')
+            if (eq > 0 && pair.substring(0, eq).trim() == "cf_clearance") {
+                pair.substring(eq + 1).trim().takeIf { it.isNotEmpty() }?.let(allValues::add)
+            }
+        }
+        return allValues.any { !isChallenged(it) }
+    }
+
+    /**
+     * Decides how the visible verification modal should proceed when a non-challenged Discourse forum
+     * document is observed (`isForumDocument && !isChallengeDocument`):
+     * - If a Cloudflare challenge was ALREADY observed (`challengeObserved == true`), complete immediately
+     *   (keeping the fast early-forum close path after Turnstile passes).
+     * - If NO challenge was observed yet:
+     *   - Wait for `onPageFinished` before deciding, rather than aborting load early with `stopLoading()`.
+     *   - Once finished, complete if a healthy non-challenged `cf_clearance` already exists.
+     *   - Otherwise, escalate strictly ONCE to `https://linux.do/challenge` to trigger site verification.
+     *   - If `/challenge` was already attempted, stop and show an honest prompt instead of looping or
+     *     falsely reporting "安全验证已刷新".
+     */
+    fun evaluateForumDocumentCompletion(
+        challengeObserved: Boolean,
+        pageFinished: Boolean,
+        hasHealthyClearance: Boolean,
+        challengeFallbackAttempted: Boolean
+    ): ForumDocumentVerificationDecision = when {
+        challengeObserved -> ForumDocumentVerificationDecision.COMPLETE
+        !pageFinished -> ForumDocumentVerificationDecision.WAIT_FOR_PAGE_FINISH
+        hasHealthyClearance -> ForumDocumentVerificationDecision.COMPLETE
+        !challengeFallbackAttempted -> ForumDocumentVerificationDecision.ESCALATE_TO_CHALLENGE_ROUTE
+        else -> ForumDocumentVerificationDecision.STAY_AND_PROMPT_NO_CHALLENGE
+    }
+
+    /**
+     * Evaluates a non-challenged origin response on `https://linux.do/challenge` (typically HTTP 404
+     * from Discourse after Cloudflare lets the request through, or HTTP 2xx/3xx):
+     * - If a challenge was observed in this modal OR a healthy non-challenged `cf_clearance` is present,
+     *   complete immediately without flashing the 404 document or redirecting back to `/`.
+     * - Otherwise (neither challenge observed nor healthy `cf_clearance` present), hold the modal open
+     *   with an honest prompt rather than auto-retrying or falsely claiming verification succeeded.
+     */
+    fun evaluateChallengeRouteOriginResponse(
+        url: String?,
+        statusCode: Int,
+        challenged: Boolean,
+        challengeObserved: Boolean,
+        hasHealthyClearance: Boolean
+    ): ChallengeRouteResponseDecision {
+        if (challenged || !isChallengeFallbackUrl(url)) return ChallengeRouteResponseDecision.IGNORE
+        if (statusCode != 404 && statusCode !in 200..399) return ChallengeRouteResponseDecision.IGNORE
+        return if (challengeObserved || hasHealthyClearance) {
+            ChallengeRouteResponseDecision.COMPLETE
+        } else {
+            ChallengeRouteResponseDecision.STAY_AND_PROMPT_NO_CHALLENGE
+        }
     }
 
     fun shouldAllowModalNavigation(
@@ -795,6 +899,9 @@ internal object AndroidVerificationEnginePolicy {
 
         @Synchronized
         fun isEpochFailed(epoch: Long = currentEpoch): Boolean = epoch > 0L && failedEpoch == epoch
+
+        @Synchronized
+        fun isEpochFinished(epoch: Long = currentEpoch): Boolean = epoch > 0L && finishedEpoch == epoch
 
         @Synchronized
         fun shouldEvaluateCommittedForum(epoch: Long): Boolean =

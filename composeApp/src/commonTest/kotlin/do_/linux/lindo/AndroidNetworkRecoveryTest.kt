@@ -666,4 +666,208 @@ class AndroidNetworkRecoveryTest {
             AndroidVerificationEnginePolicy.resetAutoResetCooldownForTest()
         }
     }
+
+    @Test fun challengeFallbackUrlMatchingAndSubpathFallbackExclusionPreventLoops() {
+        assertTrue(AndroidVerificationEnginePolicy.isChallengeFallbackUrl("https://linux.do/challenge"))
+        assertTrue(AndroidVerificationEnginePolicy.isChallengeFallbackUrl("https://linux.do/challenge/"))
+        assertTrue(AndroidVerificationEnginePolicy.isChallengeFallbackUrl("https://linux.do/challenge?__cf_chl_tk=tok_1"))
+        assertTrue(AndroidVerificationEnginePolicy.isChallengeFallbackUrl("https://linux.do/challenge#lindo-verify"))
+        assertFalse(AndroidVerificationEnginePolicy.isChallengeFallbackUrl("https://linux.do/"))
+        assertFalse(AndroidVerificationEnginePolicy.isChallengeFallbackUrl("https://linux.do/t/3304843"))
+        assertFalse(AndroidVerificationEnginePolicy.isChallengeFallbackUrl("http://linux.do/challenge"))
+        assertFalse(AndroidVerificationEnginePolicy.isChallengeFallbackUrl("https://evil.example/challenge"))
+
+        // Non-challenge 403/404/410 on /challenge must NEVER fall back to forum root (no / <-> /challenge loop).
+        for (status in listOf(403, 404, 410)) {
+            assertFalse(
+                AndroidVerificationEnginePolicy.shouldFallbackSubpathHttpErrorToForumRoot(
+                    url = "https://linux.do/challenge",
+                    statusCode = status,
+                    challenged = false,
+                    alreadyFallbackAttempted = false
+                ),
+                "/challenge HTTP $status must never bounce back to forum root"
+            )
+            assertFalse(
+                AndroidVerificationEnginePolicy.shouldFallbackSubpathHttpErrorToForumRoot(
+                    url = "https://linux.do/challenge?__cf_chl_tk=abc",
+                    statusCode = status,
+                    challenged = false,
+                    alreadyFallbackAttempted = false
+                )
+            )
+        }
+    }
+
+    @Test fun healthyUnchallengedClearanceCheckRespectsChallengedSetAndCookieInfos() {
+        CfClearanceAuthority.reset()
+        try {
+            assertFalse(
+                AndroidVerificationEnginePolicy.hasHealthyUnchallengedClearance(
+                    rawCookieHeader = "_t=tok; _forum_session=sess",
+                    rawCookieInfos = emptyList(),
+                    isChallenged = CfClearanceAuthority::isChallenged
+                )
+            )
+            CfClearanceAuthority.noteChallenged("stale_cf_ee86b4")
+            assertFalse(
+                AndroidVerificationEnginePolicy.hasHealthyUnchallengedClearance(
+                    rawCookieHeader = "_t=tok; cf_clearance=stale_cf_ee86b4",
+                    rawCookieInfos = listOf(
+                        "cf_clearance=stale_cf_ee86b4; Domain=.linux.do; Path=/; Secure; HttpOnly; SameSite=None; Partitioned"
+                    ),
+                    isChallenged = CfClearanceAuthority::isChallenged
+                )
+            )
+            assertTrue(
+                AndroidVerificationEnginePolicy.hasHealthyUnchallengedClearance(
+                    rawCookieHeader = "_t=tok; cf_clearance=fresh_cf_123",
+                    rawCookieInfos = emptyList(),
+                    isChallenged = CfClearanceAuthority::isChallenged
+                )
+            )
+            assertTrue(
+                AndroidVerificationEnginePolicy.hasHealthyUnchallengedClearance(
+                    rawCookieHeader = "_t=tok",
+                    rawCookieInfos = listOf(
+                        "cf_clearance=fresh_partitioned_cf; Domain=.linux.do; Path=/; Secure; HttpOnly; SameSite=None; Partitioned"
+                    ),
+                    isChallenged = CfClearanceAuthority::isChallenged
+                )
+            )
+        } finally {
+            CfClearanceAuthority.reset()
+        }
+    }
+
+    @Test fun unchallengedForumWithoutClearanceEscalatesOnceToChallengeAndCompletesOnPostTurnstile404() {
+        // 1. Normal challenged path (95% case): once a challenge was observed, early-forum completes immediately.
+        assertEquals(
+            AndroidVerificationEnginePolicy.ForumDocumentVerificationDecision.COMPLETE,
+            AndroidVerificationEnginePolicy.evaluateForumDocumentCompletion(
+                challengeObserved = true,
+                pageFinished = false,
+                hasHealthyClearance = false,
+                challengeFallbackAttempted = false
+            )
+        )
+
+        // 2. Write-only CF challenge case (GET / returns 200 without challenge & cf_clearance is absent):
+        val gate = AndroidVerificationEnginePolicy.VerificationEpochGate()
+        val e1 = gate.onPageStarted("https://linux.do/")
+        gate.onMainFrameCommitted(e1)
+        assertFalse(gate.isEpochFinished(e1))
+        assertTrue(gate.canCompleteVerification(e1, isForumDocument = true, isChallengeDocument = false))
+        // Before onPageFinished, wait instead of prematurely aborting with stopLoading().
+        assertEquals(
+            AndroidVerificationEnginePolicy.ForumDocumentVerificationDecision.WAIT_FOR_PAGE_FINISH,
+            AndroidVerificationEnginePolicy.evaluateForumDocumentCompletion(
+                challengeObserved = false,
+                pageFinished = gate.isEpochFinished(e1),
+                hasHealthyClearance = false,
+                challengeFallbackAttempted = false
+            )
+        )
+
+        // After onPageFinished on /, if still unchallenged & no healthy cf_clearance -> escalate strictly ONCE to /challenge.
+        gate.onMainFrameFinished(e1)
+        assertTrue(gate.isEpochFinished(e1))
+        assertEquals(
+            AndroidVerificationEnginePolicy.ForumDocumentVerificationDecision.ESCALATE_TO_CHALLENGE_ROUTE,
+            AndroidVerificationEnginePolicy.evaluateForumDocumentCompletion(
+                challengeObserved = false,
+                pageFinished = gate.isEpochFinished(e1),
+                hasHealthyClearance = false,
+                challengeFallbackAttempted = false
+            )
+        )
+
+        // Escalated /challenge hits 403 cf-mitigated=challenge -> IGNORE origin-completion until user solves Turnstile.
+        gate.onMainFrameHttpError("https://linux.do/challenge", statusCode = 403, challenged = true)
+        val e2 = gate.onPageStarted("https://linux.do/challenge")
+        gate.onMainFrameCommitted(e2)
+        assertTrue(gate.isEpochChallenged(e2))
+        assertEquals(
+            AndroidVerificationEnginePolicy.ChallengeRouteResponseDecision.IGNORE,
+            AndroidVerificationEnginePolicy.evaluateChallengeRouteOriginResponse(
+                url = "https://linux.do/challenge",
+                statusCode = 403,
+                challenged = true,
+                challengeObserved = true,
+                hasHealthyClearance = false
+            )
+        )
+
+        // User passes Turnstile -> Cloudflare forwards /challenge?__cf_chl_tk=... to Discourse origin (non-challenge 404)
+        // with fresh cf_clearance -> completes immediately without redirecting back to /!
+        assertEquals(
+            AndroidVerificationEnginePolicy.ChallengeRouteResponseDecision.COMPLETE,
+            AndroidVerificationEnginePolicy.evaluateChallengeRouteOriginResponse(
+                url = "https://linux.do/challenge?__cf_chl_tk=passed_tok",
+                statusCode = 404,
+                challenged = false,
+                challengeObserved = true,
+                hasHealthyClearance = true
+            )
+        )
+    }
+
+    @Test fun unchallengedForumWithHealthyClearanceCompletesAndNoChallengeFallbackHoldsModalHonestly() {
+        // Already holding healthy cf_clearance on finished forum page -> complete without touching /challenge.
+        assertEquals(
+            AndroidVerificationEnginePolicy.ForumDocumentVerificationDecision.COMPLETE,
+            AndroidVerificationEnginePolicy.evaluateForumDocumentCompletion(
+                challengeObserved = false,
+                pageFinished = true,
+                hasHealthyClearance = true,
+                challengeFallbackAttempted = false
+            )
+        )
+
+        // If /challenge was already attempted and forum still shows without challenge or clearance -> hold modal, no loop.
+        assertEquals(
+            AndroidVerificationEnginePolicy.ForumDocumentVerificationDecision.STAY_AND_PROMPT_NO_CHALLENGE,
+            AndroidVerificationEnginePolicy.evaluateForumDocumentCompletion(
+                challengeObserved = false,
+                pageFinished = true,
+                hasHealthyClearance = false,
+                challengeFallbackAttempted = true
+            )
+        )
+
+        // If /challenge itself returns non-challenge 404/200 without ever challenging AND without healthy cf_clearance ->
+        // hold modal with honest prompt (NEVER auto-close as "安全验证已刷新" and NEVER auto-loop).
+        assertEquals(
+            AndroidVerificationEnginePolicy.ChallengeRouteResponseDecision.STAY_AND_PROMPT_NO_CHALLENGE,
+            AndroidVerificationEnginePolicy.evaluateChallengeRouteOriginResponse(
+                url = "https://linux.do/challenge",
+                statusCode = 404,
+                challenged = false,
+                challengeObserved = false,
+                hasHealthyClearance = false
+            )
+        )
+        assertEquals(
+            AndroidVerificationEnginePolicy.ChallengeRouteResponseDecision.STAY_AND_PROMPT_NO_CHALLENGE,
+            AndroidVerificationEnginePolicy.evaluateChallengeRouteOriginResponse(
+                url = "https://linux.do/challenge",
+                statusCode = 200,
+                challenged = false,
+                challengeObserved = false,
+                hasHealthyClearance = false
+            )
+        )
+
+        // If /challenge returns non-challenge 404 while a healthy cf_clearance IS already present (e.g. silent pass) -> COMPLETE.
+        assertEquals(
+            AndroidVerificationEnginePolicy.ChallengeRouteResponseDecision.COMPLETE,
+            AndroidVerificationEnginePolicy.evaluateChallengeRouteOriginResponse(
+                url = "https://linux.do/challenge",
+                statusCode = 404,
+                challenged = false,
+                challengeObserved = false,
+                hasHealthyClearance = true
+            )
+        )
+    }
 }
