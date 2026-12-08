@@ -1,4 +1,4 @@
-(async function confirmSessionExpiry(inspectForumDocument) {
+(async function confirmSessionExpiry(inspectForumDocument, visiblePage = false) {
     if (location.origin !== 'https://linux.do') return false;
     const get = (path, accept) => fetch(path, {
         credentials: 'same-origin', cache: 'no-store', redirect: 'error',
@@ -11,7 +11,7 @@
         const ct = (me.headers.get('content-type') || '').toLowerCase();
         let rejected = false;
         let guest = false;
-        if (me.status === 404 && rawText === '') {
+        if (me.status === 404 && rawText === '' && (!ct || ct.startsWith('text/plain') || ct.includes('application/json'))) {
             // Discourse SessionController.current returns an empty HTTP 404 body for guests.
             rejected = true;
         } else if (ct.includes('application/json') && rawText.startsWith('{')) {
@@ -23,6 +23,9 @@
             guest = me.status === 200 && body.current_user === null;
         }
         if (!rejected && !guest) return false;
+        // The user's site window is already an independent forum document. Read the
+        // current page again after the request so a login/navigation wins the race.
+        if (visiblePage) return inspectForumDocument(document, false, false, true).guest === true;
         const home = await get('/', 'text/html');
         if (home.status !== 200 || home.redirected || home.headers.get('cf-mitigated') ||
             !(home.headers.get('content-type') || '').includes('text/html')) return false;

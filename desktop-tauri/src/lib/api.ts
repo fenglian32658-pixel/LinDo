@@ -448,7 +448,7 @@ export async function siteVerify(
     ok ? "AuthSuccess" : "WebVerify",
     ok
       ? (login ? "内置窗口登录已完成" : "站点安全验证已通过")
-      : (login ? "登录窗口已关闭（未完成）" : "验证流程已结束，连接尚未确认可用")
+      : (login ? "登录窗口已关闭（未完成）" : "站点验证窗口已结束")
   );
   return ok;
 }

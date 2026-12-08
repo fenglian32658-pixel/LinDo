@@ -34,14 +34,16 @@ const FORUM_DOCUMENT: &str = include_str!("../../../composeApp/src/androidMain/a
 /// `[data-discourse-setup]` appears in the DOM (~100-300ms after HTTP 200 commit),
 /// without waiting seconds for `DOMContentLoaded` (`<script defer>` bundles) or `window.onload`
 /// (avatars/images), while strictly rejecting Cloudflare interstitials and Turnstile widgets.
-pub(crate) const DESKTOP_VERIFY_PAGE_PROBE_JS: &str = r#"(function inspectDesktopVerificationDocument(doc) {
+pub(crate) const DESKTOP_VERIFY_PAGE_PROBE_JS: &str = r#"(function inspectDesktopVerificationDocument(doc, inspectIdentity) {
     if (location.origin !== 'https://linux.do') return {};
     const interstitial = Boolean(doc.querySelector('#challenge-running, #challenge-stage, #challenge-form')) ||
         /^(Just a moment|请稍候|Attention Required!?|Security Check)(?:\.{3}|…|\s*\|\s*Cloudflare)?$/i.test((doc.title || '').trim());
     const widget = Boolean(doc.querySelector('.cf-turnstile, iframe[src^="https://challenges.cloudflare.com/"]'));
-    if (interstitial || widget) return { challenge: true };
-    const forum = Boolean(doc.getElementById('data-preloaded') || doc.querySelector('[data-discourse-setup]'));
-    return { forum };
+    if (interstitial) return { challenge: true };
+    const preload = doc.getElementById('data-preloaded');
+    const guest = Boolean(preload && inspectIdentity && inspectIdentity(doc, false, false, true).guest);
+    if (widget) return { challenge: true, guest };
+    return { forum: Boolean(preload || doc.querySelector('[data-discourse-setup]')), guest };
 })"#;
 const CF_CHALLENGE_PREFIX: &str = "<!--lindo-cf-challenge-->";
 const FORUM_CONNECTION_PENDING: &str = "论坛连接尚未恢复";
@@ -850,6 +852,19 @@ enum SiteWindow<'a> {
     Login,
     Otp(&'a str),
     ImportedAccount(&'a str),
+}
+
+struct ConfirmedGuestSession {
+    generation: u64,
+    navigation: u64,
+    identity: (String, Option<String>),
+    browser_token: Option<Vec<Vec<u8>>>,
+}
+
+enum SiteWindowResult {
+    Completed,
+    Closed,
+    SessionExpired(ConfirmedGuestSession),
 }
 
 pub struct BridgeEngine {
@@ -2601,7 +2616,6 @@ impl BridgeEngine {
             return Err("Blocked non-forum URL".to_string());
         }
         let session_gen = self.session_generation.load(Ordering::Acquire);
-        let request_navigation = self.nav_nonce_seq.load(Ordering::Acquire);
         let method_upper = method.to_uppercase();
         let (is_logged_in, csrf_owner) = {
             let st = self.state.lock().unwrap();
@@ -2769,7 +2783,7 @@ impl BridgeEngine {
         let mut force_no_store_replay = false;
 
         // Execute fetch inside scoped `account_lock.read()` + `PriorityGate` (always released before verification!)
-        let eval_res: Value = loop {
+        let (eval_res, request_navigation) = loop {
             if !in_verification && call_deadline.is_expired(Instant::now()) {
                 return Err("请求超出端到端逻辑时限，请稍后重试".to_string());
             }
@@ -2820,10 +2834,10 @@ impl BridgeEngine {
                             timeline.log(app, level, summary);
                             Self::announce_ready_connection(app, timeline.round, pending.target.url == read.target.url);
                         }
-                        break reply;
+                        break (reply, self.nav_nonce_seq.load(Ordering::Acquire));
                     }
                     if result != ReadResult::Challenge && reply["status"].as_u64().is_some_and(|n| n >= 400) {
-                        break reply;
+                        break (reply, self.nav_nonce_seq.load(Ordering::Acquire));
                     }
                     return Err(FORUM_CONNECTION_PENDING.into());
                 }
@@ -2860,7 +2874,9 @@ impl BridgeEngine {
 
             let script = build_script(force_no_store_replay);
             let eval_started = Instant::now();
+            let navigation;
             let raw_eval = if in_verification {
+                navigation = self.nav_nonce_seq.load(Ordering::Acquire);
                 native_call(
                     "evaluate",
                     json!({ "script": script }),
@@ -2869,6 +2885,8 @@ impl BridgeEngine {
                 .await
             } else {
                 let _nav = self.nav_lock.read().await;
+                // Bootstrap may have navigated since the request started. Bind the response to the document that sent it.
+                navigation = self.nav_nonce_seq.load(Ordering::Acquire);
                 if method_upper == "POST" && url == "https://linux.do/posts.json" && form.as_ref().is_some_and(|f| f.contains_key("topic_id")) {
                     self.log_reply_session(app, session_gen).await;
                 }
@@ -3027,7 +3045,7 @@ impl BridgeEngine {
                 }
             }
 
-            break val;
+            break (val, navigation);
         };
 
         // Post-fetch session generation double-guard: discard stale-account responses if account switched mid-flight!
@@ -3497,29 +3515,42 @@ impl BridgeEngine {
         Some((st.current_user.as_ref()?.username.clone(), Self::parse_cookie_map(&st.raw_cookies).remove("_t")))
     }
 
+    async fn browser_session_token() -> Option<Option<Vec<Vec<u8>>>> {
+        let cookies = native_call("cookies", json!({}), 5).await.ok()?;
+        Some(reply_cookie_digests(&cookies)?.remove("_t"))
+    }
+
+    async fn observe_guest_session(&self, app: &AppHandle, generation: u64, navigation: u64, visible_page: bool) -> Option<ConfirmedGuestSession> {
+        let identity = self.passive_identity(generation, navigation)?;
+        let browser_token = Self::browser_session_token().await?;
+        let confirm = include_str!("confirm-session-expiry.js");
+        let script = format!("({confirm})({FORUM_DOCUMENT}, {visible_page})");
+        if native_call("evaluate", json!({"isolated":true, "script":script}), 20).await.ok() != Some(json!(true)) {
+            emit_diag(app, "INFO", "AUTH", "SessionCheck", "会话和论坛页面未共同确认游客身份，保留当前账号",
+                Some(if visible_page { "source=site_window" } else { "source=background" }));
+            return None;
+        }
+        Some(ConfirmedGuestSession { generation, navigation, identity, browser_token })
+    }
+
     async fn confirm_passive_expiry(&self, app: &AppHandle, generation: u64, navigation: u64) {
-        let Some(identity) = self.passive_identity(generation, navigation) else { return };
         {
             let rt = self.inner.lock().unwrap();
             if rt.verifying || rt.last_login_at.is_some_and(|t| t.elapsed() < Duration::from_secs(20)) { return; }
         }
-        let browser_token = || async {
-            let cookies = native_call("cookies", json!({}), 5).await.ok()?;
-            Some(reply_cookie_digests(&cookies)?.remove("_t"))
-        };
-        let Some(original_token) = browser_token().await else { return };
-        let confirm = include_str!("confirm-session-expiry.js");
-        let script = format!("({confirm})({FORUM_DOCUMENT})");
-        if native_call("evaluate", json!({"isolated":true, "script":script}), 20).await.ok() != Some(json!(true)) {
-            return;
-        }
-        // A foreground login, site window or account switch always takes precedence over a passive read.
+        let Some(guest) = self.observe_guest_session(app, generation, navigation, false).await else { return };
+        // Give an interactive window priority. It checks its own guest document in the new navigation.
         let Ok(_verify) = self.verify_lock.try_lock() else { return };
-        let Ok(_account) = self.account_lock.try_write() else { return };
-        let Ok(_nav) = self.nav_lock.try_write() else { return };
-        let Ok(_cookies) = self.cookie_lock.try_lock() else { return };
-        if browser_token().await != Some(original_token) ||
-            self.passive_identity(generation, navigation).as_ref() != Some(&identity) { return; }
+        self.expire_confirmed_session(app, guest).await;
+    }
+
+    // Called with verify_lock held and without any navigation or account lock.
+    async fn expire_confirmed_session(&self, app: &AppHandle, guest: ConfirmedGuestSession) {
+        let _account = self.account_lock.write().await;
+        let _nav = self.nav_lock.write().await;
+        let _cookies = self.cookie_lock.lock().await;
+        if self.passive_identity(guest.generation, guest.navigation).as_ref() != Some(&guest.identity) ||
+            Self::browser_session_token().await != Some(guest.browser_token) { return; }
         if let Err(error) = native_call("resetAccountBrowser", json!({}), 10).await {
             emit_diag(app, "ERROR", "AUTH", "SessionExpired", "关闭旧账号网页失败", Some(&error));
         }
@@ -3543,10 +3574,13 @@ impl BridgeEngine {
         {
             let mut rt = self.inner.lock().unwrap();
             rt.last_seeded_token.clear();
+            rt.last_user_window = None;
+            rt.cf_attention_notified = false;
             rt.last_challenge_url = None;
         }
+        let _ = app.emit("lindo://cf-attention-needed", false);
         self.set_dock_badge(0).await;
-        emit_diag(app, "INFO", "AUTH", "SessionExpired", "站点会话接口和论坛首页均确认访客身份", None);
+        emit_diag(app, "INFO", "AUTH", "SessionExpired", "站点会话接口和论坛页面均确认游客身份，已切换至访客模式", None);
         let _ = app.emit("lindo://state-updated", ());
     }
 
@@ -4150,7 +4184,17 @@ impl BridgeEngine {
         // A pending background sync must see either the old account or the committed new identity.
         let _cookies = if changes_account { Some(self.cookie_lock.lock().await) } else { None };
         let previous = if changes_account { Some(self.begin_account_change().await?) } else { None };
-        let mut result = self.run_verify_loop(app, window, is_dark).await;
+        let mut result = match self.run_verify_loop(app, window, is_dark).await {
+            Ok(SiteWindowResult::SessionExpired(guest)) => {
+                let _ = native_call("hide", json!({}), 5).await;
+                drop(_cookies);
+                drop(_navigation);
+                drop(_account);
+                self.expire_confirmed_session(app, guest).await;
+                return Ok(false);
+            }
+            result => result.map(|outcome| matches!(outcome, SiteWindowResult::Completed)),
+        };
         if !matches!(result, Ok(true)) {
             let _ = native_call("hide", json!({}), 5).await;
             if let Some(cookies) = previous {
@@ -4298,7 +4342,7 @@ impl BridgeEngine {
         app: &AppHandle,
         window: SiteWindow<'_>,
         is_dark: bool,
-    ) -> Result<bool, String> {
+    ) -> Result<SiteWindowResult, String> {
         native_call("init", json!({}), 10).await?;
         self.inner.lock().unwrap().initialized = true;
         let needs_user = !matches!(window, SiteWindow::Verification);
@@ -4319,7 +4363,7 @@ impl BridgeEngine {
                 if !me.is_challenge {
                     let profile = Self::extract_current_user(&me.body)
                         .ok_or("凭证校验未通过，请重新登录")?;
-                    return Ok(self.commit_browser_login(app, profile).await?.is_some());
+                    return Ok(if self.commit_browser_login(app, profile).await?.is_some() { SiteWindowResult::Completed } else { SiteWindowResult::Closed });
                 }
                 "https://linux.do/".to_string()
             }
@@ -4333,11 +4377,13 @@ impl BridgeEngine {
             let login_probe = include_str!("../../../composeApp/src/androidMain/assets/visible-login-session.js");
             format!("JSON.parse(({})({}, {FORUM_DOCUMENT}))", login_probe.trim(), json!(leaving))
         } else {
-            format!("({DESKTOP_VERIFY_PAGE_PROBE_JS})(document)")
+            let inspect_identity = if self.state.lock().unwrap().current_user.is_some() { FORUM_DOCUMENT } else { "null" };
+            format!("({DESKTOP_VERIFY_PAGE_PROBE_JS})(document, {inspect_identity})")
         };
         let mut check = format!("window.__lindoLeavingNonce === {} ? null : ({probe})", json!(leaving));
         let mut identity_ready_since = None;
         let mut reported_cookie_wait = false;
+        let mut guest_checked = false;
         let mut challenge_active = false;
         let mut fallback_to_root_attempted = false;
         let mut settled_subpath_non_forum_ticks: u8 = 0;
@@ -4358,16 +4404,16 @@ impl BridgeEngine {
                 challenge_active = false;
                 settled_subpath_non_forum_ticks = 0;
             }
-            if closed && needs_user { return Ok(false); }
+            if closed && needs_user { return Ok(SiteWindowResult::Closed); }
             if !loading && status["error"].as_str().is_some_and(|error| !error.is_empty()) {
-                if closed { return Ok(false); }
+                if closed { return Ok(SiteWindowResult::Closed); }
                 return Err("站点页面未能加载，请检查连接后重试".into());
             }
             // If verification targeted a restricted/deleted sub-path (e.g. /t/3304843) and Discourse origin
             // returned a non-challenge HTTP 403/404/410 after Turnstile passed, redirect once to forum root
             // so verification completes cleanly on a genuine 200 OK Discourse document instead of trapping the user.
             if Self::should_fallback_verify_subpath_to_root(&target, &status, needs_user, fallback_to_root_attempted) {
-                if closed { return Ok(false); }
+                if closed { return Ok(SiteWindowResult::Closed); }
                 fallback_to_root_attempted = true;
                 settled_subpath_non_forum_ticks = 0;
                 target = "https://linux.do/".to_string();
@@ -4384,7 +4430,7 @@ impl BridgeEngine {
             if Self::should_skip_verify_evaluate(&status, needs_user) {
                 challenge_active = true;
                 next_poll_delay = Self::verify_poll_interval_for_state(loading, origin_committed, needs_user, true);
-                if closed { return Ok(false); }
+                if closed { return Ok(SiteWindowResult::Closed); }
                 continue;
             }
             next_poll_delay = Self::verify_poll_interval_for_state(loading, origin_committed, needs_user, challenge_active);
@@ -4393,12 +4439,12 @@ impl BridgeEngine {
                     consecutive_eval_errors = 0;
                     page
                 }
-                Err(_) if closed => return Ok(false),
+                Err(_) if closed => return Ok(SiteWindowResult::Closed),
                 Err(_) if loading => continue,
                 Err(error) => {
                     let recheck = native_call("status", json!({}), 3).await.ok();
                     if recheck.as_ref().is_some_and(|s| s["cancelled"] == true) {
-                        return Ok(false);
+                        return Ok(SiteWindowResult::Closed);
                     }
                     if recheck.as_ref().is_some_and(|s| s["loading"] == true) {
                         next_poll_delay = Self::verify_poll_interval(true, false, needs_user);
@@ -4436,6 +4482,14 @@ impl BridgeEngine {
                     _ => continue,
                 }
             } else {
+                if !guest_checked && page["guest"] == true {
+                    guest_checked = true;
+                    let generation = self.session_generation.load(Ordering::Acquire);
+                    let navigation = self.nav_nonce_seq.load(Ordering::Acquire);
+                    if let Some(guest) = self.observe_guest_session(app, generation, navigation, true).await {
+                        return Ok(SiteWindowResult::SessionExpired(guest));
+                    }
+                }
                 challenge_active = page["challenge"] == true;
                 if challenge_active && !loading {
                     settled_subpath_non_forum_ticks = 0;
@@ -4472,7 +4526,7 @@ impl BridgeEngine {
                 // already be ready on the first poll, without an intermediate challenge.
                 match Self::verification_result_with_status(&page, &status, closed) {
                     Some(true) => (),
-                    Some(false) => return Ok(false),
+                    Some(false) => return Ok(SiteWindowResult::Closed),
                     None => continue,
                 }
             }
@@ -4509,12 +4563,12 @@ impl BridgeEngine {
             }
             let _ = app.emit("lindo://cf-attention-needed", false);
             emit_diag(app, "INFO", "AUTH", "SiteWindow", "站点页面已就绪，将继续使用当前 WebView", None);
-            return Ok(true);
+            return Ok(SiteWindowResult::Completed);
         }
         if identity_ready_since.is_some() {
             return Err("站点已识别账号，但浏览器尚未保存登录会话，请重新打开登录".into());
         }
-        Ok(false)
+        Ok(SiteWindowResult::Closed)
     }
 
     fn extract_current_user(body: &str) -> Option<UserProfile> {

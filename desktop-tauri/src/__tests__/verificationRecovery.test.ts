@@ -182,6 +182,49 @@ it.each([
   }
 });
 
+it("shows the existing re-login action when a security window confirms an expired account", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("IntersectionObserver", class { observe() {} unobserve() {} disconnect() {} });
+  let expired = false;
+  let closeWindow!: (value: boolean) => void;
+  const windowResult = new Promise<boolean>(resolve => { closeWindow = resolve; });
+  invoke.mockReset().mockImplementation(async (cmd: string, args) => {
+    if (cmd === "bootstrap_state") return {
+      platform: "macos", isAuthorized: !expired,
+      state: expired ? { expiredUsername: "reader" } : { currentUser: { username: "reader" } },
+    };
+    if (cmd === "site_verify") return windowResult;
+    if (cmd === "site_request") {
+      if (args.url.includes("/session/current.json")) return { status: 404, body: "" };
+      return { status: 200, body: "{}" };
+    }
+    return {};
+  });
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(React.createElement(App)));
+    await act(async () => listeners.get("lindo://cf-attention-needed")!({ payload: true }));
+    const shield = host.querySelector<HTMLButtonElement>('[data-testid="siderail-shield-verify"]');
+    expect(shield).toBeTruthy();
+    await act(async () => shield!.click());
+    expired = true;
+    await act(async () => {
+      listeners.get("lindo://cf-attention-needed")!({ payload: false });
+      listeners.get("lindo://state-updated")!({ payload: null });
+      closeWindow(false);
+    });
+    expect(host.textContent).toContain("@reader 登录已过期");
+    expect([...host.querySelectorAll("button")].some(el => el.textContent === "重新登录")).toBe(true);
+    expect(host.querySelector('[data-testid="siderail-shield-verify"]')).toBeNull();
+    expect(invoke.mock.calls.filter(([cmd]) => cmd === "site_verify")).toHaveLength(1);
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
 it("ignores old attention while reconnecting and accepts a new verification round", () => {
   const recovering = verificationStatus(initialVerificationStatus, {
     type: "progress", event: { round: 7, stage: "recovering", visible: false },
