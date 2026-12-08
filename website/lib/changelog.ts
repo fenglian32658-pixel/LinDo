@@ -7,6 +7,13 @@ export type Release = {
 
 export const CHANGELOG: Release[] = [
   {
+    date: "2026-12-08",
+    version: "v1.1.47",
+    items: [
+      "修复桌面端登录过期后仍提示安全验证的问题。确认会话已过期时，客户端会自动关闭验证窗口并提示重新登录。",
+    ],
+  },
+  {
     date: "2026-12-07",
     version: "v1.1.46",
     items: [
