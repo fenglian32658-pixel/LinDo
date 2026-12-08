@@ -8628,6 +8628,7 @@ export const ConfirmDialog: React.FC<{
   title: string;
   detail?: string;
   confirmLabel: string;
+  cancelLabel?: string;
   destructive?: boolean;
   alternateLabel?: string;
   onAlternate?: () => void;
@@ -8637,6 +8638,7 @@ export const ConfirmDialog: React.FC<{
   title,
   detail,
   confirmLabel,
+  cancelLabel = "取消",
   destructive,
   alternateLabel,
   onAlternate,
@@ -8683,7 +8685,7 @@ export const ConfirmDialog: React.FC<{
           className="lindo-interactive rounded-xl px-4 py-1.5 text-[13px] font-medium"
           style={{ color: "var(--ink-secondary)" }}
         >
-          取消
+          {cancelLabel}
         </button>
         <button
           type="button"

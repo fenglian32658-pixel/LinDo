@@ -186,7 +186,7 @@ it("a late lookup cannot reinsert old text after clearing a restored draft", asy
   expect(onClose).toHaveBeenCalledTimes(1); expect(local).toBeUndefined(); expect(remote).toBeNull();
 });
 
-it("preserves another floor's cloud draft and prompts for a new topic with only a title", async () => {
+it("preserves another floor's cloud draft and silently saves a new topic with only a title on close", async () => {
   remote = serverReply("另一楼", 3);
   await open(); await typeField(body(), "临时回复"); await tick(500); await typeField(body(), ""); await close();
   expect(deleteCloudDraft).not.toHaveBeenCalled(); expect(remote?.raw).toBe("另一楼");
@@ -195,8 +195,7 @@ it("preserves another floor's cloud draft and prompts for a new topic with only 
   await open({ action: "NEW_TOPIC" });
   await typeField(host.querySelector<HTMLInputElement>('input[placeholder="话题标题"]')!, "保留这个标题");
   await typeField(body(), "先写正文"); await typeField(body(), ""); await close();
-  expect(host.textContent).toContain("保存草稿？");
-  await act(async () => [...host.querySelectorAll("button")].find(b => b.textContent === "保存")!.click());
+  expect(host.textContent).not.toContain("保存草稿？");
   expect(local?.title).toBe("保留这个标题"); expect(local?.raw).toBe("");
 });
 
@@ -225,8 +224,10 @@ it("does not autosave discarded text while a failed cloud deletion awaits a choi
   remote = serverReply("已同步的草稿");
   vi.mocked(deleteCloudDraft).mockRejectedValueOnce(new Error("offline"));
   await open(); await typeField(body(), "已经放弃的修改"); await tick(500);
-  await close();
-  await act(async () => [...host.querySelectorAll("button")].find(b => b.textContent === "不保存")!.click());
+  await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="放弃草稿"]')!.click());
+  expect(host.textContent).toContain("放弃当前草稿？");
+  const confirmDiscard = [...host.querySelectorAll("button")].filter(b => b.textContent?.trim() === "放弃草稿").pop()!;
+  await act(async () => confirmDiscard.click());
   expect(host.textContent).toContain("云端草稿未清除");
   await tick(3000);
   expect(local).toBeUndefined(); expect(saveCloudDraft).not.toHaveBeenCalled();

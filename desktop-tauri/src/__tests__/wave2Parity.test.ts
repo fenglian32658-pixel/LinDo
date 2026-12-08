@@ -655,17 +655,17 @@ describe("P1-4, P1-5, P1-6: Composer drafts/conflicts, interactive builders, [bg
     });
     expect(el.textContent).toContain("站内自定义");
 
-    // Discard ("不保存") deletes BOTH local AND cloud draft!
-    const closeBtn = el.querySelector<HTMLButtonElement>('button[title="关闭"]')!;
+    // Explicit discard ("放弃草稿") confirms and deletes BOTH local AND cloud draft!
+    const discardTrigger = el.querySelector<HTMLButtonElement>('button[aria-label="放弃草稿"]')!;
     act(() => {
-      closeBtn.click();
+      discardTrigger.click();
     });
-    act(() => {
-      closeBtn.click();
-    });
-    expect(el.textContent).toContain("保存草稿？");
+    expect(el.textContent).toContain("放弃当前草稿？");
+    const confirmBtns = Array.from(el.querySelectorAll("button")).filter((b) =>
+      (b.textContent || "").trim() === "放弃草稿"
+    );
     await act(async () => {
-      findButtonByText(el, "不保存")!.click();
+      confirmBtns[confirmBtns.length - 1]!.click();
       await Promise.resolve();
     });
     await flushPromises();

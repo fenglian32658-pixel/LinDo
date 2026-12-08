@@ -597,4 +597,57 @@ class ComposerAndSafetyTest {
         pendingProceed?.invoke()
         assertEquals(303, navigatedToTopicId)
     }
+
+    @Test fun inlineMentionSupportsChinesePrefixFullWidthAtAndSkipsEmails() {
+        val (cjkReplaced, cjkCursor) = do_.linux.lindo.ui.insertSnippetAtCursorWithMentionBoundary(
+            text = "感谢@neo",
+            selectionMin = 6,
+            selectionMax = 6,
+            snippet = "@Neo ",
+            replaceMention = true
+        )
+        assertEquals("感谢@Neo ", cjkReplaced)
+        assertEquals(7, cjkCursor)
+
+        val (fullWidthReplaced, _) = do_.linux.lindo.ui.insertSnippetAtCursorWithMentionBoundary(
+            text = "测试＠john.d",
+            selectionMin = 9,
+            selectionMax = 9,
+            snippet = "@john.doe ",
+            replaceMention = true
+        )
+        assertEquals("测试@john.doe ", fullWidthReplaced)
+
+        val (emailUnchanged, _) = do_.linux.lindo.ui.insertSnippetAtCursorWithMentionBoundary(
+            text = "test@gmail",
+            selectionMin = 10,
+            selectionMax = 10,
+            snippet = "@Neo ",
+            replaceMention = true
+        )
+        assertEquals("test@gmail@Neo ", emailUnchanged)
+    }
+
+    @Test fun sameSequenceNewerLocalDraftDoesNotTriggerFalseCloudConflict() = runTest {
+        val account = owner()
+        val local = ComposerDraft(
+            owner = account,
+            key = "new_topic",
+            action = ComposerAction.NEW_TOPIC,
+            title = "本地标题",
+            raw = "本地较新的未同步修改",
+            tags = listOf("开源推广", "LINUX-DO"),
+            sequence = 12
+        )
+        LocalComposerDrafts.save(local)
+        LocalComposerDrafts.recordSequence(account, local.key, 12)
+        val session = ComposerDraftSession(local)
+        withTransport({ _, _, _ ->
+            200 to """{"draft_sequence":12,"draft":{"title":"本地标题","reply":"旧版云端内容","tags":["LINUX-DO","开源推广"]}}"""
+        }) {
+            assertNull(session.prepareWithRemote())
+            assertEquals("本地较新的未同步修改", session.current.raw)
+            assertEquals(12, session.savedSequence)
+        }
+    }
 }

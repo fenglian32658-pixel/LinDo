@@ -43,11 +43,16 @@ import type {
   UserProfile,
 } from "./types";
 import { parseInternalTopicLink } from "./cooked";
-import { extractUsernameFromAvatarUrl } from "./palette";
+import { extractUsernameFromAvatarUrl, resolveForumAssetUrl } from "./palette";
 import { diagLog } from "./diagnostics";
 import { FORUM_CONNECTION_PENDING } from "./verificationStatus";
 import { parseForumTemplates } from "./composerTemplates";
-import { clearForumMediaBlobCache } from "./forumMedia";
+import {
+  clearForumMediaBlobCache,
+  getCachedUploadShortUrl,
+  registerShortUrlResolver,
+  rememberUploadShortUrl,
+} from "./forumMedia";
 import { registerCustomSiteEmojis } from "./markdownPreview";
 import {
   ScreenTrackController,
@@ -667,14 +672,119 @@ export async function uploadMediaToSite(
     undefined,
     { method: "POST", path: "/uploads.json", status: res.status, durationMs, note: `${Math.max(1, Math.round(approxBytes / 1024))}KB` }
   );
+  const shortUrl = String(parsed.short_url || parsed.url || "");
+  const url = String(parsed.url || parsed.short_url || "");
+  if (shortUrl.startsWith("upload://") && url && !url.includes("/uploads/short-url/")) {
+    rememberUploadShortUrl(shortUrl, url);
+  }
   return {
-    shortUrl: String(parsed.short_url || parsed.url || ""),
-    url: String(parsed.url || parsed.short_url || ""),
+    shortUrl,
+    url,
     width: Number(parsed.width || 0),
     height: Number(parsed.height || 0),
     originalFilename: String(parsed.original_filename || filename),
   };
 }
+
+const inflightShortUrlLookups = new Map<string, Promise<string | null>>();
+
+/**
+ * Resolves Discourse `upload://<hash>.<ext>` short URLs into canonical CDN / image URLs via official
+ * `POST https://linux.do/uploads/lookup-urls`, avoiding cross-origin 302 CORS errors on `/uploads/short-url/...`.
+ */
+export async function lookupUploadShortUrls(
+  shortUrls: string[]
+): Promise<Record<string, string>> {
+  const resolved: Record<string, string> = {};
+  const uniqueMissing: string[] = [];
+  const pendingPromises: Array<Promise<void>> = [];
+
+  for (const raw of shortUrls) {
+    const key = (raw || "").trim();
+    if (!key.startsWith("upload://")) continue;
+    const cached = getCachedUploadShortUrl(key);
+    if (cached) {
+      resolved[key] = cached;
+      continue;
+    }
+    const existing = inflightShortUrlLookups.get(key);
+    if (existing) {
+      pendingPromises.push(
+        existing.then((url) => {
+          if (url) resolved[key] = url;
+        })
+      );
+      continue;
+    }
+    if (!uniqueMissing.includes(key)) {
+      uniqueMissing.push(key);
+    }
+  }
+
+  if (uniqueMissing.length > 0) {
+    const batch = uniqueMissing.slice(0, 50);
+    const batchPromise = (async (): Promise<Record<string, string>> => {
+      const form: Record<string, string> = {};
+      batch.forEach((u, idx) => {
+        form[`short_urls[${idx}]`] = u;
+      });
+      try {
+        const res = await siteRequest(
+          "https://linux.do/uploads/lookup-urls",
+          "POST",
+          form,
+          { "Discourse-Background": "true" },
+          { silentDiag: true }
+        );
+        if (res.status < 200 || res.status >= 300 || res.isChallenge || res.isUnauthenticated) {
+          return {};
+        }
+        const parsed = safeJson(res.body);
+        const list: any[] = Array.isArray(parsed)
+          ? parsed
+          : Array.isArray(parsed?.uploads)
+            ? parsed.uploads
+            : [];
+        const found: Record<string, string> = {};
+        for (const item of list) {
+          const sUrl = String(item?.short_url || "").trim();
+          const target = String(item?.url || "").trim();
+          if (sUrl.startsWith("upload://") && target && !target.includes("/uploads/short-url/")) {
+            const fullUrl = resolveForumAssetUrl(target);
+            if (fullUrl) {
+              rememberUploadShortUrl(sUrl, fullUrl);
+              found[sUrl] = fullUrl;
+            }
+          }
+        }
+        return found;
+      } catch {
+        return {};
+      }
+    })();
+
+    for (const key of batch) {
+      const itemPromise = batchPromise
+        .then((map) => map[key] ?? null)
+        .finally(() => {
+          if (inflightShortUrlLookups.get(key) === itemPromise) {
+            inflightShortUrlLookups.delete(key);
+          }
+        });
+      inflightShortUrlLookups.set(key, itemPromise);
+    }
+
+    const batchFound = await batchPromise;
+    Object.assign(resolved, batchFound);
+  }
+
+  if (pendingPromises.length > 0) {
+    await Promise.all(pendingPromises);
+  }
+  return resolved;
+}
+
+registerShortUrlResolver(lookupUploadShortUrls);
 
 function safeJson(raw: string): any {
   try {
@@ -3419,9 +3529,13 @@ export async function searchTopicsForLinkPicker(query: string): Promise<Communit
   return full.posts.slice(0, 12);
 }
 
-export async function searchUsersForMention(term: string): Promise<MentionUserCandidate[]> {
-  const clean = term.trim().replace(/^@/, "");
-  const url = `https://linux.do/u/search/users.json?term=${encodeURIComponent(clean)}&include_groups=true&limit=8`;
+export async function searchUsersForMention(
+  term: string,
+  topicId?: number | null
+): Promise<MentionUserCandidate[]> {
+  const clean = term.trim().replace(/^[@＠]/, "");
+  const topicParam = topicId && topicId > 0 ? `&topic_id=${topicId}` : "";
+  const url = `https://linux.do/u/search/users.json?term=${encodeURIComponent(clean)}&include_groups=true&include_mentionable_groups=true&limit=8${topicParam}`;
   const data = await getJsonOrThrow(url);
   const users: MentionUserCandidate[] = (data?.users ?? []).map((u: any) => ({
     username: String(u.username || ""),

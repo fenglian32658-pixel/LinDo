@@ -9,10 +9,22 @@ interface MentionSuggestionsProps {
   id: string;
   items: MentionUserCandidate[];
   active: number;
+  loading?: boolean;
+  query?: string;
   onChoose: (index: number) => void;
 }
 
-export function MentionSuggestions({ editor, start, end, id, items, active, onChoose }: MentionSuggestionsProps) {
+export function MentionSuggestions({
+  editor,
+  start,
+  end,
+  id,
+  items,
+  active,
+  loading = false,
+  query = "",
+  onChoose,
+}: MentionSuggestionsProps) {
   const menu = useRef<HTMLDivElement>(null);
 
   useLayoutEffect(() => {
@@ -34,7 +46,8 @@ export function MentionSuggestions({ editor, start, end, id, items, active, onCh
       const style = getComputedStyle(field);
       for (const key of ["font-family", "font-size", "font-weight", "font-style", "font-stretch", "font-kerning",
         "font-feature-settings", "font-variation-settings", "letter-spacing", "word-spacing", "line-height", "text-align", "text-indent", "text-transform",
-        "direction", "tab-size", "white-space", "overflow-wrap", "word-break", "padding"]) {
+        "direction", "tab-size", "white-space", "overflow-wrap", "word-break",
+        "padding-top", "padding-right", "padding-bottom", "padding-left"]) {
         mirror.style.setProperty(key, style.getPropertyValue(key));
       }
       mirror.style.width = field.clientWidth + "px";
@@ -71,7 +84,7 @@ export function MentionSuggestions({ editor, start, end, id, items, active, onCh
       field.removeEventListener("scroll", measure);
       mirror.remove();
     };
-  }, [editor, start, end, items]);
+  }, [editor, start, end, items, loading, query]);
 
   useLayoutEffect(() => {
     const list = menu.current;
@@ -87,17 +100,27 @@ export function MentionSuggestions({ editor, start, end, id, items, active, onCh
     <div ref={menu} id={id} role="listbox" aria-label="提及成员"
       className="absolute z-30 overflow-y-auto overscroll-contain rounded-xl p-1 shadow-lg lindo-scroll"
       style={{ visibility: "hidden", backgroundColor: "var(--card-surface)", border: "1px solid var(--hairline)" }}>
-      {items.map((user, index) => (
-        <button type="button" role="option" id={id + "-" + index} aria-selected={index === active}
-          key={(user.isGroup ? "group:" : "user:") + user.username} tabIndex={-1}
-          onMouseDown={event => event.preventDefault()} onClick={() => onChoose(index)}
-          className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12.5px] hover:brightness-110"
-          style={{ backgroundColor: index === active ? "var(--active-chip-bg)" : undefined, color: index === active ? "var(--active-chip-text)" : "var(--ink-primary)" }}>
-          <span aria-hidden="true"><AvatarWithFlair username={user.username} avatarTemplate={user.avatarTemplate} sizePx={22} /></span>
-          <span className="truncate font-medium">@{user.username}</span>
-          {user.name && user.name !== user.username && <span className="truncate text-[11.5px]" style={{ color: "var(--ink-tertiary)" }}>{user.name}</span>}
-        </button>
-      ))}
+      {items.length > 0 ? (
+        items.map((user, index) => (
+          <button type="button" role="option" id={id + "-" + index} aria-selected={index === active}
+            key={(user.isGroup ? "group:" : "user:") + user.username} tabIndex={-1}
+            onMouseDown={event => event.preventDefault()} onClick={() => onChoose(index)}
+            className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12.5px] hover:brightness-110"
+            style={{ backgroundColor: index === active ? "var(--active-chip-bg)" : undefined, color: index === active ? "var(--active-chip-text)" : "var(--ink-primary)" }}>
+            <span aria-hidden="true"><AvatarWithFlair username={user.username} avatarTemplate={user.avatarTemplate} sizePx={22} /></span>
+            <span className="truncate font-medium">@{user.username}</span>
+            {user.name && user.name !== user.username && <span className="truncate text-[11.5px]" style={{ color: "var(--ink-tertiary)" }}>{user.name}</span>}
+          </button>
+        ))
+      ) : (
+        <div className="px-2.5 py-2 text-[12px]" style={{ color: "var(--ink-tertiary)" }}>
+          {loading
+            ? "正在查找成员..."
+            : query
+              ? `未找到匹配「@${query}」的成员`
+              : "继续输入用户名或昵称搜索成员"}
+        </div>
+      )}
     </div>
   );
 }

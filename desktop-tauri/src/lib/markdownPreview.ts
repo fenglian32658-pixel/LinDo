@@ -13,6 +13,8 @@
  * - Inline code, bold, italic, strikethrough, links, bare URLs, `@mentions`, site shortcode emojis, hard breaks
  */
 
+import { getCachedUploadShortUrl } from "./forumMedia";
+
 const SHORTCODE_TO_UNICODE: Record<string, string> = {
   distorted_face: "🫠",
   tada: "🎉",
@@ -101,6 +103,8 @@ function resolvePreviewImageUrl(
   const trimmed = rawUrl.trim();
   if (previewMap[trimmed]) return previewMap[trimmed];
   if (trimmed.startsWith("upload://")) {
+    const cached = getCachedUploadShortUrl(trimmed);
+    if (cached) return cached;
     return `https://linux.do/uploads/short-url/${trimmed.slice("upload://".length)}`;
   }
   if (trimmed.startsWith("//")) return `https:${trimmed}`;
@@ -152,6 +156,7 @@ function renderInlineMarkdown(
     const pctMatch = meta.match(/(\d{2,3})%/);
     const dimMatch = meta.match(/(\d+)x(\d+)/);
     let style = "max-width:100%;height:auto;border-radius:8px;margin:6px 0;";
+    const dimAttrs = dimMatch ? ` width="${dimMatch[1]}" height="${dimMatch[2]}"` : "";
     if (pctMatch) {
       const pct = Math.max(15, Math.min(100, Number(pctMatch[1])));
       if (dimMatch) {
@@ -162,7 +167,7 @@ function renderInlineMarkdown(
       }
     }
     return stash(
-      `<img alt="${escapeAttr(altText)}" src="${escapeAttr(resolvedSrc)}" style="${style}" />`
+      `<img alt="${escapeAttr(altText)}" src="${escapeAttr(resolvedSrc)}"${dimAttrs} style="${style}" />`
     );
   });
 

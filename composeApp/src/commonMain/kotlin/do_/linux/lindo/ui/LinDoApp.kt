@@ -675,7 +675,7 @@ private val smartUrlTopicRegex = Regex(
 )
 private val workbenchHeadingPrefixRegex = Regex("^#{1,6} $")
 private val workbenchExistingHeadingRegex = Regex("^#{1,6} ")
-private val workbenchMentionTailRegex = Regex("(^|\\s)(@[\\p{L}\\p{N}_-]*)$")
+private val workbenchMentionTailRegex = Regex("(^|[^A-Za-z0-9._%+-@＠])([@＠][\\p{L}\\p{N}_.-]*)$")
 private val workbenchProtectedPanguRegex = Regex(
     "```[\\s\\S]*?```|`[^`\\n]+`|!?\\[[^\\]]*\\]\\([^)]*\\)|<https?://[^>]+>|https?://\\S+|@[\\p{L}\\p{N}_-]+"
 )
@@ -18259,7 +18259,7 @@ internal fun LinDoMarkdownWorkbench(
                         updateTfv(newVal)
                         val cursor = newVal.selection.min.coerceIn(0, newVal.text.length)
                         val beforeCursor = newVal.text.substring(0, cursor)
-                        val mention = Regex("(?:^|[\\s])@([\\p{L}\\p{N}_-]*)$").find(beforeCursor)
+                        val mention = Regex("(?:^|[^A-Za-z0-9._%+-@＠])[@＠]([\\p{L}\\p{N}_.-]*)$").find(beforeCursor)
                         if (mention != null) {
                             inlineMentionActive = true
                             mentionSearchTerm = mention.groupValues[1]

@@ -347,6 +347,32 @@ static NSData *lindoConvertImageDataToPng(NSData *rawData) {
     }
 }
 
+static NSString *lindoSniffImageExtension(NSData *raw) {
+    if (raw.length < 12) return nil;
+    const uint8_t *b = (const uint8_t *)raw.bytes;
+    // PNG: 89 50 4E 47 0D 0A 1A 0A
+    if (b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47) return @"png";
+    // JPEG: FF D8 FF
+    if (b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF) return @"jpg";
+    // GIF: GIF87a / GIF89a
+    if (b[0] == 'G' && b[1] == 'I' && b[2] == 'F' && b[3] == '8') return @"gif";
+    // WebP: RIFF....WEBP
+    if (b[0] == 'R' && b[1] == 'I' && b[2] == 'F' && b[3] == 'F' &&
+        b[8] == 'W' && b[9] == 'E' && b[10] == 'B' && b[11] == 'P') return @"webp";
+    // BMP: BM
+    if (b[0] == 'B' && b[1] == 'M') return @"bmp";
+    // TIFF: II*\0 or MM\0*
+    if ((b[0] == 'I' && b[1] == 'I' && b[2] == 0x2A && b[3] == 0x00) ||
+        (b[0] == 'M' && b[1] == 'M' && b[2] == 0x00 && b[3] == 0x2A)) return @"tiff";
+    // HEIC / HEIF / AVIF ISO BMFF ftyp box
+    if (b[4] == 'f' && b[5] == 't' && b[6] == 'y' && b[7] == 'p') {
+        if ((b[8] == 'h' && b[9] == 'e' && b[10] == 'i') ||
+            (b[8] == 'm' && b[9] == 'i' && b[10] == 'f')) return @"heic";
+        if (b[8] == 'a' && b[9] == 'v' && b[10] == 'i' && b[11] == 'f') return @"avif";
+    }
+    return nil;
+}
+
 static NSDictionary *lindoReadLocalMediaFile(NSString *path, NSUInteger maxBytes) {
     if (!path.length) return nil;
     NSFileManager *fm = [NSFileManager defaultManager];
@@ -363,6 +389,18 @@ static NSDictionary *lindoReadLocalMediaFile(NSString *path, NSUInteger maxBytes
     NSString *ext = name.pathExtension.lowercaseString ?: @"";
     NSData *finalData = raw;
     NSString *mime = lindoMimeForExtension(ext);
+
+    // Feishu / Electron cache files sometimes omit extensions (e.g. `img_v3_...`); sniff magic bytes so they upload as images.
+    if ([mime isEqualToString:@"application/octet-stream"]) {
+        NSString *sniffedExt = lindoSniffImageExtension(raw);
+        if (sniffedExt.length > 0) {
+            ext = sniffedExt;
+            mime = lindoMimeForExtension(ext);
+            if (!name.pathExtension.length) {
+                name = [NSString stringWithFormat:@"%@.%@", name, ext];
+            }
+        }
+    }
 
     if (lindoNeedsPngConversion(ext)) {
         NSData *png = lindoConvertImageDataToPng(raw);
@@ -2028,9 +2066,19 @@ __attribute__((visibility("default"))) void lindo_bridge_command(long long reque
             BOOL onlyFileUrls = [p[@"onlyFileUrls"] boolValue];
             NSPasteboard *pb = [NSPasteboard generalPasteboard];
             NSMutableArray<NSDictionary *> *items = [NSMutableArray array];
+            NSMutableSet<NSString *> *seenPaths = [NSMutableSet set];
             NSString *source = @"none";
             const NSUInteger kMaxBytes = 20 * 1024 * 1024;
             const NSUInteger kMaxFiles = 10;
+
+            void (^tryAddPath)(NSString *) = ^(NSString *path) {
+                if (!path.length || items.count >= kMaxFiles || [seenPaths containsObject:path]) return;
+                NSDictionary *entry = lindoReadLocalMediaFile(path, kMaxBytes);
+                if (entry) {
+                    [seenPaths addObject:path];
+                    [items addObject:entry];
+                }
+            };
 
             NSDictionary *readOpts = @{ NSPasteboardURLReadingFileURLsOnlyKey: @YES };
             NSArray<NSURL *> *fileUrls = [pb readObjectsForClasses:@[NSURL.class] options:readOpts];
@@ -2038,13 +2086,29 @@ __attribute__((visibility("default"))) void lindo_bridge_command(long long reque
                 for (NSURL *u in fileUrls) {
                     if (items.count >= kMaxFiles) break;
                     if (!u.isFileURL) continue;
-                    NSDictionary *entry = lindoReadLocalMediaFile(u.path, kMaxBytes);
-                    if (entry) {
-                        [items addObject:entry];
-                    }
+                    tryAddPath(u.path);
                 }
                 if (items.count > 0) {
                     source = @"file-url";
+                }
+            }
+
+            // Legacy Electron / Chromium apps (including Feishu/Lark) may expose paths via `NSFilenamesPboardType`.
+            if (items.count == 0) {
+                #pragma clang diagnostic push
+                #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                id legacyPaths = [pb propertyListForType:NSFilenamesPboardType];
+                #pragma clang diagnostic pop
+                if ([legacyPaths isKindOfClass:NSArray.class]) {
+                    for (id pObj in (NSArray *)legacyPaths) {
+                        if (items.count >= kMaxFiles) break;
+                        if ([pObj isKindOfClass:NSString.class]) {
+                            tryAddPath((NSString *)pObj);
+                        }
+                    }
+                    if (items.count > 0) {
+                        source = @"file-url";
+                    }
                 }
             }
 
@@ -2054,32 +2118,69 @@ __attribute__((visibility("default"))) void lindo_bridge_command(long long reque
                 NSString *mime = nil;
                 NSString *ext = nil;
 
-                if ([types containsObject:NSPasteboardTypePNG]) {
-                    imgData = [pb dataForType:NSPasteboardTypePNG];
-                    mime = @"image/png";
-                    ext = @"png";
-                } else if ([types containsObject:@"com.compuserve.gif"]) {
-                    imgData = [pb dataForType:@"com.compuserve.gif"];
-                    mime = @"image/gif";
-                    ext = @"gif";
-                } else if ([types containsObject:@"public.jpeg"]) {
-                    imgData = [pb dataForType:@"public.jpeg"];
-                    mime = @"image/jpeg";
-                    ext = @"jpg";
-                } else if ([types containsObject:@"org.webmproject.webp"]) {
-                    imgData = [pb dataForType:@"org.webmproject.webp"];
-                    mime = @"image/webp";
-                    ext = @"webp";
-                } else if ([types containsObject:@"public.webp"]) {
-                    imgData = [pb dataForType:@"public.webp"];
-                    mime = @"image/webp";
-                    ext = @"webp";
-                } else if ([types containsObject:NSPasteboardTypeTIFF]) {
-                    NSData *tiff = [pb dataForType:NSPasteboardTypeTIFF];
-                    if (tiff.length > 0 && tiff.length <= kMaxBytes * 2) {
-                        imgData = lindoConvertImageDataToPng(tiff);
-                        mime = @"image/png";
-                        ext = @"png";
+                // Try every advertised image UTI in priority order, falling through if an app advertised a UTI lazily with empty data.
+                NSArray<NSArray<NSString *> *> *directFormats = @[
+                    @[NSPasteboardTypePNG, @"image/png", @"png"],
+                    @[@"com.compuserve.gif", @"image/gif", @"gif"],
+                    @[@"public.jpeg", @"image/jpeg", @"jpg"],
+                    @[@"org.webmproject.webp", @"image/webp", @"webp"],
+                    @[@"public.webp", @"image/webp", @"webp"],
+                ];
+                for (NSArray<NSString *> *spec in directFormats) {
+                    if ([types containsObject:spec[0]]) {
+                        NSData *candidate = [pb dataForType:spec[0]];
+                        if (candidate.length > 0 && candidate.length <= kMaxBytes) {
+                            imgData = candidate;
+                            mime = spec[1];
+                            ext = spec[2];
+                            break;
+                        }
+                    }
+                }
+
+                if (!imgData.length) {
+                    NSArray<NSString *> *convertibleTypes = @[
+                        @"public.heic",
+                        @"public.heif",
+                        @"com.microsoft.bmp",
+                        NSPasteboardTypeTIFF,
+                    ];
+                    for (NSString *uti in convertibleTypes) {
+                        if (![types containsObject:uti]) continue;
+                        NSData *rawImg = [pb dataForType:uti];
+                        if (rawImg.length > 0 && rawImg.length <= kMaxBytes * 2) {
+                            NSData *png = lindoConvertImageDataToPng(rawImg);
+                            if (png.length > 0 && png.length <= kMaxBytes) {
+                                imgData = png;
+                                mime = @"image/png";
+                                ext = @"png";
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                // Fallback via NSImage pasteboard reader (catches promised / custom-UTI screenshots from Feishu, Preview, macOS Screenshot).
+                if (!imgData.length && [NSImage canInitWithPasteboard:pb]) {
+                    NSImage *pbImage = [[NSImage alloc] initWithPasteboard:pb];
+                    if (pbImage) {
+                        CGImageRef cgImg = [pbImage CGImageForProposedRect:NULL context:nil hints:nil];
+                        if (cgImg) {
+                            NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:cgImg];
+                            NSData *png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+                            if (png.length > 0 && png.length <= kMaxBytes) {
+                                imgData = png;
+                                mime = @"image/png";
+                                ext = @"png";
+                            }
+                        } else if (pbImage.TIFFRepresentation.length > 0) {
+                            NSData *png = lindoConvertImageDataToPng(pbImage.TIFFRepresentation);
+                            if (png.length > 0 && png.length <= kMaxBytes) {
+                                imgData = png;
+                                mime = @"image/png";
+                                ext = @"png";
+                            }
+                        }
                     }
                 }
 
@@ -2095,6 +2196,33 @@ __attribute__((visibility("default"))) void lindo_bridge_command(long long reque
                         @"dataBase64": [imgData base64EncodedStringWithOptions:0]
                     }];
                     source = @"image-data";
+                }
+            }
+
+            // Last-resort HTML `<img src="file://...">` fallback (Feishu rich image copy sometimes only embeds local cache path in HTML).
+            if (items.count == 0 && !onlyFileUrls) {
+                NSString *html = [pb stringForType:NSPasteboardTypeHTML];
+                if (html.length > 0) {
+                    NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:@"<img[^>]+src=[\"'](file://[^\"']+)[\"']"
+                                                                                        options:NSRegularExpressionCaseInsensitive
+                                                                                          error:nil];
+                    NSArray<NSTextCheckingResult *> *matches = [re matchesInString:html options:0 range:NSMakeRange(0, html.length)];
+                    for (NSTextCheckingResult *m in matches) {
+                        if (items.count >= kMaxFiles) break;
+                        if (m.numberOfRanges < 2) continue;
+                        NSString *rawUrl = [html substringWithRange:[m rangeAtIndex:1]];
+                        NSURL *fileUrl = [NSURL URLWithString:rawUrl];
+                        if (!fileUrl) {
+                            NSString *encoded = [rawUrl stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLFragmentAllowedCharacterSet];
+                            if (encoded) fileUrl = [NSURL URLWithString:encoded];
+                        }
+                        if (fileUrl.isFileURL) {
+                            tryAddPath(fileUrl.path);
+                        }
+                    }
+                    if (items.count > 0) {
+                        source = @"html-file-url";
+                    }
                 }
             }
 

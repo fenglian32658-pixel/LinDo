@@ -33,6 +33,7 @@ import {
   fetchSiteCustomEmojis,
   fetchTopicDetail,
   getCachedTopicDetail,
+  lookupUploadShortUrls,
   publishReply,
   publishTopic,
   saveCloudDraft,
@@ -56,9 +57,9 @@ import {
 } from "../lib/composerMedia";
 import { optimizePanguSpacing, prepareCookedHtml } from "../lib/cooked";
 import { renderDiscourseMarkdownPreview } from "../lib/markdownPreview";
-import { observeCookedForumImages } from "../lib/forumMedia";
+import { getCachedUploadShortUrl, observeCookedForumImages } from "../lib/forumMedia";
 import { observeCookedRichContent } from "../lib/richDecorators";
-import { formatCompactCount, resolveCategoryVisual } from "../lib/palette";
+import { formatCompactCount, resolveCategoryVisual, resolveForumAssetUrl } from "../lib/palette";
 import { AvatarWithFlair, ConfirmDialog, isValidSearchQuery } from "./SecondaryScreens";
 
 interface ComposerModalProps {
@@ -81,12 +82,68 @@ interface ComposerModalProps {
   onTriggerVerify: () => void;
 }
 
+function normalizeDraftText(text: string): string {
+  return (text || "").replace(/\r\n?/g, "\n").trim();
+}
+
+function normalizeDraftTagsKey(tags: string[]): string {
+  return [...tags]
+    .map((t) => t.trim().toLowerCase())
+    .filter(Boolean)
+    .sort()
+    .join(",");
+}
+
 function matchesCloudDraft(remote: CloudDraftItem, request: ComposerLaunchRequest, value: Pick<LocalDraftRecord, "raw" | "title" | "tags" | "categoryId">) {
-  if (remote.action !== request.action || value.raw.trim() !== remote.raw.trim()) return false;
+  if (remote.action !== request.action || normalizeDraftText(value.raw) !== normalizeDraftText(remote.raw)) return false;
   if (request.action === "REPLY") return (remote.replyToPostNumber ?? null) === (request.replyToPostNumber ?? null);
-  return value.title.trim() === remote.title.trim() &&
-    (remote.categoryId == null || remote.categoryId === value.categoryId) &&
-    remote.tags.join(",") === value.tags.join(",");
+  return normalizeDraftText(value.title) === normalizeDraftText(remote.title) &&
+    (remote.categoryId == null || remote.categoryId <= 0 || remote.categoryId === value.categoryId) &&
+    normalizeDraftTagsKey(remote.tags) === normalizeDraftTagsKey(value.tags);
+}
+
+const DEFAULT_SHEET_HEIGHT_RATIO = 0.76;
+const MIN_SHEET_HEIGHT_RATIO = 0.45;
+const MAX_SHEET_HEIGHT_RATIO = 0.94;
+const SHEET_HEIGHT_STORAGE_KEY = "lindo_composer_sheet_ratio";
+const COMPOSER_VIEW_MODE_STORAGE_KEY = "lindo_composer_view_mode";
+const RECENT_MENTIONS_STORAGE_KEY = "lindo.recent_mentions.v1";
+
+function loadRecentMentionCandidates(): MentionUserCandidate[] {
+  try {
+    if (typeof localStorage === "undefined") return [];
+    const raw = localStorage.getItem(RECENT_MENTIONS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((u): u is MentionUserCandidate => Boolean(u && typeof u.username === "string" && u.username.trim()))
+      .slice(0, 8);
+  } catch {
+    return [];
+  }
+}
+
+function rememberRecentMentionCandidate(user: MentionUserCandidate): void {
+  if (!user.username.trim()) return;
+  try {
+    if (typeof localStorage === "undefined") return;
+    const prev = loadRecentMentionCandidates().filter(
+      (u) => u.username.toLowerCase() !== user.username.toLowerCase()
+    );
+    const next = [
+      {
+        username: user.username,
+        name: user.name,
+        avatarTemplate: user.avatarTemplate || "",
+        isGroup: Boolean(user.isGroup),
+      },
+      ...prev,
+    ].slice(0, 8);
+    localStorage.setItem(RECENT_MENTIONS_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // ignore storage quota errors
+  }
 }
 
 const QUICK_EMOJIS = [
@@ -262,8 +319,29 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
   const [raw, setRaw] = useState<string>(savedDraft?.raw ?? request.initialRaw ?? "");
   const [lastAppliedTemplate, setLastAppliedTemplate] = useState<string>("");
   const [tags, setTags] = useState<string[]>(savedDraft?.tags ?? request.initialTags ?? []);
-  const [viewMode, setViewMode] = useState<"SOURCE" | "SPLIT" | "PREVIEW">("SOURCE");
+  const [viewMode, setViewMode] = useState<"SOURCE" | "SPLIT" | "PREVIEW">(() => {
+    try {
+      const saved = localStorage.getItem(COMPOSER_VIEW_MODE_STORAGE_KEY);
+      if (saved === "SOURCE" || saved === "SPLIT") return saved;
+    } catch {
+      // ignore
+    }
+    if (typeof window !== "undefined" && window.innerWidth >= 1120 && request.action === "NEW_TOPIC") {
+      return "SPLIT";
+    }
+    return "SOURCE";
+  });
   const [replyQuoteExpanded, setReplyQuoteExpanded] = useState(false);
+  const [sheetHeightRatio, setSheetHeightRatio] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem(SHEET_HEIGHT_STORAGE_KEY) || 0);
+      if (saved >= MIN_SHEET_HEIGHT_RATIO && saved <= MAX_SHEET_HEIGHT_RATIO) return saved;
+    } catch {
+      // ignore
+    }
+    return DEFAULT_SHEET_HEIGHT_RATIO;
+  });
+  const [isSheetResizing, setIsSheetResizing] = useState(false);
   const [drawerHeight, setDrawerHeight] = useState<number>(() => {
     try {
       const saved = Number(localStorage.getItem("lindo_composer_drawer_h") || 0);
@@ -343,6 +421,7 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
   // Lottery 20-point confirmation state
   const [showLotteryConfirm, setShowLotteryConfirm] = useState(false);
   const [showExitConfirm, setShowExitConfirm] = useState(false);
+  const [showDiscardConfirm, setShowDiscardConfirm] = useState(false);
   const [originalEditRaw, setOriginalEditRaw] = useState<string>(request.initialRaw ?? "");
   const pendingProceedRef = useRef<(() => void) | null>(null);
 
@@ -388,12 +467,12 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
   const originalMeta = useRef({ title: request.initialTitle ?? "", categoryId: request.initialCategoryId, tags: request.initialTags ?? [] });
   const [editReason, setEditReason] = useState<string>("");
   const [inlineSuggest, setInlineSuggest] = useState<
-    | { kind: "MENTION"; query: string; startIdx: number; endIdx: number; items: MentionUserCandidate[]; active: number }
+    | { kind: "MENTION"; query: string; startIdx: number; endIdx: number; items: MentionUserCandidate[]; active: number; loading: boolean }
     | { kind: "EMOJI"; query: string; startIdx: number; endIdx: number; items: Array<{ code: string; label: string }>; active: number }
     | null
   >(null);
   const mentionListId = React.useId();
-  const showMentions = inlineSuggest?.kind === "MENTION" && inlineSuggest.items.length > 0;
+  const showMentions = inlineSuggest?.kind === "MENTION";
   const restoringEdit = request.action === "EDIT" && Boolean(request.draftKeyOverride || savedDraft);
   const needsOriginal = request.action === "EDIT" && (restoringEdit || !request.initialRaw);
   const [loadingRawEdit, setLoadingRawEdit] = useState(needsOriginal);
@@ -402,7 +481,9 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
   const bodyTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const drawerRef = useRef<HTMLDivElement | null>(null);
+  const sheetRef = useRef<HTMLDivElement | null>(null);
   const previewContainerRef = useRef<HTMLDivElement | null>(null);
+  const attemptedShortUrlsRef = useRef<Set<string>>(new Set());
   const rawRef = useRef<string>(raw);
   rawRef.current = raw;
   const liveMeta = useRef({ title, categoryId, tags });
@@ -515,6 +596,64 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
     window.addEventListener("mouseup", onUp);
   };
 
+  // 120fps DOM-direct vertical resize handle for 3/4-screen bottom sheet composer
+  const startSheetResize = (e: React.MouseEvent) => {
+    e.preventDefault();
+    const el = sheetRef.current;
+    if (!el) return;
+    const viewportH = Math.max(480, window.innerHeight || 800);
+    const startY = e.clientY;
+    const startH = el.getBoundingClientRect().height;
+    const minH = Math.max(420, Math.round(viewportH * MIN_SHEET_HEIGHT_RATIO));
+    const maxH = Math.round(viewportH * MAX_SHEET_HEIGHT_RATIO);
+    let latestRatio = Math.max(MIN_SHEET_HEIGHT_RATIO, Math.min(MAX_SHEET_HEIGHT_RATIO, startH / viewportH));
+    let rafId = 0;
+    setIsSheetResizing(true);
+
+    const onMove = (ev: MouseEvent) => {
+      const delta = startY - ev.clientY;
+      const nextH = Math.max(minH, Math.min(maxH, startH + delta));
+      latestRatio = Number((nextH / viewportH).toFixed(3));
+      if (rafId === 0) {
+        rafId = requestAnimationFrame(() => {
+          rafId = 0;
+          if (sheetRef.current) {
+            sheetRef.current.style.height = `${Math.round(nextH)}px`;
+          }
+        });
+      }
+    };
+
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+      if (rafId !== 0) cancelAnimationFrame(rafId);
+      setIsSheetResizing(false);
+      setSheetHeightRatio(latestRatio);
+      if (sheetRef.current) {
+        sheetRef.current.style.height = `${Math.round(latestRatio * 100)}vh`;
+      }
+      try {
+        localStorage.setItem(SHEET_HEIGHT_STORAGE_KEY, String(latestRatio));
+      } catch {
+        // ignore
+      }
+    };
+
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+
+  const toggleSheetExpanded = () => {
+    const nextRatio = sheetHeightRatio >= 0.88 ? DEFAULT_SHEET_HEIGHT_RATIO : 0.93;
+    setSheetHeightRatio(nextRatio);
+    try {
+      localStorage.setItem(SHEET_HEIGHT_STORAGE_KEY, String(nextRatio));
+    } catch {
+      // ignore
+    }
+  };
+
   // Load raw markdown when editing a post
   useEffect(() => {
     if (needsOriginal && request.postId) {
@@ -593,7 +732,7 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
     let cancelled = false;
     const timer = setTimeout(() => {
       setMentionLoading(true);
-      searchUsersForMention(mentionQuery)
+      searchUsersForMention(mentionQuery, request.topicId)
         .then((list) => {
           if (!cancelled) setMentionHits(list);
         })
@@ -608,7 +747,7 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [activePicker, mentionQuery]);
+  }, [activePicker, mentionQuery, request.topicId]);
 
   // Pre-load recent ~15 community topics & live search (1-char CJK supported!) for link picker
   useEffect(() => {
@@ -717,8 +856,20 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
 
         if (matchesCloudDraft(remote, request, { raw: rawRef.current, ...liveMeta.current })) {
           knownCloudSequence.current = sequence;
+          cloudDraftSeqRef.current = Math.max(cloudDraftSeqRef.current, sequence);
+          setCloudSequence(cloudDraftSeqRef.current);
         } else if (!matchesOpening) {
-          setCloudDraftConflict(remote);
+          const localBaseSeq = savedDraft?.sequence ?? 0;
+          if (savedDraft && localBaseSeq > 0 && sequence <= localBaseSeq) {
+            // Cloud draft has NOT advanced on another device (`remote.sequence <= savedDraft.sequence`):
+            // local draft is simply a newer unsynced continuation from this device, so keep it silently
+            // and let auto-sync push the newer revision without a false conflict banner!
+            knownCloudSequence.current = sequence;
+            cloudDraftSeqRef.current = Math.max(localBaseSeq, sequence);
+            setCloudSequence(cloudDraftSeqRef.current);
+          } else {
+            setCloudDraftConflict(remote);
+          }
         }
       })
       .catch(() => {});
@@ -746,6 +897,30 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
     return () => clearTimeout(timer);
   }, [request.action, hasDraftContent, saveCurrentLocal, writeLocal, submitting, clearFailure, cloudSequence, draftKey]);
 
+  const buildCloudDraftPayload = useCallback(
+    (snap: { raw: string; title: string; categoryId: number; tags: string[] }) =>
+      request.action === "NEW_TOPIC"
+        ? {
+            reply: snap.raw,
+            action: "createTopic",
+            title: snap.title,
+            categoryId: snap.categoryId,
+            tags: snap.tags,
+            archetypeId: "regular",
+            metaData: null,
+            composerTime: Date.now() - composerOpenedAtRef.current,
+            typingTime: firstTypedAtRef.current ? Date.now() - firstTypedAtRef.current : 0,
+          }
+        : {
+            reply: snap.raw,
+            action: "reply",
+            replyToPostNumber: request.replyToPostNumber ?? null,
+            composerTime: Date.now() - composerOpenedAtRef.current,
+            typingTime: firstTypedAtRef.current ? Date.now() - firstTypedAtRef.current : 0,
+          },
+    [request.action, request.replyToPostNumber]
+  );
+
   // Best-effort bidirectional Discourse cloud draft sync (debounced 2.8s, strictly non-blocking)
   useEffect(() => {
     if (request.action === "EDIT") return;
@@ -753,26 +928,7 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
     if (!cloudDraftKey || !cloudReady || cloudDraftConflict || submitting || cloudSavedContent === draftContent) return;
     let active = true;
     const timer = setTimeout(() => {
-      const payload =
-        request.action === "NEW_TOPIC"
-          ? {
-              reply: raw,
-              action: "createTopic",
-              title,
-              categoryId,
-              tags,
-              archetypeId: "regular",
-              metaData: null,
-              composerTime: Date.now() - composerOpenedAtRef.current,
-              typingTime: firstTypedAtRef.current ? Date.now() - firstTypedAtRef.current : 0,
-            }
-          : {
-              reply: raw,
-              action: "reply",
-              replyToPostNumber: request.replyToPostNumber ?? null,
-              composerTime: Date.now() - composerOpenedAtRef.current,
-              typingTime: firstTypedAtRef.current ? Date.now() - firstTypedAtRef.current : 0,
-            };
+      const payload = buildCloudDraftPayload({ raw, title, categoryId, tags });
       cloudSave.current = cloudSave.current.then(async () => {
         if (!active || closingDraft.current) return;
         const nextSeq = await saveCloudDraft({ draftKey: cloudDraftKey, sequence: cloudDraftSeqRef.current, data: payload });
@@ -787,30 +943,108 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
       }).catch(() => {});
     }, 2800);
     return () => { active = false; clearTimeout(timer); };
-  }, [cloudDraftKey, cloudReady, cloudDraftConflict, request, categoryId, title, raw, tags, submitting, hasDraftContent, clearFailure, draftContent, cloudSavedContent]);
+  }, [cloudDraftKey, cloudReady, cloudDraftConflict, request, categoryId, title, raw, tags, submitting, hasDraftContent, clearFailure, draftContent, cloudSavedContent, buildCloudDraftPayload]);
 
-  // Live inline `@` mention fetch when user types `@term` directly in the editor
+  // Local instant mention candidates (current topic participants + recently mentioned users)
+  const localMentionCandidates = useMemo(() => {
+    const out: MentionUserCandidate[] = [];
+    const seen = new Set<string>();
+    const push = (u: MentionUserCandidate) => {
+      const key = u.username.trim().toLowerCase();
+      if (!key || seen.has(key)) return;
+      if (currentUser?.username && key === currentUser.username.toLowerCase()) return;
+      seen.add(key);
+      out.push(u);
+    };
+    if (request.replyToUsername) {
+      push({
+        username: request.replyToUsername,
+        name: request.replyToDisplayName,
+        avatarTemplate: request.replyToAvatarTemplate || "",
+      });
+    }
+    const cachedTopic = request.topicId ? getCachedTopicDetail(request.topicId) : null;
+    if (cachedTopic?.posts) {
+      for (const p of cachedTopic.posts) {
+        if (p.username) {
+          push({
+            username: p.username,
+            name: p.displayName,
+            avatarTemplate: p.avatarTemplate || "",
+          });
+        }
+        if (out.length >= 6) break;
+      }
+    }
+    for (const r of loadRecentMentionCandidates()) {
+      push(r);
+      if (out.length >= 8) break;
+    }
+    return out;
+  }, [request.replyToUsername, request.replyToDisplayName, request.replyToAvatarTemplate, request.topicId, currentUser?.username]);
+
+  const filterLocalMentionCandidates = useCallback(
+    (q: string): MentionUserCandidate[] => {
+      const needle = q.trim().toLowerCase();
+      if (!needle) return localMentionCandidates.slice(0, 6);
+      return localMentionCandidates
+        .filter(
+          (u) =>
+            u.username.toLowerCase().includes(needle) ||
+            (u.name ? u.name.toLowerCase().includes(needle) : false)
+        )
+        .slice(0, 6);
+    },
+    [localMentionCandidates]
+  );
+
+  // Live inline `@` mention fetch when user types `@` or `@term` directly in the editor
   useEffect(() => {
     if (!inlineSuggest || inlineSuggest.kind !== "MENTION") return;
     const q = inlineSuggest.query;
     let alive = true;
     const timer = setTimeout(() => {
-      searchUsersForMention(q)
+      searchUsersForMention(q, request.topicId)
         .then((list) => {
           if (!alive) return;
+          const merged: MentionUserCandidate[] = [];
+          const seen = new Set<string>();
+          for (const item of list) {
+            const k = `${item.isGroup ? "g:" : "u:"}${item.username.toLowerCase()}`;
+            if (!seen.has(k)) {
+              seen.add(k);
+              merged.push(item);
+            }
+          }
+          if (merged.length === 0) {
+            for (const fallback of filterLocalMentionCandidates(q)) {
+              const k = `${fallback.isGroup ? "g:" : "u:"}${fallback.username.toLowerCase()}`;
+              if (!seen.has(k)) {
+                seen.add(k);
+                merged.push(fallback);
+              }
+            }
+          }
           setInlineSuggest((prev) =>
             prev && prev.kind === "MENTION" && prev.query === q
-              ? { ...prev, items: list.slice(0, 6), active: 0 }
+              ? { ...prev, items: merged.slice(0, 8), active: 0, loading: false }
               : prev
           );
         })
-        .catch(() => {});
+        .catch(() => {
+          if (!alive) return;
+          setInlineSuggest((prev) =>
+            prev && prev.kind === "MENTION" && prev.query === q
+              ? { ...prev, loading: false }
+              : prev
+          );
+        });
     }, 180);
     return () => {
       alive = false;
       clearTimeout(timer);
     };
-  }, [inlineSuggest?.kind, inlineSuggest?.query]);
+  }, [inlineSuggest?.kind, inlineSuggest?.query, request.topicId, filterLocalMentionCandidates]);
 
   const activeCategory = useMemo(
     () => categories.find((c) => c.id === categoryId) ?? postableTopCategories[0],
@@ -937,6 +1171,62 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
     }
   }, [cloudDraftKey, request, isNewTopic, writeLocal, finishExit]);
 
+  const saveDraftAndCloseSilently = useCallback(async () => {
+    if (closingDraft.current) return;
+    closingDraft.current = true;
+    setShowDiscardConfirm(false);
+    setShowExitConfirm(false);
+    try {
+      if (cloudDraftConflict) {
+        // Keep unresolved conflict untouched until user explicitly picks a version next open.
+        finishExit();
+        return;
+      }
+      const snapshot = { ...draftContent };
+      const baseSeq = cloudDraftSeqRef.current;
+      await saveCurrentLocal();
+      // Flush pending cloud sync in the background so closing within 2.8s never desyncs cloud vs local!
+      if (
+        cloudDraftKey &&
+        request.action !== "EDIT" &&
+        cloudReady &&
+        cloudSavedContent !== draftContent
+      ) {
+        const payload = buildCloudDraftPayload(snapshot);
+        void cloudSave.current
+          .catch(() => {})
+          .then(async () => {
+            const nextSeq = await saveCloudDraft({
+              draftKey: cloudDraftKey,
+              sequence: baseSeq,
+              data: payload,
+            });
+            await saveLocalDraftInRust({
+              ...snapshot,
+              sequence: nextSeq,
+              updatedAt: Date.now(),
+            }).catch(() => {});
+          })
+          .catch(() => {});
+      }
+      if (mounted.current) finishExit();
+    } catch {
+      if (mounted.current) setSubmitError("草稿保存失败，请重试");
+    } finally {
+      closingDraft.current = false;
+    }
+  }, [
+    cloudDraftConflict,
+    draftContent,
+    saveCurrentLocal,
+    cloudDraftKey,
+    request.action,
+    cloudReady,
+    cloudSavedContent,
+    buildCloudDraftPayload,
+    finishExit,
+  ]);
+
   const requestClose = useCallback(
     (afterProceed?: () => void) => {
       if (submitting || uploading || closingDraft.current || clearFailure) return;
@@ -945,21 +1235,43 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
         return;
       }
       pendingProceedRef.current = afterProceed ?? null;
+      if (request.action === "EDIT") {
+        if (hasChanges) {
+          setShowExitConfirm(true);
+        } else if (!loadingRawEdit && restoringEdit && editedText.current) {
+          void discardAndClose();
+        } else {
+          finishExit();
+        }
+        return;
+      }
       if (hasChanges) {
-        setShowExitConfirm(true);
-      } else if (request.action === "EDIT"
-        ? !loadingRawEdit && restoringEdit && editedText.current
-        : hadDraftContent.current || editedText.current || localCopies.current.has(draftKey)) {
+        // Official Discourse-style frictionless auto-save: silently persist local + flush cloud and close!
+        void saveDraftAndCloseSilently();
+      } else if (hadDraftContent.current || editedText.current || localCopies.current.has(draftKey)) {
         void discardAndClose();
       } else {
         finishExit();
       }
     },
-    [submitting, uploading, activePicker, hasChanges, discardAndClose, finishExit, clearFailure, request.action, loadingRawEdit, restoringEdit, draftKey]
+    [
+      submitting,
+      uploading,
+      activePicker,
+      hasChanges,
+      discardAndClose,
+      saveDraftAndCloseSilently,
+      finishExit,
+      clearFailure,
+      request.action,
+      loadingRawEdit,
+      restoringEdit,
+      draftKey,
+    ]
   );
 
   useEffect(() => {
-    if (isDrawer || showLotteryConfirm || showExitConfirm) return;
+    if (isDrawer || showLotteryConfirm || showExitConfirm || showDiscardConfirm) return;
     const onWinKeyDown = (e: KeyboardEvent) => {
       if (isImeComposingEvent(e)) return;
       if (e.key === "Escape") {
@@ -973,7 +1285,7 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
     };
     window.addEventListener("keydown", onWinKeyDown);
     return () => window.removeEventListener("keydown", onWinKeyDown);
-  }, [isDrawer, showLotteryConfirm, showExitConfirm, inlineSuggest, requestClose]);
+  }, [isDrawer, showLotteryConfirm, showExitConfirm, showDiscardConfirm, inlineSuggest, requestClose]);
 
   useEffect(() => {
     if (!exitGuardRef) return;
@@ -1209,12 +1521,18 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
           );
           const snippet = formatUploadedMarkdown(uploaded, file.isImage);
           const safeName = uploaded.originalFilename.replace(/[[\]|]/g, "_");
-          if (file.isImage && file.localPreviewUrl) {
-            const previewUrl = file.localPreviewUrl;
+          const resolvedCdnUrl = resolveForumAssetUrl(uploaded.url);
+          const previewUrl =
+            file.localPreviewUrl ||
+            (resolvedCdnUrl && !resolvedCdnUrl.includes("/uploads/short-url/")
+              ? resolvedCdnUrl
+              : undefined);
+          if (file.isImage && previewUrl) {
             setUploadedPreviewMap((prev) => ({
               ...prev,
               [uploaded.shortUrl]: previewUrl,
               ...(uploaded.url ? { [uploaded.url]: previewUrl } : {}),
+              ...(resolvedCdnUrl ? { [resolvedCdnUrl]: previewUrl } : {}),
             }));
           }
           setRaw((prev) => {
@@ -1332,6 +1650,40 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
       }
     });
   };
+
+  // Resolve any Discourse `upload://...` short URLs in markdown via official `POST /uploads/lookup-urls`
+  // so reopened drafts & cross-device cloud drafts render crisp CDN images immediately in preview!
+  useEffect(() => {
+    if (viewMode === "SOURCE" || !raw.includes("upload://")) return;
+    const matches = raw.match(/upload:\/\/[^\s)"'<>]+/g);
+    if (!matches || matches.length === 0) return;
+
+    const cachedHits: Record<string, string> = {};
+    const missing: string[] = [];
+    for (const token of new Set(matches)) {
+      if (uploadedPreviewMap[token]) continue;
+      const cached = getCachedUploadShortUrl(token);
+      if (cached) {
+        cachedHits[token] = cached;
+      } else if (!attemptedShortUrlsRef.current.has(token)) {
+        missing.push(token);
+      }
+    }
+    if (Object.keys(cachedHits).length > 0) {
+      setUploadedPreviewMap((prev) => ({ ...prev, ...cachedHits }));
+    }
+    if (missing.length === 0) return;
+
+    let cancelled = false;
+    missing.forEach((u) => attemptedShortUrlsRef.current.add(u));
+    void lookupUploadShortUrls(missing).then((resolved) => {
+      if (cancelled || Object.keys(resolved).length === 0) return;
+      setUploadedPreviewMap((prev) => ({ ...prev, ...resolved }));
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [viewMode, raw, uploadedPreviewMap]);
 
   const previewHtml = useMemo(() => {
     if (viewMode === "SOURCE" || !raw.trim()) return "";
@@ -1561,6 +1913,9 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
     }
     const item = inlineSuggest.items[index];
     if (!item) return;
+    if ("username" in item) {
+      rememberRecentMentionCandidate(item);
+    }
     const replacement = ("username" in item ? "@" + item.username : item.code) + " ";
     const nextCaret = inlineSuggest.startIdx + replacement.length;
     const cur = rawRef.current;
@@ -1668,7 +2023,16 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
                 <button
                   key={mode.key}
                   type="button"
-                  onClick={() => setViewMode(mode.key)}
+                  onClick={() => {
+                    setViewMode(mode.key);
+                    if (mode.key === "SOURCE" || mode.key === "SPLIT") {
+                      try {
+                        localStorage.setItem(COMPOSER_VIEW_MODE_STORAGE_KEY, mode.key);
+                      } catch {
+                        // ignore
+                      }
+                    }
+                  }}
                   title={mode.label}
                   aria-label={mode.label}
                   aria-pressed={active}
@@ -1683,6 +2047,19 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
               );
             })}
           </div>
+
+          {!isDrawer && (
+            <button
+              type="button"
+              onClick={toggleSheetExpanded}
+              title={sheetHeightRatio >= 0.88 ? "恢复 3/4 屏高度" : "展开至大屏编辑"}
+              aria-label={sheetHeightRatio >= 0.88 ? "恢复 3/4 屏高度" : "展开至大屏编辑"}
+              className="lindo-interactive flex h-7 w-7 items-center justify-center rounded-full"
+              style={{ color: "var(--ink-secondary)" }}
+            >
+              {sheetHeightRatio >= 0.88 ? <LinDoIcons.Minimize size={15} /> : <LinDoIcons.Maximize size={15} />}
+            </button>
+          )}
 
           {onTogglePresentation && (
             <button
@@ -2367,7 +2744,7 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
 
           {/* 3. 无边框话题标题栏 */}
           <div
-            className="flex shrink-0 items-center gap-3 px-5 py-2.5 transition-colors"
+            className="flex shrink-0 items-center gap-3 px-6 py-3 transition-colors"
             style={{
               borderBottom: showTitleError
                 ? "0.5px solid var(--error-border)"
@@ -2392,7 +2769,7 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
               }}
               placeholder="话题标题"
               autoFocus={isNewTopic}
-              className="flex-1 bg-transparent text-[18px] font-bold outline-none"
+              className="flex-1 bg-transparent text-[19px] font-bold tracking-[-0.01em] outline-none"
               style={{ color: "var(--ink-primary)" }}
             />
             {showTitleError && (
@@ -3296,6 +3673,7 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
                   key={u.username}
                   type="button"
                   onClick={() => {
+                    rememberRecentMentionCandidate(u);
                     insertAroundSelection(`@${u.username} `);
                     setMentionQuery("");
                     setActivePicker("NONE");
@@ -3572,32 +3950,43 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
       {/* 云端草稿冲突提示条 (`P1-4`) */}
       {cloudDraftConflict && (
         <div
-          className="lindo-hairline-b flex shrink-0 flex-wrap items-center justify-between gap-2 px-5 py-2 text-[12px]"
+          className="lindo-hairline-b flex shrink-0 flex-wrap items-center justify-between gap-2 px-6 py-2 text-[12px]"
           style={{
             backgroundColor: "color-mix(in srgb, var(--brand-gold) 10%, var(--subtle-surface))",
           }}
         >
           <span style={{ color: "var(--ink-primary)" }}>
-            检测到云端草稿与本地内容不同，请选择要保留的版本
+            检测到云端草稿与本地内容不同（其他设备有较新改动），请选择要保留的版本
           </span>
           <div className="flex shrink-0 items-center gap-1.5">
             <button
               type="button"
               onClick={() => {
-                if (isNewTopic) setTitle(cloudDraftConflict.title);
+                const nextTitle = isNewTopic ? cloudDraftConflict.title : title;
+                const nextCat = cloudDraftConflict.categoryId && isNewTopic ? cloudDraftConflict.categoryId : categoryId;
+                const nextTags = isNewTopic ? cloudDraftConflict.tags : tags;
+                if (isNewTopic) setTitle(nextTitle);
                 rawRef.current = cloudDraftConflict.raw;
                 setRaw(cloudDraftConflict.raw);
                 if (cloudDraftConflict.categoryId && isNewTopic) {
-                  setCategoryId(cloudDraftConflict.categoryId);
+                  setCategoryId(nextCat);
                 }
                 if (isNewTopic) {
-                  setTags(cloudDraftConflict.tags);
+                  setTags(nextTags);
                 }
-                cloudDraftSeqRef.current = Math.max(
-                  cloudDraftSeqRef.current,
-                  cloudDraftConflict.sequence
-                );
+                const nextSeq = Math.max(cloudDraftSeqRef.current, cloudDraftConflict.sequence);
+                cloudDraftSeqRef.current = nextSeq;
                 knownCloudSequence.current = cloudDraftConflict.sequence;
+                setCloudSequence(nextSeq);
+                const resolvedSnap = {
+                  ...draftContent,
+                  title: nextTitle,
+                  raw: cloudDraftConflict.raw,
+                  categoryId: nextCat,
+                  tags: nextTags,
+                };
+                setCloudSavedContent(resolvedSnap);
+                void writeLocal({ ...resolvedSnap, sequence: nextSeq, updatedAt: Date.now() }).catch(() => {});
                 setCloudDraftConflict(null);
               }}
               className="rounded-full px-3 py-0.5 font-semibold cursor-pointer"
@@ -3610,7 +3999,16 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => { knownCloudSequence.current = cloudDraftConflict.sequence; setCloudDraftConflict(null); }}
+              onClick={() => {
+                // Advance base sequence to match remote so subsequent auto-sync overwrites cloud cleanly without 409 conflict loops!
+                const nextSeq = Math.max(cloudDraftSeqRef.current, cloudDraftConflict.sequence);
+                cloudDraftSeqRef.current = nextSeq;
+                knownCloudSequence.current = cloudDraftConflict.sequence;
+                setCloudSequence(nextSeq);
+                setCloudSavedContent(null);
+                setCloudDraftConflict(null);
+                void writeLocal({ ...draftContent, sequence: nextSeq, updatedAt: Date.now() }).catch(() => {});
+              }}
               className="lindo-interactive rounded-full px-2.5 py-0.5 font-medium"
               style={{
                 backgroundColor: "var(--card-surface)",
@@ -3675,7 +4073,7 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
                 ref={bodyTextareaRef}
                 aria-autocomplete="list"
                 aria-controls={showMentions ? mentionListId : undefined}
-                aria-activedescendant={showMentions ? mentionListId + "-" + inlineSuggest.active : undefined}
+                aria-activedescendant={showMentions && inlineSuggest.items.length > 0 ? mentionListId + "-" + inlineSuggest.active : undefined}
                 onBlur={() => setInlineSuggest(null)}
                 onSelect={(event) => {
                   const { selectionStart, selectionEnd } = event.currentTarget;
@@ -3694,18 +4092,36 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
                   setRaw(val);
                   const caret = e.target.selectionStart ?? val.length;
                   const beforeCaret = val.slice(0, caret);
-                  const mentionMatch = beforeCaret.match(/(?:^|[\s(（【,，])@([A-Za-z0-9_.-]{1,24})$/);
+                  const mentionMatch = beforeCaret.match(
+                    /(?:^|[^A-Za-z0-9._%+-@＠])[@＠]([^\s@＠,，。！？!?；;：:、()（）【】[\]「」『』"'<>`]{0,24})$/
+                  );
                   if (mentionMatch) {
                     const q = mentionMatch[1];
                     const startIdx = caret - q.length - 1;
-                    setInlineSuggest((prev) => ({
-                      kind: "MENTION",
-                      query: q,
-                      startIdx,
-                      endIdx: caret,
-                      items: prev?.kind === "MENTION" && prev.query === q ? prev.items : [],
-                      active: 0,
-                    }));
+                    setInlineSuggest((prev) => {
+                      const sameQuery = prev?.kind === "MENTION" && prev.query === q;
+                      const sameToken = prev?.kind === "MENTION" && prev.startIdx === startIdx;
+                      const needle = q.trim().toLowerCase();
+                      const carriedItems = sameQuery
+                        ? prev.items
+                        : sameToken && prev.items.length > 0
+                          ? prev.items.filter(
+                              (u) =>
+                                !needle ||
+                                u.username.toLowerCase().includes(needle) ||
+                                (u.name ? u.name.toLowerCase().includes(needle) : false)
+                            )
+                          : filterLocalMentionCandidates(q);
+                      return {
+                        kind: "MENTION",
+                        query: q,
+                        startIdx,
+                        endIdx: caret,
+                        items: carriedItems,
+                        active: 0,
+                        loading: sameQuery ? prev.loading : true,
+                      };
+                    });
                     return;
                   }
                   const emojiMatch = beforeCaret.match(/(?:^|[\s(（【]):([a-z0-9_+-]{2,20})$/i);
@@ -3930,16 +4346,17 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
                     }
                   }
                 }}
-                className={`lindo-scroll h-full resize-none bg-transparent text-[15px] leading-[1.72] outline-none select-text ${
+                className={`lindo-scroll h-full resize-none bg-transparent text-[15px] leading-[1.78] outline-none select-text ${
                   viewMode === "SPLIT" ? "w-1/2 lindo-hairline-r" : "w-full"
-                } ${isDrawer ? "px-4 py-3" : "px-5 py-4"}`}
+                } ${isDrawer ? "px-4 py-3 pb-10" : "px-6 py-5 pb-20"}`}
                 style={{ color: "var(--ink-body)" }}
               />
             )}
 
             {showMentions && viewMode !== "PREVIEW" && (
               <MentionSuggestions editor={bodyTextareaRef} id={mentionListId} start={inlineSuggest.startIdx}
-                end={inlineSuggest.endIdx} items={inlineSuggest.items} active={inlineSuggest.active} onChoose={applyInlineChoice} />
+                end={inlineSuggest.endIdx} items={inlineSuggest.items} active={inlineSuggest.active}
+                loading={inlineSuggest.loading} query={inlineSuggest.query} onChoose={applyInlineChoice} />
             )}
             {viewMode !== "SOURCE" && (
               <div
@@ -3957,7 +4374,7 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
                 }}
                 className={`lindo-scroll h-full ${
                   viewMode === "SPLIT" ? "w-1/2" : "w-full"
-                } ${isDrawer ? "px-4 py-3" : "px-5 py-4"}`}
+                } ${isDrawer ? "px-4 py-3 pb-10" : "px-6 py-5 pb-20"}`}
                 style={
                   viewMode === "SPLIT"
                     ? { backgroundColor: "color-mix(in srgb, var(--subtle-surface) 38%, transparent)" }
@@ -4048,23 +4465,40 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
         </div>
       )}
 
-      {/* 底部极简状态栏（草稿状态 / 字数 / 快捷提交提示） */}
+      {/* 底部极简状态栏（草稿自动保存状态 / 放弃草稿 / 字数 / 快捷提交提示） */}
       <footer
-        className="flex h-[32px] shrink-0 items-center justify-between px-5 text-[11.5px] select-none"
+        className="flex h-[36px] shrink-0 items-center justify-between gap-3 px-6 text-[11.5px] select-none"
         style={{
           borderTop: "0.5px solid var(--hairline-soft)",
           color: "var(--ink-tertiary)",
         }}
       >
-        <span className="truncate">
-          {uploading
-            ? uploadProgressLabel || "正在上传图片..."
-            : cloudSavedContent === draftContent && localSavedContent === draftContent && request.action !== "EDIT"
-              ? "草稿已同步至云端与本地 · 支持粘贴或拖拽图片"
-              : localSavedContent === draftContent && request.action !== "EDIT"
-                ? "草稿已自动保存 · 支持粘贴或拖拽图片"
-                : "支持 Markdown、Callout、代码高亮、公式与粘贴/拖拽图片"}
-        </span>
+        <div className="flex min-w-0 items-center gap-3">
+          <span className="truncate">
+            {uploading
+              ? uploadProgressLabel || "正在上传图片..."
+              : cloudSavedContent === draftContent && localSavedContent === draftContent && request.action !== "EDIT"
+                ? "草稿已同步至云端与本地 · 关闭自动保留"
+                : localSavedContent === draftContent && request.action !== "EDIT"
+                  ? "草稿已自动保存 · 关闭自动保留"
+                  : "支持 Markdown、Callout、代码高亮、公式与粘贴/拖拽图片"}
+          </span>
+          {request.action !== "EDIT" &&
+            (hasDraftContent || localCopies.current.has(draftKey) || knownCloudSequence.current !== null || Boolean(cloudDraftConflict)) && (
+              <button
+                type="button"
+                disabled={submitting || uploading}
+                onClick={() => setShowDiscardConfirm(true)}
+                title="放弃草稿"
+                aria-label="放弃草稿"
+                className="lindo-interactive inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-0.5 text-[11.5px] font-medium transition-colors hover:opacity-100 disabled:opacity-40"
+                style={{ color: "var(--ink-secondary)" }}
+              >
+                <LinDoIcons.Trash size={12.5} aria-hidden="true" />
+                <span>放弃草稿</span>
+              </button>
+            )}
+        </div>
         <span className="shrink-0 tabular-nums">
           {Array.from(raw.trim()).length} 字 · {submitShortcutLabel} {actionLabel}
         </span>
@@ -4084,54 +4518,42 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
         />
       )}
 
-      {/* 未发送内容退出 / 切帖防误触确认 */}
-      {showExitConfirm &&
-        (request.action === "EDIT" ? (
-          <ConfirmDialog
-            title="放弃未保存的修改？"
-            detail="当前编辑的内容尚未提交保存，关闭后修改将会丢失。"
-            confirmLabel="放弃修改"
-            destructive
-            onCancel={() => {
-              pendingProceedRef.current = null;
-              setShowExitConfirm(false);
-            }}
-            onConfirm={() => {
-              const after = pendingProceedRef.current;
-              pendingProceedRef.current = null;
-              setShowExitConfirm(false);
-              onClose();
-              after?.();
-            }}
-          />
-        ) : (
-          <ConfirmDialog
-            title="保存草稿？"
-            detail="当前编辑内容尚未发送，是否保存至草稿以便稍后继续？"
-            confirmLabel="保存"
-            alternateLabel="不保存"
-            onCancel={() => {
-              pendingProceedRef.current = null;
-              setShowExitConfirm(false);
-            }}
-            onAlternate={() => void discardAndClose()}
-            onConfirm={async () => {
-              if (closingDraft.current) return;
-              closingDraft.current = true;
-              setShowExitConfirm(false);
-              setSubmitting(true);
-              try {
-                await saveCurrentLocal();
-                finishExit();
-              } catch {
-                setSubmitError("草稿保存失败，请重试");
-              } finally {
-                closingDraft.current = false;
-                setSubmitting(false);
-              }
-            }}
-          />
-        ))}
+      {/* 显式放弃草稿二次确认（同时清除本机与云端草稿，对齐官方 Discourse 逻辑） */}
+      {showDiscardConfirm && request.action !== "EDIT" && (
+        <ConfirmDialog
+          title="放弃当前草稿？"
+          detail="将同时清除本机与云端草稿，此操作不可撤销。"
+          confirmLabel="放弃草稿"
+          cancelLabel="继续编辑"
+          destructive
+          onCancel={() => setShowDiscardConfirm(false)}
+          onConfirm={() => {
+            setShowDiscardConfirm(false);
+            void discardAndClose();
+          }}
+        />
+      )}
+
+      {/* 编辑已发帖未保存修改退出确认 */}
+      {showExitConfirm && request.action === "EDIT" && (
+        <ConfirmDialog
+          title="放弃未保存的修改？"
+          detail="当前编辑的内容尚未提交保存，关闭后修改将会丢失。"
+          confirmLabel="放弃修改"
+          destructive
+          onCancel={() => {
+            pendingProceedRef.current = null;
+            setShowExitConfirm(false);
+          }}
+          onConfirm={() => {
+            const after = pendingProceedRef.current;
+            pendingProceedRef.current = null;
+            setShowExitConfirm(false);
+            onClose();
+            after?.();
+          }}
+        />
+      )}
       {clearFailure && <ConfirmDialog
         title={clearFailure === "cloud" ? "云端草稿未清除" : "本机草稿未清除"}
         detail="可以重试，也可以保留副本并退出。"
@@ -4160,7 +4582,7 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-40 flex items-center justify-center bg-black/58 p-5"
+      className="fixed inset-0 z-40 flex items-end justify-center bg-black/48 backdrop-blur-[1.5px]"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget && !submitting && !uploading) {
           requestClose();
@@ -4168,18 +4590,52 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
       }}
     >
       <div
-        className={`flex flex-col overflow-hidden rounded-2xl shadow-2xl transition-[width,height] duration-150 ${
-          viewMode === "SPLIT"
-            ? "h-[min(690px,88vh)] w-[min(1040px,94vw)]"
-            : "h-[min(650px,86vh)] w-[min(840px,92vw)]"
+        ref={sheetRef}
+        data-composer-sheet="bottom"
+        className={`relative flex w-full flex-col overflow-hidden rounded-t-2xl shadow-[0_-18px_52px_rgba(0,0,0,0.44)] ${
+          isSheetResizing ? "" : "transition-[height] duration-150"
         }`}
         style={{
+          height: `${Math.round(sheetHeightRatio * 100)}vh`,
+          minHeight: "420px",
+          maxHeight: "94vh",
           backgroundColor: "var(--card-surface)",
-          border: "0.5px solid var(--hairline)",
+          borderTop: "0.5px solid var(--hairline)",
         }}
         onMouseDown={(e) => e.stopPropagation()}
       >
-        {editorCore}
+        {/* 顶部 120fps 可拖拽调节高度手柄（双击恢复 3/4 屏默认高度） */}
+        <div
+          onMouseDown={startSheetResize}
+          onDoubleClick={() => {
+            setSheetHeightRatio(DEFAULT_SHEET_HEIGHT_RATIO);
+            if (sheetRef.current) {
+              sheetRef.current.style.height = `${Math.round(DEFAULT_SHEET_HEIGHT_RATIO * 100)}vh`;
+            }
+            try {
+              localStorage.setItem(SHEET_HEIGHT_STORAGE_KEY, String(DEFAULT_SHEET_HEIGHT_RATIO));
+            } catch {
+              // ignore
+            }
+          }}
+          title="上下拖拽调节编辑器高度（双击恢复 3/4 屏默认）"
+          className="group flex h-[14px] w-full shrink-0 cursor-row-resize items-center justify-center"
+        >
+          <div
+            className="h-[3.5px] w-11 rounded-full opacity-45 transition-[width,opacity] duration-150 group-hover:w-16 group-hover:opacity-95"
+            style={{ backgroundColor: "var(--ink-tertiary)" }}
+          />
+        </div>
+
+        {/* 最佳阅读/写作宽度的居中编辑区：单栏 900px 黄金行宽，双栏 1400px 对照预览 */}
+        <div
+          data-composer-editorial-container="1"
+          className={`mx-auto flex min-h-0 w-full flex-1 flex-col transition-[max-width] duration-150 ${
+            viewMode === "SPLIT" ? "max-w-[1400px]" : "max-w-[900px]"
+          }`}
+        >
+          {editorCore}
+        </div>
       </div>
     </div>
   );

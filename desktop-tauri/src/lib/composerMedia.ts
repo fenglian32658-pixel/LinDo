@@ -16,7 +16,19 @@ export interface PreparedUploadFile {
 const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|svg|avif|bmp|tiff?|heic|heif)$/i;
 const SINGLE_IMAGE_FILENAME_RE =
   /^[^\r\n/\\:*?"<>|]+\.(png|jpe?g|gif|webp|svg|avif|bmp|tiff?|heic|heif)$/i;
+const LOCAL_IMAGE_PATH_RE =
+  /^(?:file:\/\/\/|\/|[A-Za-z]:\\)[^\r\n]+\.(png|jpe?g|gif|webp|svg|avif|bmp|tiff?|heic|heif)$/i;
 const STANDALONE_HTTP_URL_RE = /^https?:\/\/[^\s<>"{}|\\^`[\]]+$/i;
+
+export function stripInvisibleClipboardChars(text: string): string {
+  return text.replace(/[\uFFFC\u200B\u200C\u200D\uFEFF\s]+/g, "").trim();
+}
+
+function isLocalImagePath(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.length > 1024 || /[\r\n]/.test(trimmed)) return false;
+  return LOCAL_IMAGE_PATH_RE.test(trimmed);
+}
 
 export function isImageMimeOrName(mime: string, filename: string): boolean {
   return mime.toLowerCase().startsWith("image/") || IMAGE_EXT_RE.test(filename);
@@ -135,27 +147,100 @@ export async function fileToPreparedUpload(
   return { filename, mime, dataBase64, isImage, localPreviewUrl };
 }
 
+function createPreviewBlobUrlFromBase64(dataBase64: string, mime: string): string | undefined {
+  if (!dataBase64) return undefined;
+  try {
+    const bin = atob(dataBase64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+    return URL.createObjectURL(new Blob([bytes], { type: mime || "image/png" }));
+  } catch {
+    return undefined;
+  }
+}
+
 export async function nativeItemToPreparedUpload(
   item: ClipboardMediaItem
 ): Promise<PreparedUploadFile> {
-  const isImage = isImageMimeOrName(item.mime, item.filename);
+  const safeMime = item.mime || "application/octet-stream";
+  const isImage = isImageMimeOrName(safeMime, item.filename);
   let localPreviewUrl: string | undefined;
   if (isImage && item.dataBase64) {
     try {
-      const resp = await fetch(`data:${item.mime};base64,${item.dataBase64}`);
+      const resp = await fetch(`data:${safeMime};base64,${item.dataBase64}`);
       const blob = await resp.blob();
-      localPreviewUrl = URL.createObjectURL(blob);
+      if (blob.size > 0) {
+        localPreviewUrl = URL.createObjectURL(blob);
+      }
     } catch {
       localPreviewUrl = undefined;
+    }
+    if (!localPreviewUrl) {
+      localPreviewUrl = createPreviewBlobUrlFromBase64(item.dataBase64, safeMime);
     }
   }
   return {
     filename: item.filename,
-    mime: item.mime || "application/octet-stream",
+    mime: safeMime,
     dataBase64: item.dataBase64,
     isImage,
     localPreviewUrl,
   };
+}
+
+function htmlHasStandaloneImage(dt: DataTransfer, cleanedPlainText: string): boolean {
+  const html = dt.getData("text/html") || "";
+  if (!html || !/<img\b/i.test(html)) return false;
+  if (
+    html.includes("<table") ||
+    html.includes("office:excel") ||
+    html.includes("office:word") ||
+    html.includes("docs-internal-guid")
+  ) {
+    return false;
+  }
+  // Feishu / Lark / WeChat / Electron apps often wrap copied screenshots in HTML `<img ...>` with empty, replacement, or filename-only text.
+  if (
+    !cleanedPlainText ||
+    isSingleImageFilename(cleanedPlainText) ||
+    isLocalImagePath(cleanedPlainText)
+  ) {
+    return true;
+  }
+  // Strip HTML tags to see if there is real prose alongside the `<img>` (if not, it's a pure image paste!).
+  const textOutsideTags = html
+    .replace(/<style[\s\S]*?<\/style>/gi, "")
+    .replace(/<script[\s\S]*?<\/script>/gi, "")
+    .replace(/<!--[\s\S]*?-->/g, "")
+    .replace(/<[^>]+>/g, "")
+    .replace(/&nbsp;/gi, " ");
+  return stripInvisibleClipboardChars(textOutsideTags).length === 0;
+}
+
+async function extractDataUrlImagesFromHtml(html: string): Promise<PreparedUploadFile[]> {
+  if (!html || !html.includes("data:image/")) return [];
+  const results: PreparedUploadFile[] = [];
+  const re = /<img[^>]+src=["'](data:(image\/[a-z0-9.+-]+);base64,([^"']+))["']/gi;
+  let match: RegExpExecArray | null;
+  let idx = 0;
+  while ((match = re.exec(html)) !== null && results.length < 10) {
+    const mime = (match[2] || "image/png").toLowerCase();
+    const b64 = (match[3] || "").replace(/\s+/g, "");
+    if (!b64) continue;
+    const ext = extensionForMime(mime);
+    const filename = `paste-${formatPasteTimestamp()}${idx > 0 ? `-${idx + 1}` : ""}.${ext}`;
+    idx += 1;
+    results.push(
+      await nativeItemToPreparedUpload({
+        filename,
+        mime,
+        dataBase64: b64,
+      })
+    );
+  }
+  return results;
 }
 
 export async function prepareDroppedPaths(paths: string[]): Promise<PreparedUploadFile[]> {
@@ -259,13 +344,16 @@ export function handleComposerTextareaPaste(
   if (!dt) return;
 
   const plainText = dt.getData("text/plain") || "";
+  const cleanedPlain = stripInvisibleClipboardChars(plainText);
+  const htmlData = dt.getData("text/html") || "";
   const types = Array.from(dt.types || []);
   const syncFiles = extractSyncClipboardFiles(dt);
+  const hasAnyFileItem = Array.from(dt.items || []).some((it) => it.kind === "file");
 
   // 1. Direct WebKit/Chromium clipboard files (screenshots, copied browser images, dragged/copied files)
-  if (syncFiles.length > 0 && !isRichTextWithSnapshotImage(dt, plainText)) {
+  if (syncFiles.length > 0 && !isRichTextWithSnapshotImage(dt, cleanedPlain)) {
     const hasImage = syncFiles.some((f) => isImageMimeOrName(f.type, f.name));
-    if (hasImage || !plainText.trim() || types.includes("Files")) {
+    if (hasImage || !cleanedPlain || types.includes("Files")) {
       e.preventDefault();
       void Promise.all(syncFiles.map((f, idx) => fileToPreparedUpload(f, idx))).then(
         (prepared) => {
@@ -283,6 +371,7 @@ export function handleComposerTextareaPaste(
   // 2. Official Discourse smart URL paste: pasting a URL over selected text wraps it as `[selection](url)`
   if (
     syncFiles.length === 0 &&
+    !hasAnyFileItem &&
     opts.onWrapSelectionWithUrl &&
     isStandaloneHttpUrl(plainText)
   ) {
@@ -292,15 +381,26 @@ export function handleComposerTextareaPaste(
     }
   }
 
-  // 3. macOS Native NSPasteboard fallback:
-  //    - Empty text/plain: screenshots (TIFF/PNG), Preview/Photos/WeChat/CleanShot copies not exposed by WKWebView
-  //    - Finder Cmd+C on image files: WKWebView often exposes only the bare filename string or `Files` type
+  // 3. macOS Native NSPasteboard + HTML data-URI fallback:
+  //    - Empty or replacement-only text (`\uFFFC` / whitespace): Feishu/WeChat/macOS screenshots (PNG/TIFF/NSImage)
+  //    - Zero-byte promised file items in WKWebView (common when Feishu copies screenshots directly to clipboard)
+  //    - Finder / Feishu file copies (bare filename, `file://` path, `Files` type, or standalone `<img ...>` HTML wrapper)
   if (syncFiles.length === 0) {
-    const noPlainText = plainText.length === 0;
-    const maybeFinderFileCopy = types.includes("Files") || isSingleImageFilename(plainText);
-    if (noPlainText || maybeFinderFileCopy) {
+    const noMeaningfulText = cleanedPlain.length === 0;
+    const standaloneHtmlImage = htmlHasStandaloneImage(dt, cleanedPlain);
+    const maybeMediaPaste =
+      noMeaningfulText ||
+      hasAnyFileItem ||
+      types.includes("Files") ||
+      types.some((t) => t.toLowerCase().startsWith("image/")) ||
+      isSingleImageFilename(cleanedPlain) ||
+      isLocalImagePath(cleanedPlain) ||
+      standaloneHtmlImage;
+    if (maybeMediaPaste) {
       e.preventDefault();
-      void readClipboardMediaInRust(!noPlainText).then(async (res) => {
+      // Always allow both file URLs AND native image data (`onlyFileUrls = false`):
+      // Feishu frequently puts filename/HTML metadata alongside raw PNG/TIFF bytes without a `file://` URL.
+      void readClipboardMediaInRust(false).then(async (res) => {
         if (res.items && res.items.length > 0) {
           const prepared: PreparedUploadFile[] = [];
           for (const item of res.items) {
@@ -311,7 +411,12 @@ export function handleComposerTextareaPaste(
             return;
           }
         }
-        if (plainText) {
+        const htmlDataImages = await extractDataUrlImagesFromHtml(htmlData);
+        if (htmlDataImages.length > 0) {
+          opts.onUploadFiles(htmlDataImages);
+          return;
+        }
+        if (plainText && cleanedPlain.length > 0) {
           opts.onInsertText(plainText);
         }
       });

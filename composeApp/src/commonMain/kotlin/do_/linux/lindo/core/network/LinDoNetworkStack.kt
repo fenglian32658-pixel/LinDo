@@ -9602,9 +9602,9 @@ object LinuxDoRepository {
      * 对齐 Discourse `COMPOSE-028/029`
      */
     suspend fun searchMentionCandidates(term: String): List<MentionCandidate> = withContext(Dispatchers.IO) {
-        val cleanTerm = term.trim().removePrefix("@")
+        val cleanTerm = term.trim().removePrefix("@").removePrefix("＠")
         val encoded = java.net.URLEncoder.encode(cleanTerm, "UTF-8")
-        val url = "https://linux.do/u/search/users.json?term=$encoded&include_groups=true&limit=8"
+        val url = "https://linux.do/u/search/users.json?term=$encoded&include_groups=true&include_mentionable_groups=true&limit=8"
         try {
             val root = readApiObject(executeHttp(url, method = "GET", preserveFailure = true))
             root.requireArray("users")

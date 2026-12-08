@@ -17,6 +17,96 @@ const blobUrlCache = new Map<string, string>();
 const inFlightFetches = new Map<string, Promise<string | null>>();
 const loggedMediaFailures = new Set<string>();
 
+const UPLOAD_SHORT_URL_STORAGE_KEY = "lindo.upload_short_url_cache.v1";
+const MAX_SHORT_URL_CACHE_ENTRIES = 300;
+const uploadShortUrlCache = new Map<string, string>();
+let shortUrlCacheHydrated = false;
+type ShortUrlResolverFn = (shortUrls: string[]) => Promise<Record<string, string>>;
+let registeredShortUrlResolver: ShortUrlResolverFn | null = null;
+
+function hydrateUploadShortUrlCacheOnce(): void {
+  if (shortUrlCacheHydrated) return;
+  shortUrlCacheHydrated = true;
+  try {
+    if (typeof localStorage === "undefined") return;
+    const raw = localStorage.getItem(UPLOAD_SHORT_URL_STORAGE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return;
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof k === "string" && k.startsWith("upload://") && typeof v === "string" && v.trim()) {
+        uploadShortUrlCache.set(k, v.trim());
+      }
+    }
+  } catch {
+    // ignore storage read failures
+  }
+}
+
+function persistUploadShortUrlCache(): void {
+  try {
+    if (typeof localStorage === "undefined") return;
+    const obj: Record<string, string> = {};
+    for (const [k, v] of uploadShortUrlCache.entries()) {
+      obj[k] = v;
+    }
+    localStorage.setItem(UPLOAD_SHORT_URL_STORAGE_KEY, JSON.stringify(obj));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function registerShortUrlResolver(fn: ShortUrlResolverFn): void {
+  registeredShortUrlResolver = fn;
+}
+
+export function normalizeShortUploadKey(raw: string): string | null {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("upload://")) return trimmed;
+  const m = trimmed.match(/^https?:\/\/(?:www\.)?linux\.do\/uploads\/short-url\/([^/?#]+)/i);
+  if (m && m[1]) return `upload://${m[1]}`;
+  return null;
+}
+
+export function getCachedUploadShortUrl(shortUrlOrPath: string): string | null {
+  hydrateUploadShortUrlCacheOnce();
+  const key = normalizeShortUploadKey(shortUrlOrPath);
+  if (!key) return null;
+  const hit = uploadShortUrlCache.get(key);
+  if (!hit) return null;
+  uploadShortUrlCache.delete(key);
+  uploadShortUrlCache.set(key, hit);
+  return hit;
+}
+
+export function rememberUploadShortUrl(shortUrl: string, resolvedUrl: string): void {
+  hydrateUploadShortUrlCacheOnce();
+  const key = normalizeShortUploadKey(shortUrl);
+  const cleanResolved = resolveForumAssetUrl(resolvedUrl);
+  if (!key || !cleanResolved || cleanResolved.includes("/uploads/short-url/")) return;
+  uploadShortUrlCache.delete(key);
+  uploadShortUrlCache.set(key, cleanResolved);
+  while (uploadShortUrlCache.size > MAX_SHORT_URL_CACHE_ENTRIES) {
+    const oldest = uploadShortUrlCache.keys().next().value;
+    if (!oldest) break;
+    uploadShortUrlCache.delete(oldest);
+  }
+  persistUploadShortUrlCache();
+}
+
+export function clearUploadShortUrlCache(): void {
+  uploadShortUrlCache.clear();
+  shortUrlCacheHydrated = true;
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.removeItem(UPLOAD_SHORT_URL_STORAGE_KEY);
+    }
+  } catch {
+    // ignore
+  }
+}
+
 /**
  * Returns true if the resolved URL points to `linux.do` or `*.linux.do`
  * (meaning cross-site `<img>` from `tauri://localhost` / `http://tauri.localhost`
@@ -107,7 +197,30 @@ export function fetchForumMediaBlobUrl(rawUrl: string): Promise<string | null> {
   const task = (async () => {
     const t0 = performance.now();
     try {
-      const payload = await invoke<ForumMediaPayload>("site_fetch_media", { url: cleanUrl });
+      // Discourse `/uploads/short-url/<hash>` 302-redirects to cross-origin edge CDN (`cdn3.ldstatic.com`),
+      // which aborts same-origin WebKit `fetch()` with `TypeError: Load failed`.
+      // Resolve via official `POST /uploads/lookup-urls` first so CDN URLs load natively without CORS failure!
+      const shortKey = normalizeShortUploadKey(cleanUrl);
+      let fetchTargetUrl = cleanUrl;
+      if (shortKey) {
+        let resolvedShort = getCachedUploadShortUrl(shortKey);
+        if (!resolvedShort && registeredShortUrlResolver) {
+          const lookedUp = await registeredShortUrlResolver([shortKey]).catch(() => ({} as Record<string, string>));
+          resolvedShort = lookedUp[shortKey] || getCachedUploadShortUrl(shortKey);
+        }
+        if (resolvedShort && !resolvedShort.includes("/uploads/short-url/")) {
+          if (!needsSameOriginMediaBridge(resolvedShort)) {
+            return resolvedShort;
+          }
+          const resolvedBlobHit = getCachedForumMediaBlobUrl(resolvedShort);
+          if (resolvedBlobHit) {
+            return resolvedBlobHit;
+          }
+          fetchTargetUrl = resolvedShort;
+        }
+      }
+
+      const payload = await invoke<ForumMediaPayload>("site_fetch_media", { url: fetchTargetUrl });
       const ms = Math.round(performance.now() - t0);
       if (
         !payload ||

@@ -232,12 +232,18 @@ class ComposerDraftSession(
         return current
     }
 
+    private fun normalizeDraftText(text: String): String = text.replace("\r\n", "\n").replace("\r", "\n").trim()
+
+    private fun normalizeDraftTags(tags: List<String>): List<String> =
+        tags.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.sorted()
+
     private fun matchesRemote(draft: ComposerDraft, remote: CloudDraftItem): Boolean =
-        draft.raw.trim() == remote.raw.trim() &&
+        normalizeDraftText(draft.raw) == normalizeDraftText(remote.raw) &&
             (draft.action != ComposerAction.REPLY || draft.replyToPostNumber == remote.replyToPostNumber) &&
             (draft.action != ComposerAction.NEW_TOPIC || (
-                draft.title.trim() == stripGeneratedDraftTitle(remote.title).trim() && draft.tags == remote.tags &&
-                    (remote.categoryId == null || draft.categoryId == remote.categoryId))) &&
+                normalizeDraftText(draft.title) == normalizeDraftText(stripGeneratedDraftTitle(remote.title)) &&
+                    normalizeDraftTags(draft.tags) == normalizeDraftTags(remote.tags) &&
+                    (remote.categoryId == null || remote.categoryId <= 0 || draft.categoryId == remote.categoryId))) &&
             (draft.cloudKind != CloudDraftKind.PRIVATE_MESSAGE || draft.recipients.trim() == remote.recipients.trim())
 
     /**
@@ -300,6 +306,14 @@ class ComposerDraftSession(
                 rememberCloudVersion(remote.sequence, openingDraft)
                 savedSequence = remote.sequence
                 if (!keepLocalDraft) return null
+            }
+            val localBaseSeq = current.sequence
+            if (!differentReplyTarget && localBaseSeq != null && localBaseSeq > 0 && remote.sequence <= localBaseSeq) {
+                // Cloud draft did NOT advance on another device (`remote.sequence <= localBaseSeq`):
+                // local copy is a newer unsynced continuation from this device, so keep it silently without a false conflict.
+                savedSequence = maxOf(localBaseSeq, remote.sequence)
+                rememberCloudVersion(remote.sequence, openingDraft)
+                return null
             }
             // Do NOT overwrite current and do NOT stamp remote.sequence onto LocalComposerDrafts yet.
             return remoteDraft.copy(sequence = remote.sequence, sequenceKnown = true)

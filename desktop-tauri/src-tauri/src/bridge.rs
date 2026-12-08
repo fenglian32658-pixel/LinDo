@@ -429,7 +429,7 @@ pub(crate) const DESKTOP_HTTP_BRIDGE_TEMPLATE_JS: &str = r#"(() => new Promise((
 fn discourse_form_entries(form: &HashMap<String, String>) -> Vec<(String, &str)> {
     let mut pairs: Vec<_> = form.iter().map(|(key, value)| {
         if let Some((base, index)) = key.strip_suffix(']').and_then(|k| k.split_once('[')) {
-            if matches!(base, "tags" | "options" | "post_ids") {
+            if matches!(base, "tags" | "options" | "post_ids" | "short_urls") {
                 if let Ok(index) = index.parse::<usize>() {
                     return (format!("{base}[]"), index, value.as_str());
                 }
@@ -5788,12 +5788,16 @@ mod tests {
             ("tags[10]".to_string(), "later".to_string()),
             ("tags[2]".to_string(), "earlier".to_string()),
             ("options[0]".to_string(), "first".to_string()),
+            ("short_urls[1]".to_string(), "upload://second.png".to_string()),
+            ("short_urls[0]".to_string(), "upload://first.jpeg".to_string()),
             ("timings[42]".to_string(), "1000".to_string()),
             ("post[raw]".to_string(), "body".to_string()),
         ]);
         assert_eq!(discourse_form_entries(&fields), [
             ("options[]".into(), "first"),
             ("post[raw]".into(), "body"),
+            ("short_urls[]".into(), "upload://first.jpeg"),
+            ("short_urls[]".into(), "upload://second.png"),
             ("tags[]".into(), "earlier"),
             ("tags[]".into(), "later"),
             ("timings[42]".into(), "1000"),
