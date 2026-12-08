@@ -222,14 +222,14 @@ jobs:
 
       - name: Run Linux Rust unit tests (Bridge + Release Asset Parser)
         working-directory: desktop-tauri/src-tauri
-        run: cargo test --lib
+        run: cargo test --locked --lib
 
       - name: Build Linux DEB, RPM & AppImage bundles
         working-directory: desktop-tauri
         env:
           APPIMAGE_EXTRACT_AND_RUN: "1"
           NO_STRIP: "true"
-        run: pnpm tauri build --bundles deb,rpm,appimage
+        run: pnpm tauri build --bundles deb,rpm,appimage -- --locked
 
       - name: Collect canonical Linux release assets
         working-directory: desktop-tauri
