@@ -2269,6 +2269,19 @@ export async function fetchPostsByIds(
   if (postIds.length === 0) return [];
   const batch = postIds.slice(0, 20);
   const qs = batch.map((id) => `post_ids[]=${encodeURIComponent(String(id))}`).join("&");
+  return fetchTopicPostsPage(topicId, qs, fallbackAuthorBadges, lastReadPostNumber, background);
+}
+
+export function fetchNewTopicReplies(
+  topicId: number, afterFloor: number, badges?: Map<number, GrantedBadge[]>, lastRead?: number | null
+): Promise<PostItemModel[]> {
+  return fetchTopicPostsPage(topicId, `post_number=${afterFloor}&asc=true`, badges, lastRead, true);
+}
+
+async function fetchTopicPostsPage(
+  topicId: number, qs: string, fallbackAuthorBadges: Map<number, GrantedBadge[]> | undefined,
+  lastReadPostNumber: number | null | undefined, background: boolean
+): Promise<PostItemModel[]> {
   const data = await getJsonOrThrow(`https://linux.do/t/${topicId}/posts.json?${qs}`, background);
   const parsedMap = readTopicAuthorBadgesMap(data);
   const effectiveBadges = parsedMap.size > 0 ? parsedMap : fallbackAuthorBadges;

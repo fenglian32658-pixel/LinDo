@@ -191,6 +191,21 @@ class Wave2ParityRegressionTest {
     }
 
     @Test
+    fun newRepliesReadUsesOneBackgroundPageAfterTheHighestFloor() = runTest {
+        val calls = CopyOnWriteArrayList<String>()
+        UserApiKeyAuthManager.requireBrowserTransportOnly = true
+        UserApiKeyAuthManager.webViewHttpExecutor = { url, method, _, headers ->
+            calls.add("$method $url")
+            assertEquals("true", headers["Discourse-Background"])
+            200 to """{"post_stream":{"posts":[{"id":15,"post_number":23701,"username":"alice","cooked":"<p>回复</p>"}]}}"""
+        }
+        val posts = LinuxDoRepository.fetchNewTopicReplies(500, 23689, emptyMap(), 1)
+        assertEquals(listOf("GET https://linux.do/t/500/posts.json?post_number=23689&asc=true"), calls)
+        assertEquals(23701, posts.single().postNumber)
+        assertEquals(500, posts.single().topicId)
+    }
+
+    @Test
     fun p1_15_discoverHotTopicsPeriodsAndSearchSortOrderAndFilters() = runTest {
         val requestedUrls = CopyOnWriteArrayList<String>()
         UserApiKeyAuthManager.requireBrowserTransportOnly = true

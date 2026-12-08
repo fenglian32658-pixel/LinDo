@@ -114,3 +114,40 @@ export function mergeIncrementalTailPosts(
     addedCount: eligibleNew.length,
   };
 }
+
+// A sparse stream can have far fewer entries than its highest floor number.
+export function liveTailFloor(detail: TopicDetailModel): number {
+  const last = detail.posts.at(-1);
+  if (!last) return 0;
+  if (detail.highestPostNumber) return Math.max(last.postNumber, detail.highestPostNumber);
+  return detail.streamIds.length >= detail.postsCount && last.id === detail.streamIds.at(-1)
+    ? last.postNumber : 0;
+}
+
+export function newLiveReplies(detail: TopicDetailModel, posts: PostItemModel[], afterFloor: number): PostItemModel[] {
+  if (!posts.length) return [];
+  const known = new Set(detail.streamIds);
+  for (const post of detail.posts) known.add(post.id);
+  return posts.filter(post => {
+    if (post.topicId !== detail.id || post.postNumber <= afterFloor || known.has(post.id)) return false;
+    known.add(post.id);
+    return true;
+  });
+}
+
+export function mergeLiveReplies(detail: TopicDetailModel, posts: PostItemModel[]): TopicDetailModel {
+  const previousTail = liveTailFloor(detail);
+  const fresh = newLiveReplies(detail, posts, previousTail);
+  if (!fresh.length) return detail;
+  const ids = fresh.map(p => p.id);
+  // Keep the current pagination window contiguous when the reader is in earlier replies.
+  if (detail.posts.at(-1)?.postNumber !== previousTail) {
+    return {
+      ...detail,
+      streamIds: detail.streamIds.length >= detail.postsCount ? [...detail.streamIds, ...ids] : detail.streamIds,
+      postsCount: Math.max(detail.postsCount, detail.streamIds.length) + ids.length,
+      highestPostNumber: Math.max(previousTail, ...fresh.map(p => p.postNumber)),
+    };
+  }
+  return mergeIncrementalTailPosts(detail, ids, fresh, { onlyOpFilter: false }).detail;
+}

@@ -4868,6 +4868,7 @@ class MainActivity : ComponentActivity() {
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onLost(network: Network) {
+                PlatformSessionRecovery.networkAvailable = cm.activeNetwork != null
                 if (network.networkHandle == activeValidatedNetworkHandle) {
                     val prevSig = activeTransportSignature.ifBlank { "none" }
                     activeValidatedNetworkHandle = 0L
@@ -4885,6 +4886,7 @@ class MainActivity : ComponentActivity() {
                 val hasValidatedInternet =
                     networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
                         networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                PlatformSessionRecovery.networkAvailable = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                 if (!hasValidatedInternet) {
                     if (network.networkHandle == activeValidatedNetworkHandle) {
                         hadNetworkInterruption = true
@@ -5004,6 +5006,7 @@ class MainActivity : ComponentActivity() {
         val initiallyValidated = initialCaps != null &&
             initialCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
             initialCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        PlatformSessionRecovery.networkAvailable = initialCaps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
         if (initiallyValidated && initialNet != null) {
             activeValidatedNetworkHandle = initialNet.networkHandle
             activeTransportSignature = computeTransportSignature(cm, initialNet, initialCaps)

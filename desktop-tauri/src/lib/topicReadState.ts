@@ -65,6 +65,8 @@ export function resolveEffectiveViewedFloor(params: {
     params.streamIds.length > 0
       ? params.streamIds[params.streamIds.length - 1]
       : lastLoaded.id;
+  const streamSize = params.streamIds.length || params.posts.length;
+  if (streamSize < (params.detailPostsCount ?? 0)) return base;
   if (lastLoaded.id === lastStreamId && base >= lastLoaded.postNumber) {
     return Math.max(
       base,

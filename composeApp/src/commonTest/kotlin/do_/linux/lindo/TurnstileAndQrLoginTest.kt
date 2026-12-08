@@ -1,6 +1,8 @@
 package do_.linux.lindo
 
 import do_.linux.lindo.core.diagnostics.LinDoDiagnosticLogger
+import do_.linux.lindo.core.network.ApiFailureKind
+import do_.linux.lindo.core.network.ApiReadException
 import do_.linux.lindo.core.network.CF_MITIGATED_CHALLENGE_PREFIX
 import do_.linux.lindo.core.network.CookieSentinel
 import do_.linux.lindo.core.network.DesktopNetworkPolicy
@@ -24,6 +26,7 @@ import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -58,6 +61,33 @@ class TurnstileAndQrLoginTest {
 
     @AfterTest
     fun cleanupState() = resetState()
+
+    @Test
+    fun qrGenerationDistinguishesSiteVerificationFromAnOrdinaryRateLimit() = runBlocking {
+        NetworkRecoveryPolicy.androidEnabled = true
+        UserApiKeyAuthManager.requireBrowserTransportOnly = true
+        UserApiKeyAuthManager.recordWebSessionLogin("lucas", "Lucas", "", trustLevel = 3, userId = 42)
+
+        suspend fun qrFailure(body: String): ApiReadException {
+            LinuxDoRepository.clearChallengeCooldown()
+            LinuxDoRepository.clearTransientRateLimit()
+            UserApiKeyAuthManager.webViewHttpExecutor = { url, method, _, _ ->
+                if (url.endsWith("/user-api-key.json") && method == "POST") 429 to body
+                else 200 to "{}"
+            }
+            return assertIs<ApiReadException>(LinuxDoRepository.createCrossDeviceQrLoginUri().exceptionOrNull())
+        }
+
+        val limited = qrFailure("""{"errors":["Too many requests"],"extras":{"wait_seconds":60}}""")
+        assertEquals(ApiFailureKind.RateLimited, limited.kind)
+        assertFalse(limited.isChallenge429)
+        assertEquals("操作过于频繁，请稍后再试", limited.message)
+
+        val challenged = qrFailure("${CF_MITIGATED_CHALLENGE_PREFIX}<html><title>Just a moment...</title></html>")
+        assertEquals(ApiFailureKind.RateLimited, challenged.kind)
+        assertTrue(challenged.isChallenge429)
+        assertEquals("需要先完成站点安全确认后才能生成登录二维码", challenged.message)
+    }
 
     @Test
     fun qrLoginPayloadAndZxingMatrixRoundtripWorkOnLightAndDarkImages() {

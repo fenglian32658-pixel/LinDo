@@ -44,6 +44,8 @@ class DiscourseMessageBusClient {
   private inFlight = false;
   private consecutiveFailures = 0;
   private endpointUnsupported = false;
+  get topicFallbackNeeded(): boolean { return this.endpointUnsupported || this.transientFailures >= 2; }
+  private transientFailures = 0;
   private visibilityListenerBound = false;
 
   constructor() {
@@ -149,6 +151,7 @@ class DiscourseMessageBusClient {
         }
         if (Array.isArray(parsed)) {
           this.consecutiveFailures = 0;
+          this.transientFailures = 0;
           for (const msg of parsed) {
             const ch = String(msg?.channel || "");
             const mid = Number(msg?.message_id ?? -1);
@@ -193,12 +196,14 @@ class DiscourseMessageBusClient {
       }
 
       this.consecutiveFailures += 1;
+      this.transientFailures = resp.status === 0 || resp.status >= 500 ? this.transientFailures + 1 : 0;
       const backoff =
         resp.status === 429 || resp.status === 403
           ? Math.min(180_000, 45_000 * this.consecutiveFailures)
           : Math.min(90_000, 18_000 * this.consecutiveFailures);
       this.scheduleNext(backoff);
     } catch {
+      this.transientFailures += 1;
       this.consecutiveFailures += 1;
       this.scheduleNext(Math.min(120_000, 22_000 * this.consecutiveFailures));
     } finally {

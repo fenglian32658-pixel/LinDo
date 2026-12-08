@@ -112,6 +112,16 @@ const FeedTopicRow: React.FC<FeedTopicRowProps> = React.memo(
     const maxLooseTags = catLen >= 7 || firstTwoTagsLen >= 8 ? 2 : 3;
     const visibleLooseTags = topic.tags.slice(0, maxLooseTags);
     const hiddenLooseTagCount = Math.max(0, topic.tags.length - visibleLooseTags.length);
+    const solvedBadge = topic.hasAcceptedAnswer && (
+      <span
+        title="已采纳最佳解答"
+        role="img"
+        aria-label="已解答"
+        className={`inline-flex shrink-0 align-[-0.18em] leading-none transition-opacity ${isCompact ? "" : "ml-1"} ${isReadDimmed && !selected ? "opacity-65" : "opacity-92"}`}
+      >
+        <LinDoIcons.CheckCircleFilled size="1.15em" style={{ color: "var(--solved-fg)" }} />
+      </span>
+    );
 
     return (
       <>
@@ -173,14 +183,7 @@ const FeedTopicRow: React.FC<FeedTopicRowProps> = React.memo(
                     />
                   )}
                   <span className="truncate">{topic.title}</span>
-                  {topic.hasAcceptedAnswer && (
-                    <span
-                      title="已采纳最佳解答"
-                      className={`shrink-0 transition-opacity ${isReadDimmed && !selected ? "opacity-65" : "opacity-92"}`}
-                    >
-                      <LinDoIcons.CheckCircleFilled size={12.5} style={{ color: "var(--solved-fg)" }} />
-                    </span>
-                  )}
+                  {solvedBadge}
                   {isUnread && (
                     <span
                       className="ml-0.5 h-[5.5px] w-[5.5px] shrink-0 rounded-full opacity-75"
@@ -244,17 +247,7 @@ const FeedTopicRow: React.FC<FeedTopicRowProps> = React.memo(
                   />
                 )}
                 <span>{topic.title}</span>
-                {topic.hasAcceptedAnswer && (
-                  <span
-                    title="已采纳最佳解答"
-                    className={`ml-1 inline-block align-[-1.5px] transition-opacity ${isReadDimmed && !selected ? "opacity-65" : "opacity-92"}`}
-                  >
-                    <LinDoIcons.CheckCircleFilled
-                      size={13}
-                      style={{ color: "var(--solved-fg)" }}
-                    />
-                  </span>
-                )}
+                {solvedBadge}
                 {isUnread && (
                   <span
                     className="ml-1.5 inline-block h-[5.5px] w-[5.5px] rounded-full align-middle opacity-75"

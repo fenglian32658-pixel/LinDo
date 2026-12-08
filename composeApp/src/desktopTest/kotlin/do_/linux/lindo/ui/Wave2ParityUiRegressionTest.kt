@@ -429,6 +429,61 @@ class Wave2ParityUiRegressionTest {
         }
 
     @Test
+    fun liveRepliesPauseDuringCompositionAndKeepTheOldPageUntilReaderJumps() = runDesktopComposeUiTest(width = 440, height = 920) {
+        val bus = do_.linux.lindo.core.network.discourseMessageBus
+        bus.resetForTest()
+        val topicId = 875
+        val calls = CopyOnWriteArrayList<String>()
+        val op = TopicUser(10, "alice", "Alice")
+        val summary = TopicSummary(id = topicId, title = "长帖", slug = "long", postsCount = 3873, originalPoster = op, views = 1)
+        val first = PostItemModel(id = 11, topicId = topicId, postNumber = 1, userId = 10, username = "alice", cookedHtml = "<p>正在读的楼层</p>")
+        var detail by mutableStateOf(TopicDetailModel(id = topicId, title = summary.title, categoryName = "讨论", postsCount = 3873,
+            posts = listOf(first), streamIds = listOf(11), highestPostNumber = 23689))
+        var composing by mutableStateOf(true)
+        UserApiKeyAuthManager.requireBrowserTransportOnly = true
+        UserApiKeyAuthManager.webViewHttpExecutor = { url, _, form, _ ->
+            when {
+                url.contains("post_number=23689&asc=true") -> {
+                    calls.add(url)
+                    200 to """{"post_stream":{"posts":[{"id":13,"post_number":23701,"username":"bob","cooked":"<p>新增楼层</p>"}]}}"""
+                }
+                url.contains("/t/$topicId/23701.json") -> {
+                    calls.add(url)
+                    200 to """{"id":875,"title":"长帖","posts_count":3874,"highest_post_number":23701,"post_stream":{"stream":[11,13],"posts":[{"id":13,"post_number":23701,"username":"bob","cooked":"<p>新增楼层</p>"}]}}"""
+                }
+                url.contains("/message-bus/") && form?.containsKey("/topic/875") == true ->
+                    200 to """[{"channel":"/topic/875","message_id":1,"data":{"type":"created","post_number":23701}}]"""
+                else -> 200 to "{}"
+            }
+        }
+        setContent {
+            TestTheme {
+                CommunityTopicReaderPane(summary = summary, detail = detail, isLoading = false, enableAnimations = false,
+                    isAuthorized = false, showBackButton = true, pauseLiveUpdates = composing,
+                    onLivePosts = { _, posts -> detail = do_.linux.lindo.core.model.TopicTailRefresh.mergeLiveReplies(detail, posts) },
+                    onBack = {}, onRefresh = {}, onDetailUpdated = { detail = it }, onInspectBadge = {},
+                    onInspectUser = {}, onRequestLogin = {})
+            }
+        }
+        waitForText("正在读的楼层")
+        mainClock.advanceTimeBy(61_000L)
+        assertTrue(calls.isEmpty())
+        edt { composing = false }
+        waitForIdle()
+        runBlocking { bus.pollOnceInternal() }
+        mainClock.advanceTimeBy(6_000L)
+        try {
+            waitForText("1 条新回复", substring = true, timeoutMillis = 12_000)
+        } catch (failure: AssertionError) {
+            throw AssertionError("Expected new reply notice. Requests=$calls, highest=${detail.highestPostNumber}, bus=${bus.isRunning}", failure)
+        }
+        assertEquals(listOf(first), detail.posts)
+        edt { onNodeWithText("1 条新回复", substring = true).performClick() }
+        waitForText("新增楼层")
+        assertEquals(2, calls.size)
+    }
+
+    @Test
     fun visibleMiddleGapLoadsInPagesAndRetriesOnlyOnTap() = runDesktopComposeUiTest(width = 440, height = 920) {
         val batches = CopyOnWriteArrayList<List<Int>>()
         UserApiKeyAuthManager.requireBrowserTransportOnly = true

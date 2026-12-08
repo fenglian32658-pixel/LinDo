@@ -5120,13 +5120,28 @@ object LinuxDoRepository {
         postIds: List<Int>,
         knownAuthorBadges: Map<Int, List<GrantedBadge>> = emptyMap(),
         lastReadPostNumber: Int? = getServerConfirmedReadFloor(topicId)
-    ): List<PostItemModel> = withContext(Dispatchers.IO) {
-        if (postIds.isEmpty()) return@withContext emptyList()
+    ): List<PostItemModel> {
+        if (postIds.isEmpty()) return emptyList()
         markForegroundPriority(2_200L)
         val query = postIds.take(20).joinToString("&") { "post_ids[]=$it" }
+        return fetchTopicPostsPage(topicId, query, knownAuthorBadges, lastReadPostNumber)
+    }
+
+    suspend fun fetchNewTopicReplies(
+        topicId: Int, afterFloor: Int, knownAuthorBadges: Map<Int, List<GrantedBadge>>,
+        lastReadPostNumber: Int?
+    ): List<PostItemModel> = fetchTopicPostsPage(
+        topicId, "post_number=$afterFloor&asc=true", knownAuthorBadges, lastReadPostNumber,
+        extraHeaders = mapOf("Discourse-Background" to "true")
+    )
+
+    private suspend fun fetchTopicPostsPage(
+        topicId: Int, query: String, knownAuthorBadges: Map<Int, List<GrantedBadge>>,
+        lastReadPostNumber: Int?, extraHeaders: Map<String, String> = emptyMap()
+    ): List<PostItemModel> = withContext(Dispatchers.IO) {
         val url = "https://linux.do/t/$topicId/posts.json?$query"
         try {
-            val root = readApiObject(executeHttp(url = url, method = "GET", preserveFailure = true))
+            val root = readApiObject(executeHttp(url = url, method = "GET", extraHeaders = extraHeaders, preserveFailure = true))
             val authorBadges = BadgeInjector.readTopicAuthorBadges(root) ?: knownAuthorBadges
             val postStream = root["post_stream"] as? JsonObject ?: throw ApiReadException(ApiFailureKind.InvalidPayload)
             val postsArr = postStream.requireArray("posts")
@@ -10774,13 +10789,13 @@ object LinuxDoRepository {
         } catch (ce: CancellationException) {
             throw ce
         } catch (e: ApiReadException) {
-            val msg = when (e.kind) {
-                ApiFailureKind.Verification -> "需要先完成站点安全确认后才能生成登录二维码"
-                ApiFailureKind.Authentication -> "登录状态已失效，请重新登录后再试"
-                ApiFailureKind.RateLimited -> "操作过于频繁，请稍后再试"
+            val msg = when {
+                e.kind == ApiFailureKind.Verification || e.isChallenge429 -> "需要先完成站点安全确认后才能生成登录二维码"
+                e.kind == ApiFailureKind.Authentication -> "登录状态已失效，请重新登录后再试"
+                e.kind == ApiFailureKind.RateLimited -> "操作过于频繁，请稍后再试"
                 else -> "生成二维码失败，请检查网络连接"
             }
-            Result.failure(IllegalStateException(msg, e))
+            Result.failure(ApiReadException(e.kind, cause = e, customMessage = msg, isChallenge429 = e.isChallenge429))
         } catch (t: Throwable) {
             Result.failure(IllegalStateException(t.message ?: "生成二维码失败，请重试", t))
         }

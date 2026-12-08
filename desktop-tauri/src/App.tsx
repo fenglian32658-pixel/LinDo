@@ -1663,55 +1663,6 @@ export const App: React.FC = () => {
     };
   }, [inMainApp, isAuthorized, currentUser?.userId]);
 
-  useEffect(() => {
-    if (!inMainApp) return;
-    const isWideMsgReader = isWideLayout && currentTab === "MESSAGES";
-    const isNarrowOverlayReader = !isWideLayout && narrowShowingReader;
-    const targetSummary = isWideMsgReader
-      ? msgSummary
-      : currentTab === "HOME" || isNarrowOverlayReader
-        ? activeSummary
-        : null;
-    if (!targetSummary?.id) return;
-    const tid = targetSummary.id;
-    const unsubTopic = discourseMessageBus.subscribe(`/topic/${tid}`, (data) => {
-      if (data?.type !== "created") return;
-      if (isWideMsgReader) {
-        if (msgSummaryRef.current?.id === tid) {
-          void openMessageTopic(msgSummaryRef.current, {
-            inPlace: true,
-            forceRefresh: true,
-            onlyOp: msgOnlyOp,
-            summary: msgSummaryFilter,
-          });
-        }
-      } else if (activeSummaryRef.current?.id === tid) {
-        void openTopic(activeSummaryRef.current, {
-          inPlace: true,
-          forceRefresh: true,
-          onlyOp: onlyOpFilter,
-          summary: summaryFilter,
-        });
-      }
-    });
-    return () => {
-      unsubTopic();
-    };
-  }, [
-    inMainApp,
-    isWideLayout,
-    narrowShowingReader,
-    currentTab,
-    activeSummary?.id,
-    msgSummary?.id,
-    openTopic,
-    openMessageTopic,
-    onlyOpFilter,
-    summaryFilter,
-    msgOnlyOp,
-    msgSummaryFilter,
-  ]);
-
   // Stable 75s background poll for `N 条新动态` capsule & unread notifications (never reset by pagination or topic clicks!)
   useEffect(() => {
     if (!inMainApp) return;
@@ -2684,6 +2635,7 @@ export const App: React.FC = () => {
                 <div className="relative flex flex-1 min-w-0 h-full flex-col">
                   <div className="relative flex flex-1 min-h-0 flex-col">
                     <TopicReaderPane
+                      pauseLiveUpdates={pauseTimings || Boolean(composerReq || guestPrompt) || showAuthModal || showQrLoginModal || authCompleting || switchingBusy}
                       summary={activeRightSummary}
                       detail={activeRightDetail}
                       isLoading={activeRightLoading}
@@ -2898,6 +2850,7 @@ export const App: React.FC = () => {
                 style={{ backgroundColor: "var(--canvas)" }}
               >
                 <TopicReaderPane
+                  pauseLiveUpdates={pauseTimings || Boolean(composerReq || guestPrompt) || showAuthModal || showQrLoginModal || authCompleting || switchingBusy}
                   summary={activeSummary}
                   detail={activeDetail}
                   isLoading={readerLoading}

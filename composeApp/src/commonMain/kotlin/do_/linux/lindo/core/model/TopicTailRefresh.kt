@@ -9,6 +9,35 @@ data class TopicTailMergeResult(
  * 帖子底部原地增量尾刷新合并器：只追加尚未加载的新楼层，绝不重建已有楼层或跳动滚动条。
  */
 object TopicTailRefresh {
+    fun liveTailFloor(detail: TopicDetailModel): Int {
+        val last = detail.posts.lastOrNull() ?: return 0
+        detail.highestPostNumber?.let { return maxOf(last.postNumber, it) }
+        return if (detail.streamIds.size >= detail.postsCount && detail.streamIds.lastOrNull() == last.id) last.postNumber else 0
+    }
+
+    fun newLiveReplies(detail: TopicDetailModel, posts: List<PostItemModel>, afterFloor: Int): List<PostItemModel> {
+        if (posts.isEmpty()) return emptyList()
+        val known = detail.streamIds.toHashSet()
+        detail.posts.forEach { known.add(it.id) }
+        return posts.filter { it.topicId == detail.id && it.postNumber > afterFloor && known.add(it.id) }
+    }
+
+    fun mergeLiveReplies(detail: TopicDetailModel, posts: List<PostItemModel>): TopicDetailModel {
+        val previousTail = liveTailFloor(detail)
+        val fresh = newLiveReplies(detail, posts, previousTail)
+        if (fresh.isEmpty()) return detail
+        val ids = fresh.map { it.id }
+        if (detail.posts.lastOrNull()?.postNumber != previousTail) {
+            // Only extend a complete ID stream. Extending a partial one would skip intervening replies on "load more".
+            return detail.copy(
+                streamIds = if (detail.streamIds.size >= detail.postsCount) detail.streamIds + ids else detail.streamIds,
+                postsCount = maxOf(detail.postsCount, detail.streamIds.size) + ids.size,
+                highestPostNumber = maxOf(previousTail, fresh.maxOf { it.postNumber })
+            )
+        }
+        return merge(detail, ids, fresh, onlyOpFilter = false).detail
+    }
+
     fun extractNewTailIds(
         loadedPosts: List<PostItemModel>,
         candidatePostIds: List<Int>,

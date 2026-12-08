@@ -15,6 +15,31 @@ static void waitFor(BOOL (^ready)(void)) {
     require(ready(), @"WebKit timed out");
 }
 
+static void requireLoginPageIsInteractive(LindoBridgeHost *host) {
+    NSRect body = host.webClipView.frame;
+    NSView *hit = [host.panelRoot hitTest:NSMakePoint(NSMidX(body), NSMidY(body))];
+    require(host.maskView.hidden && host.web.alphaValue == 1.0 &&
+            (hit == host.web || [hit isDescendantOf:host.web]),
+            @"Login page is covered by the verification mask");
+}
+
+static void checkLoginPanelMask(LindoBridgeHost *host) {
+    // A background navigation can finish before either login flow opens the shared panel.
+    [host setVerifyMask:YES dark:YES message:@"正在确认验证结果…"];
+    [host show:YES loginMode:YES];
+    requireLoginPageIsInteractive(host);
+    [host hide];
+
+    [host show:NO loginMode:NO];
+    [host setVerifyMask:YES dark:NO message:@"正在确认验证结果…"];
+    require(!host.maskView.hidden, @"Verification panel should display its own mask");
+    [host show:NO loginMode:YES];
+    requireLoginPageIsInteractive(host);
+    [host setVerifyMask:YES dark:NO message:@"正在确认验证结果…"];
+    requireLoginPageIsInteractive(host);
+    [host hide];
+}
+
 static id evaluate(WKWebView *view, NSString *js, NSDictionary *args) {
     __block BOOL done = NO;
     __block id result;
@@ -76,6 +101,7 @@ int main(int argc, const char **argv) {
         require([origin hasPrefix:@"http://127.0.0.1:"], @"Expected loopback URL");
         [host.web loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:origin]]];
         waitFor(^BOOL{ return !host.web.loading && host.web.URL != nil; });
+        checkLoginPanelMask(host);
         NSString *post = [NSString stringWithContentsOfFile:@(argv[2]) encoding:NSUTF8StringEncoding error:nil];
         NSDictionary *(^send)(NSString *) = ^NSDictionary *(NSString *raw) {
             return evaluate(host.web, post, @{@"raw":raw});

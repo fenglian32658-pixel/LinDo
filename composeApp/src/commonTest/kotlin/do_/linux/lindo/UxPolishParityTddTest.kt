@@ -133,4 +133,27 @@ class UxPolishParityTddTest {
         assertEquals(1, mergedOpOnly.addedCount)
         assertEquals(listOf(1, 2, 23689), mergedOpOnly.detail.posts.map { it.postNumber })
     }
+
+    @Test
+    fun liveRepliesPreserveEarlierWindowAndIgnoreOtherTopicsAndDuplicateArrivals() {
+        val first = samplePost(10, 1)
+        val newPost = samplePost(12, 23005)
+        val detail = TopicDetailModel(id = 500, title = "长帖", categoryName = "讨论",
+            posts = listOf(first), streamIds = listOf(10, 11), highestPostNumber = 23000, postsCount = 3873)
+        val page = listOf(first, newPost, newPost, newPost.copy(id = 13, topicId = 501))
+        val arrivals = TopicTailRefresh.newLiveReplies(detail, page, TopicTailRefresh.liveTailFloor(detail))
+        assertEquals(listOf(newPost), arrivals)
+        val merged = TopicTailRefresh.mergeLiveReplies(detail, arrivals)
+        assertTrue(merged.posts === detail.posts)
+        assertTrue(merged.streamIds === detail.streamIds)
+        val fullStream = detail.copy(postsCount = 2)
+        assertEquals(listOf(10, 11, 12), TopicTailRefresh.mergeLiveReplies(fullStream, arrivals).streamIds)
+        assertEquals(3874, merged.postsCount)
+        assertEquals(23005, merged.highestPostNumber)
+        assertTrue(TopicTailRefresh.mergeLiveReplies(merged, arrivals) === merged)
+
+        val atEnd = detail.copy(posts = listOf(first, samplePost(11, 23000)))
+        assertEquals(listOf(1, 23000, 23005), TopicTailRefresh.mergeLiveReplies(atEnd, arrivals).posts.map { it.postNumber })
+        assertEquals(0, TopicTailRefresh.liveTailFloor(detail.copy(highestPostNumber = null, streamIds = listOf(10))))
+    }
 }

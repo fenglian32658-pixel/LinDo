@@ -56,11 +56,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import do_.linux.lindo.core.network.ApiFailureKind
+import do_.linux.lindo.core.network.ApiReadException
 import do_.linux.lindo.core.network.LinuxDoRepository
 import do_.linux.lindo.core.network.QrLoginManager
 import do_.linux.lindo.core.network.QrLoginPayload
 import do_.linux.lindo.core.network.QrParseResult
 import do_.linux.lindo.ui.components.LinDoIcons
+import do_.linux.lindo.ui.components.LocalOpenInAppWebUrl
+import do_.linux.lindo.ui.components.LocalSiteVerificationRestoreVersion
 import do_.linux.lindo.ui.components.SmartAvatar
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -124,7 +128,12 @@ internal fun QrLoginSheet(
     var generatedUri by remember { mutableStateOf<String?>(null) }
     var generatedPayload by remember { mutableStateOf<QrLoginPayload?>(null) }
     var matrix by remember { mutableStateOf<Array<BooleanArray>?>(null) }
-    var genError by remember { mutableStateOf<String?>(null) }
+    val openWebPage = LocalOpenInAppWebUrl.current
+    val verificationVersion = LocalSiteVerificationRestoreVersion.current
+    var genFailure by remember { mutableStateOf<Throwable?>(null) }
+    val apiFailure = genFailure as? ApiReadException
+    val needsVerification = apiFailure?.kind == ApiFailureKind.Verification || apiFailure?.isChallenge429 == true
+    val offerVerification = needsVerification && openWebPage != null
     var copiedHint by remember { mutableStateOf(false) }
     var genSeq by remember { mutableIntStateOf(0) }
 
@@ -146,7 +155,7 @@ internal fun QrLoginSheet(
         if (!isAuthorized || generating) return
         val seq = ++genSeq
         generating = true
-        genError = null
+        genFailure = null
         copiedHint = false
         scope.launch {
             try {
@@ -158,7 +167,7 @@ internal fun QrLoginSheet(
                     generatedUri = uri
                     generatedPayload = payload
                 } else {
-                    genError = res.exceptionOrNull()?.message ?: "生成二维码失败，请重试"
+                    genFailure = res.exceptionOrNull()
                 }
             } finally {
                 if (seq == genSeq) {
@@ -168,8 +177,14 @@ internal fun QrLoginSheet(
         }
     }
 
+    // The generator issues a one-time credential. On verification success, restore its
+    // button and let the user decide when to issue it.
+    LaunchedEffect(verificationVersion) {
+        if (needsVerification) genFailure = null
+    }
+
     LaunchedEffect(mode, isAuthorized) {
-        if (mode == QrLoginMode.GENERATE && isAuthorized && matrix == null && !generating) {
+        if (mode == QrLoginMode.GENERATE && isAuthorized && matrix == null && !generating && !needsVerification) {
             generateQr()
         }
     }
@@ -246,7 +261,6 @@ internal fun QrLoginSheet(
                                 .semantics { role = Role.Tab }
                                 .clickable {
                                     redeemError = null
-                                    genError = null
                                     if (tabMode == QrLoginMode.REDEEM) {
                                         redeemTab = QrRedeemTab.TOKEN
                                     }
@@ -367,18 +381,20 @@ internal fun QrLoginSheet(
                                     tint = Color(0xFF6B7280),
                                     modifier = Modifier.size(42.dp)
                                 )
-                                Text(
-                                    text = "点击下方按钮生成登录码",
-                                    color = Color(0xFF6B7280),
-                                    fontSize = 12.sp,
-                                    textAlign = TextAlign.Center
-                                )
+                                if (!offerVerification) {
+                                    Text(
+                                        text = "点击下方按钮生成登录码",
+                                        color = Color(0xFF6B7280),
+                                        fontSize = 12.sp,
+                                        textAlign = TextAlign.Center
+                                    )
+                                }
                             }
                         }
                     }
                 }
 
-                if (matrix != null && genError.isNullOrBlank()) {
+                if (matrix != null && genFailure == null) {
                     Spacer(Modifier.height(10.dp))
                     Text(
                         text = "约 10 分钟内有效",
@@ -387,10 +403,10 @@ internal fun QrLoginSheet(
                     )
                 }
 
-                if (!genError.isNullOrBlank()) {
+                if (genFailure != null) {
                     Spacer(Modifier.height(12.dp))
                     Text(
-                        text = genError!!,
+                        text = genFailure?.message ?: "生成二维码失败，请重试",
                         color = Color(0xFFEF4444),
                         fontSize = 13.sp,
                         lineHeight = 19.sp,
@@ -432,11 +448,18 @@ internal fun QrLoginSheet(
                 }
 
                 LinDoPrimaryButton(
-                    label = if (matrix == null) "生成登录码" else "重新生成",
-                    onClick = ::generateQr,
+                    label = when {
+                        offerVerification -> "去验证"
+                        matrix == null -> "生成登录码"
+                        else -> "重新生成"
+                    },
+                    onClick = {
+                        if (offerVerification) openWebPage?.invoke("https://linux.do/challenge#lindo-verify")
+                        else generateQr()
+                    },
                     busy = generating,
                     busyLabel = "生成中…",
-                    leadingIcon = LinDoIcons.QrCode,
+                    leadingIcon = if (offerVerification) LinDoIcons.ShieldCheck else LinDoIcons.QrCode,
                     modifier = Modifier.widthIn(max = 360.dp)
                 )
             } else {

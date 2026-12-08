@@ -37,6 +37,8 @@ enum class VerificationDialogResult { Passed, Dismissed, Expired, Unavailable }
 
 /** Native browser adapters provide capabilities, never a different product design. */
 object PlatformSessionRecovery {
+    var networkAvailable by mutableStateOf(true)
+        internal set
     internal val forumConnection = do_.linux.lindo.core.network.AndroidForumConnection()
     internal var checkForumConnection: (suspend (explicitRetry: Boolean) -> Boolean)? = null
     var loginSession: (suspend () -> Boolean)? = null

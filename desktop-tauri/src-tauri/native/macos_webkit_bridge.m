@@ -831,7 +831,7 @@ static NSDictionary *lindoReadLocalMediaFile(NSString *path, NSUInteger maxBytes
     }
 }
 - (void)setVerifyMask:(BOOL)visible dark:(BOOL)dark message:(NSString *)msg {
-    _maskVisibleState = visible && !self.showingForumConnection;
+    _maskVisibleState = visible && self.panel.isVisible && !self.loginModeState && !self.showingForumConnection;
     _maskDarkState = dark;
     if (!visible) {
         _lastPostChallengeNavAt = 0.0;
@@ -870,6 +870,8 @@ static NSDictionary *lindoReadLocalMediaFile(NSString *path, NSUInteger maxBytes
 - (void)show:(BOOL)dark loginMode:(BOOL)loginMode {
     self.cancelled = NO;
     self.loginModeState = loginMode;
+    // Both /login and the browser's OTP confirmation need the WebView to receive clicks.
+    if (loginMode) self.maskVisibleState = NO;
     self.maskDarkState = dark;
     [self ensurePanelCreated];
     _panel.appearance = [NSAppearance appearanceNamed:dark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
@@ -1660,7 +1662,6 @@ __attribute__((visibility("default"))) void lindo_bridge_command(long long reque
             sendReply(callback, request, @{}, nil);
         } else if ([method isEqualToString:@"show"]) {
             gHost.showingForumConnection = [p[@"forumConnection"] boolValue];
-            if (gHost.showingForumConnection) gHost.maskVisibleState = NO;
             [gHost show:[p[@"dark"] boolValue] loginMode:([p[@"login"] boolValue] || gHost.showingForumConnection)];
             sendReply(callback, request, @{}, nil);
         } else if ([method isEqualToString:@"hide"]) {

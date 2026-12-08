@@ -2743,6 +2743,12 @@ internal fun LinDoApp(
         }
     }
 
+    fun appendLiveReplies(topicId: Int, posts: List<PostItemModel>) {
+        val current = activeTopicDetail?.takeIf { activeTopicSummary?.id == topicId && it.id == topicId } ?: return
+        val merged = do_.linux.lindo.core.model.TopicTailRefresh.mergeLiveReplies(current, posts)
+        if (merged !== current) syncUpdatedTopicDetail(merged)
+    }
+
     fun openTopic(
         topic: TopicSummary,
         targetPostNumber: Int? = null,
@@ -3458,51 +3464,17 @@ internal fun LinDoApp(
             onDispose { unsub() }
         }
     }
-    val activeBusTopicId = activeTopicSummary?.id?.takeIf { it > 0 }
-    DisposableEffect(isAuthorized, activeBusTopicId) {
-        if (!isAuthorized || activeBusTopicId == null) {
-            onDispose { }
-        } else {
-            val unsub = do_.linux.lindo.core.network.discourseMessageBus.subscribe(
-                channel = "/topic/$activeBusTopicId"
-            ) { data, _ ->
-                val obj = data as? kotlinx.serialization.json.JsonObject
-                val evType = (obj?.get("type") as? kotlinx.serialization.json.JsonPrimitive)?.content.orEmpty()
-                if (evType == "created" || evType == "revised" || evType == "destroyed") {
-                    scope.launch {
-                        val cur = activeTopicDetail
-                        if (cur != null && cur.id == activeBusTopicId) {
-                            val refreshed = runCatching {
-                                LinuxDoRepository.fetchTopicDetail(activeBusTopicId, activeTopicSummary, trackVisit = false)
-                            }.getOrNull()
-                            if (refreshed != null && refreshed.loadError == null && refreshed.posts.isNotEmpty()) {
-                                val latestCur = activeTopicDetail
-                                if (latestCur != null && latestCur.id == activeBusTopicId) {
-                                    val existingStreamSet = latestCur.streamIds.toHashSet()
-                                    val refreshedPostIds = refreshed.posts.map { it.id }.toHashSet()
-                                    val newTailIds = refreshed.streamIds
-                                        .filter { it !in existingStreamSet && it !in refreshedPostIds }
-                                        .takeLast(20)
-                                    val fetchedTailPosts = if (newTailIds.isNotEmpty()) {
-                                        runCatching {
-                                            LinuxDoRepository.fetchMoreTopicPosts(
-                                                topicId = activeBusTopicId,
-                                                postIds = newTailIds
-                                            )
-                                        }.getOrDefault(emptyList())
-                                    } else emptyList()
-                                    activeTopicDetail = mergeMessageBusTopicRefresh(
-                                        current = latestCur,
-                                        refreshed = refreshed,
-                                        fetchedTailPosts = fetchedTailPosts
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            onDispose { unsub() }
+    suspend fun refreshEditedTopic(topicId: Int) {
+        val previous = activeTopicDetail?.takeIf { it.id == topicId } ?: return
+        val summary = activeTopicSummary?.takeIf { it.id == topicId } ?: return
+        val refreshed = LinuxDoRepository.fetchTopicDetail(topicId, summary, trackVisit = false)
+        if (refreshed.loadError != null || refreshed.posts.isEmpty()) return
+        val knownIds = previous.streamIds.toHashSet().also { ids -> refreshed.posts.forEach { ids.add(it.id) } }
+        val tailIds = refreshed.streamIds.filterNot { it in knownIds }.takeLast(20)
+        val tail = if (tailIds.isEmpty()) emptyList() else LinuxDoRepository.fetchMoreTopicPosts(topicId, tailIds)
+        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+        if (activeTopicDetail === previous && activeTopicSummary?.id == topicId) {
+            syncUpdatedTopicDetail(mergeMessageBusTopicRefresh(previous, refreshed, tail))
         }
     }
 
@@ -4236,6 +4208,8 @@ internal fun LinDoApp(
                     !isAuthorized && !showAuthSheet && activeWebLoginUrl == null && guestLoginPrompt == null
                 }
 
+                val pauseLiveReplies = verificationActive || showVerificationStatus || authCompleting ||
+                    showAuthSheet || activeWebLoginUrl != null || guestLoginPrompt != null
                 val showSessionNotices = showVerificationStatus || verificationFeedbackNotice != null || activeExpiredUser != null
                 val sessionNotices: @Composable androidx.compose.foundation.layout.BoxScope.(
                     useWide: Boolean,
@@ -4713,6 +4687,9 @@ internal fun LinDoApp(
                                                     .fillMaxHeight()
                                             ) {
                                                 CommunityTopicReaderPane(
+                                                    pauseLiveUpdates = pauseLiveReplies,
+                                                    onLivePosts = ::appendLiveReplies,
+                                                    onTopicEdited = if (isAuthorized) ::refreshEditedTopic else null,
                                                     summary = activeTopicSummary,
                                                     detail = activeTopicDetail,
                                                     targetPostNumber = activeTargetPostNumber,
@@ -4929,6 +4906,9 @@ internal fun LinDoApp(
                         ) {
                         if (mobileShowingDetail && activeTopicSummary != null) {
                             CommunityTopicReaderPane(
+                                pauseLiveUpdates = pauseLiveReplies,
+                                onLivePosts = ::appendLiveReplies,
+                                onTopicEdited = if (isAuthorized) ::refreshEditedTopic else null,
                                 summary = activeTopicSummary,
                                 detail = activeTopicDetail,
                                 targetPostNumber = activeTargetPostNumber,
@@ -9158,7 +9138,10 @@ internal fun CommunityTopicReaderPane(
     onInspectUser: (String) -> Unit,
     onSelectTag: (String) -> Unit = {},
     onOpenWebUrl: (String) -> Unit = {},
-    onRequestLogin: () -> Unit
+    onRequestLogin: () -> Unit,
+    pauseLiveUpdates: Boolean = false,
+    onLivePosts: ((Int, List<PostItemModel>) -> Unit)? = null,
+    onTopicEdited: (suspend (Int) -> Unit)? = null
 ) {
     val palette = LocalPalette.current
     val fontScale = LocalFontScale.current
@@ -9845,6 +9828,8 @@ internal fun CommunityTopicReaderPane(
     ) {
         if (!isAuthorized || !UserApiKeyAuthManager.isAuthorized()) return@LaunchedEffect
         if (onlyOpFilter || summaryFilter || afterTailPostIds.isNotEmpty() || posts.isEmpty()) return@LaunchedEffect
+        // A partial ID stream can end at the current window even when later replies are confirmed.
+        if (streamIds.size < (detail?.postsCount ?: 0)) return@LaunchedEffect
         val lastVisiblePost = posts.last()
         val tailViewed = ScreenTrackEngine.isPostViewedLocally(summary.id, lastVisiblePost.postNumber) ||
             (lastVisiblePost.isRead && posts.size == 1 && summary.unreadPosts == 0)
@@ -10201,6 +10186,29 @@ internal fun CommunityTopicReaderPane(
         }
     }
     val isReaderRefreshing = isInPlaceRefreshing || isLoading
+    val liveNotice = rememberLiveTopicReplies(
+        topicId = summary.id,
+        detail = detail,
+        enabled = onLivePosts != null && !pauseLiveUpdates && !isReaderRefreshing && !changingReaderFilter &&
+            !showReplySheet && !isLoadingMorePosts && !isLoadingGapPosts && !isRefreshingTail &&
+            !fetchingJumpWindow && filterMode == TopicRepliesFilterMode.ALL &&
+            detail?.id == summary.id && detail.loadError == null && detail.posts.isNotEmpty(),
+        atTail = { floor ->
+            val layout = readerListState.layoutInfo
+            val tail = layout.visibleItemsInfo.firstOrNull { floorByPostId[it.key as? Int] == floor }
+            tail != null && tail.offset + tail.size <= layout.viewportEndOffset + 32
+        },
+        onNewPosts = onLivePosts,
+        onTopicEdited = onTopicEdited
+    )
+    LaunchedEffect(liveNotice.value, visibleFloorState, filterMode) {
+        val notice = liveNotice.value ?: return@LaunchedEffect
+        if (filterMode == TopicRepliesFilterMode.ALL) {
+            androidx.compose.runtime.snapshotFlow { visibleFloorState.value }.first { it >= notice.first }
+        }
+        liveNotice.value = null
+    }
+
 
     val isTopicImeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
 
@@ -11559,6 +11567,16 @@ internal fun CommunityTopicReaderPane(
         }
         val showReaderPullOverlay = readerPullStage != PullRefreshStage.IDLE || isInPlaceRefreshing
         val activeNotice = readerRefreshNotice
+        val unreadReplies = liveNotice.value
+        if (!showReaderPullOverlay && activeNotice == null && unreadReplies != null &&
+            !pauseLiveUpdates && !showReplySheet && filterMode == TopicRepliesFilterMode.ALL) {
+            Box(Modifier.align(Alignment.TopCenter).padding(top = readerTopClearance + 8.dp)) {
+                TextButton(
+                    modifier = Modifier.floatingGlass(palette, CircleShape),
+                    onClick = { jumpToFloor(unreadReplies.first, exact = true) }
+                ) { Text("↓ ${unreadReplies.count} 条新回复", color = palette.inkPrimary) }
+            }
+        }
         if (showReaderPullOverlay || activeNotice != null) {
             val ready = readerPullStage == PullRefreshStage.READY
             val mascotState = when {

@@ -278,6 +278,59 @@ class LoginQrAndFoldableSplitRegressionTest {
         }
 
     @Test
+    fun qrGenerationOffersInPlaceVerificationAndKeepsThePageOnCancelOrSuccess() =
+        runDesktopComposeUiTest(width = 390, height = 840) {
+            isAndroidRuntimeOverrideForTest = true
+            SavedAccounts.configure(null) {}
+            UserApiKeyAuthManager.onSessionAuthenticated(
+                AuthenticatedUserProfile(userId = 42, username = "lucas", displayName = "Lucas", trustLevel = 3),
+                rawCookies = "_t=valid_session_cookie"
+            )
+            val attempts = java.util.concurrent.atomic.AtomicInteger()
+            val allowGeneration = java.util.concurrent.atomic.AtomicBoolean(false)
+            val baseExecutor = UserApiKeyAuthManager.webViewHttpExecutor!!
+            UserApiKeyAuthManager.webViewHttpExecutor = { url, method, formParams, headers ->
+                if (URI(url).path == "/user-api-key.json" && method == "POST") {
+                    attempts.incrementAndGet()
+                    if (!allowGeneration.get()) 403 to "<html><title>Just a moment...</title></html>"
+                    else baseExecutor(url, method, formParams, headers)
+                } else baseExecutor(url, method, formParams, headers)
+            }
+            PlatformWebLoginHost.webLoginRenderer = { url, _, onSuccess ->
+                androidx.compose.runtime.LaunchedEffect(url) { openedWebUrls.add(url) }
+                androidx.compose.material3.TextButton(onClick = onSuccess) {
+                    androidx.compose.material3.Text("测试完成站点验证")
+                }
+            }
+            setContent { LinDoApp(systemAnimationsEnabled = false) }
+            waitForText("折叠屏沉浸阅读测试主帖")
+            edt { onNodeWithText("我的").performClick() }
+            waitForText("@lucas")
+            edt { onAllNodes(hasScrollToIndexAction()).onFirst().performScrollToIndex(1) }
+            waitForText("登录二维码")
+            edt { onNodeWithText("登录二维码").performScrollTo().performClick() }
+            waitForText("需要先完成站点安全确认后才能生成登录二维码")
+            val attemptsBeforeVerify = attempts.get()
+            assertTrue(attemptsBeforeVerify > 0)
+            assertTrue(openedWebUrls.isEmpty())
+
+            edt { onAllNodesWithText("去验证").onLast().performScrollTo().performClick() }
+            waitForText("测试完成站点验证")
+            assertTrue(edt { BackNavigationBridge.dispatchBack() })
+            waitForTextGone("测试完成站点验证")
+            edt { onAllNodesWithText("去验证").onLast().performScrollTo().performClick() }
+            waitForText("测试完成站点验证")
+            allowGeneration.set(true)
+            edt { onNodeWithText("测试完成站点验证").performClick() }
+            waitForTextGone("需要先完成站点安全确认后才能生成登录二维码")
+            assertEquals(List(2) { "https://linux.do/challenge#lindo-verify" }, openedWebUrls.toList())
+            assertEquals(attemptsBeforeVerify, attempts.get())
+            edt { onAllNodesWithText("生成登录码").onLast().performScrollTo().performClick() }
+            waitForContentDescription("Lindo 跨设备登录二维码")
+            assertEquals(attemptsBeforeVerify + 1, attempts.get())
+        }
+
+    @Test
     fun androidFoldableUsesOneHeaderToggleAndBackRestoresList() =
         runDesktopComposeUiTest(width = 760, height = 840) {
             isAndroidRuntimeOverrideForTest = true

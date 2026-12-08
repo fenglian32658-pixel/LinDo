@@ -79,6 +79,10 @@ class DiscourseMessageBusClient(
     var endpointUnsupported: Boolean = false
         private set
 
+    @Volatile
+    private var transientFailures = 0
+    val topicFallbackNeeded: Boolean get() = endpointUnsupported || transientFailures >= 2
+
     private var loopJob: Job? = null
 
     fun subscribe(
@@ -132,6 +136,7 @@ class DiscourseMessageBusClient(
         cursors.clear()
         consecutiveFailures = 0
         endpointUnsupported = false
+        transientFailures = 0
         inFlight = false
     }
 
@@ -185,6 +190,7 @@ class DiscourseMessageBusClient(
                 val parsed = runCatching { json.parseToJsonElement(body) as? JsonArray }.getOrNull()
                 if (parsed != null) {
                     consecutiveFailures = 0
+                    transientFailures = 0
                     for (elem in parsed) {
                         val obj = elem as? JsonObject ?: continue
                         val ch = obj["channel"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: continue
@@ -215,6 +221,7 @@ class DiscourseMessageBusClient(
                 return backgroundSleepMs
             }
             consecutiveFailures += 1
+            transientFailures = if (status == 0 || status >= 500) transientFailures + 1 else 0
             val expFactor = 1L shl (consecutiveFailures - 1).coerceAtMost(4)
             return if (status == 429 || status == 403) {
                 min(180_000L, 45_000L * expFactor)
@@ -224,6 +231,7 @@ class DiscourseMessageBusClient(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Throwable) {
+            transientFailures += 1
             consecutiveFailures += 1
             return min(120_000L, 22_000L * consecutiveFailures)
         } finally {

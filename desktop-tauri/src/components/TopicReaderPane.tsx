@@ -92,7 +92,10 @@ import {
   StatusEmojiIcon,
 } from "./SecondaryScreens";
 
+import { useLiveTopicReplies } from "../lib/useLiveTopicReplies";
+
 interface TopicReaderPaneProps {
+  pauseLiveUpdates?: boolean;
   summary: TopicSummary | null;
   detail: TopicDetailModel | null;
   isLoading: boolean;
@@ -462,6 +465,7 @@ function ToolbarTopicTitle({ title }: { title: string }) {
 }
 
 export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
+  pauseLiveUpdates = false,
   summary,
   detail,
   isLoading,
@@ -859,6 +863,23 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
   loadingMoreBottomRef.current = loadingMoreBottom;
   const knownAuthorBadgesRef = useRef(knownAuthorBadges);
   knownAuthorBadgesRef.current = knownAuthorBadges;
+  const liveView = !onlyOpFilter && !summaryFilter;
+  const { notice: liveNotice, dismiss: dismissLiveNotice } = useLiveTopicReplies(
+    liveView ? summary?.id : undefined, currentUser?.userId ?? 0,
+    !pauseLiveUpdates && !isLoading && !isFilterSwitching && !refreshingTail &&
+      !loadingMoreBottom && !loadingEarlier && !errorMessage && detail?.id === summary?.id && !!detail?.posts.length,
+    { detail, badges: knownAuthorBadges, update: onUpdateDetail, atTail: floor => {
+      const root = scrollContainerRef.current;
+      const row = root?.querySelector<HTMLElement>(`[data-floor="${floor}"]`);
+      if (!root || !row) return false;
+      const bottom = row.getBoundingClientRect().bottom;
+      return bottom >= root.getBoundingClientRect().top && bottom <= root.getBoundingClientRect().bottom + 24;
+    } }
+  );
+  useEffect(() => {
+    if (liveNotice && currentVisibleFloor >= liveNotice.first) dismissLiveNotice();
+  }, [liveNotice, currentVisibleFloor]);
+
 
   useEffect(() => {
     setRefreshingTail(false);
@@ -5060,6 +5081,12 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
       )}
 
       <div className="pointer-events-none absolute inset-x-4 bottom-3 z-20 mx-auto flex max-w-[900px] items-center justify-end gap-2">
+        {liveNotice && !pauseLiveUpdates && (
+          <button type="button" className="lindo-reader-glass pointer-events-auto gap-1 px-3 text-[12px] font-medium"
+            onClick={() => void jumpToFloor(liveNotice.first)}>
+            ↓ {liveNotice.count} 条新回复
+          </button>
+        )}
         {returnFloor !== null && returnFloor !== currentVisibleFloor && (
           <button
             type="button"
