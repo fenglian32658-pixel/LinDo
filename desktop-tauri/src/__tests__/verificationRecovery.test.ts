@@ -182,6 +182,58 @@ it.each([
   }
 });
 
+it("offers re-login before a topic challenge while the saved account is still present", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("IntersectionObserver", class { observe() {} unobserve() {} disconnect() {} });
+  invoke.mockReset().mockImplementation(async (cmd: string, args) => {
+    if (cmd === "bootstrap_state") return {
+      platform: "macos", isAuthorized: true, state: { currentUser: { username: "reader" } },
+    };
+    if (cmd === "site_request") {
+      if (args.url.endsWith("/session/current.json")) {
+        listeners.get("lindo://session-login-hint")!({ payload: { username: "reader", needed: true } });
+        return { status: 404, body: "", diag: { contentType: "text/plain; charset=utf-8" } };
+      }
+      return { status: 200, body: "{}" };
+    }
+    return false;
+  });
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  const button = (label: string) => Array.from(host.querySelectorAll("button")).find(b => b.textContent === label);
+  const hint = async (needed: boolean, username = "reader") => {
+    await act(async () => listeners.get("lindo://session-login-hint")!({ payload: { username, needed } }));
+  };
+  try {
+    await act(async () => root.render(React.createElement(App)));
+    expect(button("重新登录")).toBeDefined();
+    await act(async () => listeners.get("lindo://cf-attention-needed")!({ payload: true }));
+    expect(host.querySelector('[data-testid="siderail-shield-verify"]')).toBeNull();
+    await hint(false, "another-account");
+    expect(button("重新登录")).toBeDefined();
+    await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="关闭登录提醒"]')!.click());
+    await hint(true);
+    expect(button("重新登录")).toBeUndefined();
+    expect(host.querySelector('[data-testid="siderail-shield-verify"]')).toBeTruthy();
+    await hint(false);
+    await hint(true);
+    await act(async () => button("重新登录")!.click());
+    expect(button("系统浏览器授权")).toBeDefined();
+    expect(button("稍后再说")).toBeDefined();
+    await act(async () => button("使用 Linuxdo 登录")!.click());
+    const windows = invoke.mock.calls.filter(([cmd]) => cmd === "site_verify");
+    expect(windows).toHaveLength(1);
+    expect(windows[0][1]).toMatchObject({ login: true });
+    expect(invoke.mock.calls.some(([cmd]) => cmd === "logout_account" || cmd === "clear_expired_notice")).toBe(false);
+    await hint(false);
+    expect(button("重新登录")).toBeUndefined();
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
 it("shows the existing re-login action when a security window confirms an expired account", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal("IntersectionObserver", class { observe() {} unobserve() {} disconnect() {} });

@@ -169,6 +169,14 @@ export const App: React.FC = () => {
   const [isGuestMode, setIsGuestMode] = useState(false);
   const [currentUser, setCurrentUser] = useState<UserProfile | null>(null);
   const [expiredUsername, setExpiredUsername] = useState<string | null>(null);
+  const [loginHint, setLoginHint] = useState<"none" | "visible" | "dismissed">("none");
+  const suggestedLoginUser = isAuthorized && loginHint === "visible" ? currentUser?.username : null;
+  const loginNoticeUser = isAuthorized ? suggestedLoginUser : expiredUsername;
+  useEffect(() => {
+    if (suggestedLoginUser) {
+      diagLog("INFO", "AUTH", "SessionCheck", "会话接口返回游客身份，已显示重新登录入口并保留本地账号");
+    }
+  }, [suggestedLoginUser]);
   const [savedAccounts, setSavedAccounts] = useState<SavedAccountEntry[]>([]);
   const [preferences, setPreferences] = useState<UserPreferences>(DEFAULT_PREFS);
   const [readFloors, setReadFloors] = useState<Record<string, number>>({});
@@ -300,11 +308,11 @@ export const App: React.FC = () => {
   const [feedCollapsed, setFeedCollapsed] = useState(false);
   const [isDraggingSplit, setIsDraggingSplit] = useState(false);
   const [verification, dispatchVerification] = useReducer(verificationStatus, initialVerificationStatus);
-  const cfAttentionNeeded = verification.attentionNeeded;
+  const cfAttentionNeeded = verification.attentionNeeded && !suggestedLoginUser;
   const connectionRecovering = verification.stage === "recovering";
   const connectionPending = verification.stage === "unavailable";
   const verifyActive = verification.pillVisible || verification.manualBusy;
-  const pauseTimings = cfAttentionNeeded || verification.pillVisible || verification.stage === "panel" || connectionRecovering || connectionPending;
+  const pauseTimings = verification.attentionNeeded || verification.pillVisible || verification.stage === "panel" || connectionRecovering || connectionPending;
   useEffect(() => {
     if (pauseTimings) pauseAndDropPendingTimings();
     else resumeTimingsAfterVerify();
@@ -385,6 +393,7 @@ export const App: React.FC = () => {
     const boot = await bootstrapApp();
     const username = boot.state.currentUser?.username ?? null;
     if (accountOwner.current !== undefined && accountOwner.current !== username) {
+      setLoginHint("none");
       verificationBlocked.current = { feed: false, more: false, reader: false, message: false };
       ++feedGenerationRef.current;
       ++topicReqSeqRef.current;
@@ -1331,7 +1340,16 @@ export const App: React.FC = () => {
       // Refresh native routing at startup even when the profile page is never opened.
       void getEchStatus().catch(() => {});
       const registered = await Promise.all([
+        listen<{ username: string; needed: boolean }>("lindo://session-login-hint", ({ payload }) => {
+          if (payload.username !== accountOwner.current) return;
+          if (payload.needed) {
+            setLoginHint(previous => previous === "dismissed" ? previous : "visible");
+          } else {
+            setLoginHint("none");
+          }
+        }),
         listen("lindo://state-updated", () => {
+          setLoginHint("none");
           syncFromRustStateRef.current().then((b) => {
             if (b.isAuthorized) {
               if (browserAuthWatchdogRef.current) {
@@ -2989,8 +3007,7 @@ export const App: React.FC = () => {
 
       {/* 被动过期温和提醒胶囊 */}
       {inMainApp &&
-        !isAuthorized &&
-        expiredUsername &&
+        loginNoticeUser &&
         !showAuthModal &&
         !guestPrompt &&
         !showQrLoginModal && (
@@ -3002,13 +3019,19 @@ export const App: React.FC = () => {
           }}
         >
           <span className="text-[12.8px] font-medium" style={{ color: "var(--ink-primary)" }}>
-            @{expiredUsername} 登录已过期，当前为访客模式
+            {suggestedLoginUser
+              ? `站点未识别 @${loginNoticeUser} 的登录状态`
+              : `@${loginNoticeUser} 登录已过期，当前为访客模式`}
           </span>
           <button
             type="button"
             onClick={() => {
-              const prompt = buildExpiredSessionGuestPrompt(expiredUsername);
-              requestGuestLogin(prompt.title, prompt.subtitle);
+              if (suggestedLoginUser) {
+                requestGuestLogin("重新登录", `为 @${suggestedLoginUser} 选择登录方式`);
+              } else {
+                const prompt = buildExpiredSessionGuestPrompt(expiredUsername);
+                requestGuestLogin(prompt.title, prompt.subtitle);
+              }
             }}
             className="rounded-full px-3 py-1 text-[12px] font-semibold transition-opacity hover:opacity-90 active:opacity-80 cursor-pointer"
             style={{
@@ -3020,9 +3043,14 @@ export const App: React.FC = () => {
           </button>
           <button
             type="button"
+            aria-label="关闭登录提醒"
             onClick={() => {
-              setExpiredUsername(null);
-              clearExpiredNoticeInRust().catch(() => {});
+              if (suggestedLoginUser) {
+                setLoginHint("dismissed");
+              } else {
+                setExpiredUsername(null);
+                clearExpiredNoticeInRust().catch(() => {});
+              }
             }}
             className="lindo-interactive flex h-6 w-6 items-center justify-center rounded-full"
             style={{ color: "var(--ink-tertiary)" }}
@@ -3037,6 +3065,7 @@ export const App: React.FC = () => {
         <GuestLoginGuideModal
           title={guestPrompt.title}
           subtitle={guestPrompt.subtitle}
+          dismissLabel={isAuthorized ? "稍后再说" : undefined}
           hasSavedAccounts={savedAccounts.length > 0}
           onPrimaryWebLogin={handlePrimaryWebLogin}
           onBrowserOneClickAuth={handleBrowserOneClickAuth}

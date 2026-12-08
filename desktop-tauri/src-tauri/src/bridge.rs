@@ -404,6 +404,7 @@ pub(crate) const DESKTOP_HTTP_BRIDGE_TEMPLATE_JS: &str = r#"(() => new Promise((
             return finish({
                 status: r.status,
                 body: bodyText,
+                redirected: r.redirected,
                 retryAfter: r.headers.get('Retry-After'),
                 rateLimitReset: readResetHdr(r.headers),
                 challenge: cfHeader,
@@ -3312,6 +3313,16 @@ impl BridgeEngine {
             }
         }
 
+        // A response from Discourse's identity endpoint can offer re-login without
+        // changing the saved session. Destructive expiry still needs the forum page.
+        if !in_verification && is_logged_in && method_upper == "GET" && url == "https://linux.do/session/current.json" {
+            if let Some((username, _)) = self.passive_identity(session_gen, request_navigation) {
+                if let Some(needed) = Self::session_login_hint(&eval_res, &username) {
+                    let _ = app.emit("lindo://session-login-hint", json!({ "username": username, "needed": needed }));
+                }
+            }
+        }
+
         // Throttled non-blocking passive session expiry check (eliminates 4x synchronous request storm per click when `_t` expires!)
         let session_rejected = url.contains("/session/current.json")
             && !is_challenge
@@ -3503,6 +3514,30 @@ impl BridgeEngine {
                 }
             }
             None => false,
+        }
+    }
+
+    fn session_login_hint(response: &Value, username: &str) -> Option<bool> {
+        if response["redirected"].as_bool() != Some(false)
+            || response["challenge"].as_str().is_some_and(|value| !value.is_empty()) {
+            return None;
+        }
+        let body = response["body"].as_str()?;
+        let mime = response["contentType"].as_str()?.split(';').next()?.trim().to_ascii_lowercase();
+        match response["status"].as_u64()? {
+            404 if body.is_empty() && matches!(mime.as_str(), "text/plain" | "application/json") => Some(true),
+            200 if mime == "application/json" => {
+                let session: Value = serde_json::from_str(body).ok()?;
+                let user = session.get("current_user")?;
+                if user.is_null() {
+                    Some(true)
+                } else if user["username"].as_str()?.eq_ignore_ascii_case(username) {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            _ => None,
         }
     }
 
@@ -5784,6 +5819,29 @@ mod tests {
             false,
             now
         ));
+    }
+
+    #[test]
+    fn identity_endpoint_offers_login_only_on_explicit_guest_responses() {
+        let hint = |status, mime, body, redirected, challenge| BridgeEngine::session_login_hint(
+            &json!({ "status": status, "contentType": mime, "body": body, "redirected": redirected,
+                "challenge": challenge }), "reader");
+        assert_eq!(hint(404, "text/plain; charset=utf-8", "", false, ""), Some(true));
+        assert_eq!(hint(200, "application/json", r#"{"current_user":null}"#, false, ""), Some(true));
+        assert_eq!(hint(200, "application/json", r#"{"current_user":{"username":"Reader"}}"#, false, ""), Some(false));
+        for (status, mime, body, redirected, challenge) in [
+            (404, "text/html", "", false, ""),
+            (404, "text/plain", "not found", false, ""),
+            (404, "text/plain", "", true, ""),
+            (404, "text/plain", "", false, "challenge"),
+            (429, "text/html", "Just a moment...", false, "challenge"),
+            (429, "application/json", "{}", false, ""),
+            (403, "application/json", r#"{"error_type":"invalid_access"}"#, false, ""),
+            (200, "application/json", "{}", false, ""),
+            (200, "application/json", r#"{"current_user":{"username":"other"}}"#, false, ""),
+        ] {
+            assert_eq!(hint(status, mime, body, redirected, challenge), None);
+        }
     }
 
     #[test]

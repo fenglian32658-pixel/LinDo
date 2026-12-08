@@ -8512,6 +8512,7 @@ export const QrLoginModal: React.FC<{
 export const GuestLoginGuideModal: React.FC<{
   title: string;
   subtitle: string;
+  dismissLabel?: string;
   hasSavedAccounts?: boolean;
   onPrimaryWebLogin: () => void;
   onBrowserOneClickAuth: () => void;
@@ -8521,6 +8522,7 @@ export const GuestLoginGuideModal: React.FC<{
 }> = ({
   title,
   subtitle,
+  dismissLabel = "继续以游客浏览",
   hasSavedAccounts = false,
   onPrimaryWebLogin,
   onBrowserOneClickAuth,
@@ -8614,7 +8616,7 @@ export const GuestLoginGuideModal: React.FC<{
           className="lindo-interactive inline-flex rounded-lg px-4 py-1.5 text-[13px] font-medium"
           style={{ color: "var(--ink-tertiary)" }}
         >
-          继续以游客浏览
+          {dismissLabel}
         </button>
       </div>
     </div>
