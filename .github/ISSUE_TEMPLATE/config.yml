@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 查看使用文档与常见问题
+    url: https://lucaslus.github.io/LinDo/docs/
+    about: 安装、切网验证、跨设备扫码登录等说明都在这里
+  - name: LINUX DO 社区
+    url: https://linux.do/
+    about: 回到社区逛逛和交流

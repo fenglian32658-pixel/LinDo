@@ -66,9 +66,14 @@ Arch Linux / Omarchy 可用仓库内的 [`PKGBUILD`](packaging/arch/PKGBUILD) �
 
 登录凭证和阅读进度保存在设备上，社区请求直接发往 LINUX DO。LinDo 没有接入遥测 SDK。GitHub Actions 构建的正式安装包附有 `SHA256SUMS.txt`。[网络与隐私](https://lucaslus.github.io/LinDo/docs/security/) · [发布工作流](.github/workflows/release.yml)
 
-## 参与开发
+## 反馈与参与共创
 
-遇到问题时，请附上系统、LinDo 版本和复现步骤。[GitHub Issues](https://github.com/lucaslus/LinDo/issues)
+遇到 Bug、有好点子，或者顺手想改点代码，都非常欢迎。不用拘谨，按下面几条来就行，大家都能省不少沟通成本：
+
+- **报 Bug**：直接提 [Bug 反馈](https://github.com/lucaslus/LinDo/issues/new?template=bug_report.yml)，写清楚用的哪一端、系统和版本号，以及怎么点出来的。如果方便，可以在应用里打开「我的 → 诊断与崩溃日志」导出一份贴上来——日志会自动去掉 Cookie 和 Token，带日志排查比干猜快得多。
+- **提建议**：提一个 [功能建议](https://github.com/lucaslus/LinDo/issues/new?template=feature_request.yml)，说一下你平时遇到什么不顺手的地方、希望怎么解决。
+- **提 PR 共创**：改小 Bug、修错别字、调样式或者补文档，直接 fork 提 PR 就行；如果是大改动或者新功能，建议先开个 Issue 聊两句确认方向，省得写完合不进去白折腾。提交前顺手跑一下对应端的测试（桌面端 `pnpm test` / `cargo test`，安卓端 `./gradlew :composeApp:testDebugUnitTest`），UI 改动附张截图最好。
+- **AI 辅助写的代码**：欢迎用 AI 帮忙提速，只要你自己跑过、看过改动、确认没问题就能提。
 
 | 目录 | 职责 |
 | --- | --- |

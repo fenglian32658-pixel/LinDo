@@ -1,0 +1,44 @@
+name: 反馈问题（Bug）
+description: 遇到闪退、报错、显示异常或功能不好用，来这里提
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: platform
+    attributes:
+      label: 你用的是哪一端？
+      options:
+        - Android（手机）
+        - Android（折叠屏 / 平板）
+        - macOS（Apple Silicon）
+        - macOS（Intel）
+        - Windows
+        - Linux
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: LinDo 版本 & 系统版本
+      placeholder: 例如：v1.1.51，macOS 15.3 / Android 15（HyperOS 2）
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 遇到了什么问题？怎么复现？
+      description: 简单说一下你做了什么操作、结果出了什么问题，能附截图或录屏最好。
+      placeholder: |
+        1. 打开某个帖子点回复
+        2. 粘贴截图后预览区变成空白框
+        3. 期望能正常看到预览图
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 诊断日志（选填，但很有用）
+      description: 可以在应用内「我的 → 诊断与崩溃日志」导出后直接拖进来或粘贴。导出内容会自动脱敏，不包含你的 Cookie 和登录凭证。
+      placeholder: 直接把 .log / .txt 文件拖到这里，或者贴上报错片段
