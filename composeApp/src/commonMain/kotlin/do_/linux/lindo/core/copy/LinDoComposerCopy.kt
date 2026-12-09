@@ -55,7 +55,9 @@ enum class LinDoComposerCopy(override val text: String) : LinDoCopyEntry {
     PLACEHOLDER_WRITE_REPLY("写下回复"),
 
     // 编辑器弹窗（审核、重复提交、保存草稿、抽奖扣分）
-    SUBMITTED_FOR_REVIEW("已提交审核"),
+    SUBMITTED_FOR_REVIEW("内容已提交审核"),
+    SUBMITTED_FOR_REVIEW_DETAIL("已进入社区人工审核队列，审核通过后会自动公开发布（原草稿已清理）。可前往「我的 → 活动 → 待审核」查看进度。"),
+    VIEW_PENDING_REVIEW("查看待审核"),
     CONFIRM_RESUBMIT_TITLE("已核对发布结果，要再次提交吗？"),
     RESUBMIT_ACTION("再次提交"),
     SAVE_DRAFT_PROMPT("保存草稿？"),

@@ -51,6 +51,7 @@ import type {
   LocalDraftRecord,
   LocalHistoryItem,
   NotificationItem,
+  PendingPostItem,
   PublicUserProfile,
   SavedAccountEntry,
   TopicSummary,
@@ -71,6 +72,7 @@ import {
   fetchBadgeDetailById,
   fetchCloudDrafts,
   fetchNotificationsPage,
+  fetchPendingPosts,
   fetchPrivateMessages,
   fetchPublicUserProfile,
   markManualRetryIntent,
@@ -223,6 +225,8 @@ export function notificationFallbackVerb(type: number): string {
     case 37:
     case 801:
       return "发布了新话题";
+    case 20:
+      return "你的帖子已通过审核";
     case 24:
       return "书签提醒";
     case 27:
@@ -280,6 +284,9 @@ export function resolveNotificationCornerIcon(n: NotificationItem): React.ReactN
   }
   if (n.notificationType === 12 || Boolean(n.badgeId && n.badgeId > 0)) {
     return <LinDoIcons.Trophy size={10.5} />;
+  }
+  if (n.notificationType === 20) {
+    return <LinDoIcons.ShieldCheck size={10.5} style={{ color: "#16A34A" }} />;
   }
   if ([36, 800].includes(n.notificationType)) {
     return <LinDoIcons.UserPlus size={10.5} />;
@@ -1282,7 +1289,11 @@ export const DiscoverView: React.FC<{
         </button>
       </header>
 
-      <div className="lindo-scroll flex-1 min-h-0 px-5 py-5 space-y-6 max-w-5xl">
+      <div data-discover-scroll="1" className="lindo-scroll flex-1 min-h-0">
+        <div
+          data-discover-container="1"
+          className="mx-auto w-full max-w-5xl space-y-6 px-5 py-5 pb-12"
+        >
         {/* 1. 社区版块 */}
         <section>
           <div
@@ -1618,6 +1629,7 @@ export const DiscoverView: React.FC<{
             ))}
           </div>
         </section>
+        </div>
       </div>
     </div>
   );
@@ -3045,18 +3057,22 @@ export const MessagesView: React.FC<{
                   ? `${n.count && n.count > 1 ? n.count : 2} 个回复`
                   : n.notificationType === 12
                     ? "获得徽章"
-                    : n.count && n.count > 1 && [5, 19].includes(n.notificationType)
-                      ? `${n.actorUsername} 等 ${n.count} 人`
-                      : n.actorUsername;
+                    : n.notificationType === 20
+                      ? "帖子已通过审核"
+                      : n.count && n.count > 1 && [5, 19].includes(n.notificationType)
+                        ? `${n.actorUsername} 等 ${n.count} 人`
+                        : n.actorUsername;
 
                 const cleanTitle =
                   n.title && n.title !== "社区动态通知" ? n.title.trim() : "";
                 const secondaryLine =
                   n.notificationType === 12
                     ? n.badgeName || cleanTitle || "授予社区徽章"
-                    : [36, 800].includes(n.notificationType) && !cleanTitle
-                      ? "关注了你"
-                      : cleanTitle || n.excerpt || notificationFallbackVerb(n.notificationType);
+                    : n.notificationType === 20
+                      ? cleanTitle || n.excerpt || "你的帖子已通过审核，现已公开发布"
+                      : [36, 800].includes(n.notificationType) && !cleanTitle
+                        ? "关注了你"
+                        : cleanTitle || n.excerpt || notificationFallbackVerb(n.notificationType);
 
                 const rowBg = selected
                   ? !n.read
@@ -3803,6 +3819,12 @@ export const ProfileSettingsView: React.FC<{
   checkingUpdate?: boolean;
   onCheckUpdate?: () => void;
   onOpenMessages?: () => void;
+  openSheetRequest?: {
+    sheet: "activity";
+    activityFilter: "pending";
+    nonce: number;
+  } | null;
+  onConsumeOpenSheetRequest?: () => void;
   cfAttentionNeeded?: boolean;
   verifyActive?: boolean;
   connectionRecovering?: boolean;
@@ -3837,6 +3859,8 @@ export const ProfileSettingsView: React.FC<{
   checkingUpdate = false,
   onCheckUpdate,
   onOpenMessages,
+  openSheetRequest,
+  onConsumeOpenSheetRequest,
   lastVerifiedAtMs = null,
   onTriggerVerify,
 }) => {
@@ -3950,8 +3974,10 @@ export const ProfileSettingsView: React.FC<{
   const [cloudDrafts, setCloudDrafts] = useState<CloudDraftItem[]>([]);
   const [draftsError, setDraftsError] = useState<SubLoadErrorState | null>(null);
   const [showClearAllDraftsConfirm, setShowClearAllDraftsConfirm] = useState(false);
-  const [activityFilter, setActivityFilter] = useState<"1,4,5" | "4" | "5" | "1">("1,4,5");
+  const [activityFilter, setActivityFilter] = useState<"1,4,5" | "4" | "5" | "1" | "pending">("1,4,5");
   const [activities, setActivities] = useState<any[]>([]);
+  const [pendingPosts, setPendingPosts] = useState<PendingPostItem[]>([]);
+  const [expandedPendingId, setExpandedPendingId] = useState<number | null>(null);
   const [activityHasMore, setActivityHasMore] = useState(false);
   const [loadingMoreActivity, setLoadingMoreActivity] = useState(false);
   const [activityError, setActivityError] = useState<SubLoadErrorState | null>(null);
@@ -3974,6 +4000,21 @@ export const ProfileSettingsView: React.FC<{
     const t = setTimeout(() => setCacheClearedNotice(null), 2600);
     return () => clearTimeout(t);
   }, [cacheClearedNotice]);
+
+  useEffect(() => {
+    setPendingPosts([]);
+    setExpandedPendingId(null);
+  }, [currentUser?.username, isAuthorized]);
+
+  useEffect(() => {
+    if (!openSheetRequest) return;
+    if (openSheetRequest.sheet === "activity") {
+      setActivityFilter(openSheetRequest.activityFilter);
+      setSubSheet("activity");
+      setSubRetryNonce((n) => n + 1);
+    }
+    onConsumeOpenSheetRequest?.();
+  }, [openSheetRequest, onConsumeOpenSheetRequest]);
 
   useEffect(() => {
     if (!toast) return;
@@ -4052,19 +4093,37 @@ export const ProfileSettingsView: React.FC<{
     } else if (subSheet === "activity" && isAuthorized && currentUser?.username) {
       setSubLoading(true);
       setActivityError(null);
-      fetchUserActions(currentUser.username, activityFilter, 0)
-        .then((list) => {
-          if (cancelled) return;
-          setActivities(list);
-          setActivityHasMore(list.length >= 25);
-        })
-        .catch((err: any) => {
-          if (cancelled) return;
-          setActivityError(classifyVerifyRecoveryError(err, "动态加载失败，请重试"));
-        })
-        .finally(() => {
-          if (!cancelled) setSubLoading(false);
-        });
+      if (activityFilter === "pending") {
+        setActivityHasMore(false);
+        fetchPendingPosts(currentUser.username)
+          .then((list) => {
+            if (cancelled) return;
+            setPendingPosts(list);
+            setActivityError(null);
+          })
+          .catch((err: any) => {
+            if (cancelled) return;
+            setPendingPosts([]);
+            setActivityError(classifyVerifyRecoveryError(err, "待审核列表加载失败，请重试"));
+          })
+          .finally(() => {
+            if (!cancelled) setSubLoading(false);
+          });
+      } else {
+        fetchUserActions(currentUser.username, activityFilter, 0)
+          .then((list) => {
+            if (cancelled) return;
+            setActivities(list);
+            setActivityHasMore(list.length >= 25);
+          })
+          .catch((err: any) => {
+            if (cancelled) return;
+            setActivityError(classifyVerifyRecoveryError(err, "动态加载失败，请重试"));
+          })
+          .finally(() => {
+            if (!cancelled) setSubLoading(false);
+          });
+      }
     } else if (subSheet === "follows" && isAuthorized && currentUser?.username) {
       setSubLoading(true);
       setFollowsError(null);
@@ -4249,8 +4308,8 @@ export const ProfileSettingsView: React.FC<{
         </button>
       </header>
 
-      <div className="lindo-scroll flex-1 min-h-0">
-        <div className="mx-auto max-w-3xl pb-16">
+      <div data-profile-scroll="1" className="lindo-scroll flex-1 min-h-0">
+        <div data-profile-container="1" className="mx-auto w-full max-w-3xl pb-16">
           {/* 1. 个人信息 + 4 项线性图标快捷栏 */}
           <div className="@container lindo-hairline-b px-5 py-4">
             <div className={isAuthorized ? "grid items-center gap-3.5 @xl:grid-cols-[minmax(0,1fr)_auto]" : "grid gap-3.5"}>
@@ -5009,6 +5068,10 @@ export const ProfileSettingsView: React.FC<{
                   { key: "4", label: "发布主帖" },
                   { key: "5", label: "我的回复" },
                   { key: "1", label: "送出的赞" },
+                  {
+                    key: "pending",
+                    label: pendingPosts.length > 0 ? `待审核 (${pendingPosts.length})` : "待审核",
+                  },
                 ].map((tab) => (
                   <button
                     key={tab.key}
@@ -5960,7 +6023,132 @@ export const ProfileSettingsView: React.FC<{
                   );
                 })()
               ) : subSheet === "activity" ? (
-                activityError && activities.length === 0 ? (
+                activityFilter === "pending" ? (
+                  activityError && pendingPosts.length === 0 ? (
+                    <div className="flex flex-col items-center justify-center px-6 py-12 text-center">
+                      <p className="text-[13px]" style={{ color: "var(--ink-secondary)" }}>
+                        {activityError.message}
+                      </p>
+                      <div className="mt-3 flex items-center gap-2">
+                        {resolveVerifyRecoveryLabel(activityError) && onTriggerVerify && (
+                          <button
+                            type="button"
+                            onClick={onTriggerVerify}
+                            className="rounded-full px-4 py-1 text-[12px] font-semibold cursor-pointer"
+                            style={{
+                              backgroundColor: "var(--publish-btn-bg)",
+                              color: "var(--publish-btn-fg)",
+                            }}
+                          >
+                            {resolveVerifyRecoveryLabel(activityError)}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setSubRetryNonce((n) => n + 1)}
+                          className="rounded-full px-4 py-1 text-[12px] font-semibold cursor-pointer"
+                          style={
+                            resolveVerifyRecoveryLabel(activityError) && onTriggerVerify
+                              ? {
+                                  backgroundColor: "var(--subtle-surface)",
+                                  color: "var(--ink-primary)",
+                                  border: "0.5px solid var(--hairline)",
+                                }
+                              : {
+                                  backgroundColor: "var(--publish-btn-bg)",
+                                  color: "var(--publish-btn-fg)",
+                                }
+                          }
+                        >
+                          重试
+                        </button>
+                      </div>
+                    </div>
+                  ) : pendingPosts.length === 0 ? (
+                    <div className="p-10 text-center">
+                      <p className="text-[13px]" style={{ color: "var(--ink-secondary)" }}>
+                        暂无待审核内容
+                      </p>
+                      <p className="mt-1.5 text-[11.5px]" style={{ color: "var(--ink-tertiary)" }}>
+                        提交需社区人工审核的主帖或回复后会显示在这里，审核通过后自动公开
+                      </p>
+                    </div>
+                  ) : (
+                    <>
+                      {pendingPosts.map((item) => {
+                        const catMeta = item.categoryId ? findCategoryMeta(item.categoryId) : undefined;
+                        const cv = catMeta ? resolveCategoryVisual(catMeta.name, catMeta.colorHex) : null;
+                        const isReplyPending = Boolean(item.topicId && item.topicId > 0);
+                        const isExpanded = expandedPendingId === item.id;
+                        return (
+                          <button
+                            key={`pending_${item.id}`}
+                            type="button"
+                            onClick={() => {
+                              if (isReplyPending && item.topicId) {
+                                setSubSheet(null);
+                                onOpenTopicById(item.topicId, item.title || "待审核话题", 1);
+                              } else {
+                                setExpandedPendingId((prev) => (prev === item.id ? null : item.id));
+                              }
+                            }}
+                            className="cursor-pointer flex w-full flex-col px-4 py-3 text-left transition-colors hover:bg-black/[0.02] dark:hover:bg-white/[0.02]"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex min-w-0 items-center gap-1.5">
+                                <span
+                                  className="shrink-0 rounded px-1.5 py-[1px] text-[10px] font-semibold"
+                                  style={{
+                                    backgroundColor: "color-mix(in srgb, var(--brand-gold) 18%, transparent)",
+                                    color: "var(--brand-gold)",
+                                  }}
+                                >
+                                  审核中
+                                </span>
+                                <span
+                                  className="truncate text-[13.6px] font-semibold"
+                                  style={{ color: "var(--ink-primary)" }}
+                                >
+                                  {item.title || (isReplyPending ? `回复话题 #${item.topicId}` : "待审核新话题")}
+                                </span>
+                              </div>
+                              <span
+                                className="shrink-0 text-[11px] tabular-nums"
+                                style={{ color: "var(--ink-tertiary)" }}
+                              >
+                                {formatRelativeTime(item.createdAt)}
+                              </span>
+                            </div>
+                            <div
+                              className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px]"
+                              style={{ color: "var(--ink-tertiary)" }}
+                            >
+                              {catMeta && cv && (
+                                <LinDoCategoryBadge
+                                  name={catMeta.displayName || catMeta.name}
+                                  fallbackColor={cv.dotColor}
+                                  iconSize={10.5}
+                                  className="text-[11px]"
+                                />
+                              )}
+                              <span>{isReplyPending ? "回复待审核 · 点击查看原帖" : "新话题待审核 · 点击展开预览"}</span>
+                            </div>
+                            {item.rawText && (
+                              <p
+                                className={`mt-1.5 whitespace-pre-wrap break-words text-[12px] ${
+                                  isExpanded ? "" : "line-clamp-2"
+                                }`}
+                                style={{ color: "var(--ink-secondary)" }}
+                              >
+                                {item.rawText}
+                              </p>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </>
+                  )
+                ) : activityError && activities.length === 0 ? (
                   <div className="flex flex-col items-center justify-center px-6 py-12 text-center">
                     <p className="text-[13px]" style={{ color: "var(--ink-secondary)" }}>
                       {activityError.message}

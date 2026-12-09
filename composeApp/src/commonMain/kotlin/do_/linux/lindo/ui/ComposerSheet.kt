@@ -206,6 +206,7 @@ internal fun ComposerSheet(
     canEditTopicMeta: Boolean = false,
     exitInterceptor: ComposerExitInterceptor? = null,
     onDismiss: () -> Unit,
+    onOpenPendingReview: (() -> Unit)? = null,
     onPublished: (ComposerPublished) -> Unit
 ) {
     val palette = LocalPalette.current
@@ -1498,9 +1499,39 @@ internal fun ComposerSheet(
         AlertDialog(
             onDismissRequest = onDismiss,
             title = { LinDoScaledPopupContent { LinDoDialogTitle(LinDoComposerCopy.SUBMITTED_FOR_REVIEW.text) } },
+            text = {
+                LinDoScaledPopupContent {
+                    Text(
+                        text = LinDoComposerCopy.SUBMITTED_FOR_REVIEW_DETAIL.text,
+                        color = palette.inkSecondary,
+                        fontSize = 13.5.sp,
+                        lineHeight = 20.sp
+                    )
+                }
+            },
+            dismissButton = if (onOpenPendingReview != null) {
+                {
+                    LinDoScaledPopupContent {
+                        TextButton(onClick = onDismiss) { Text(LinDoCommonCopy.DONE.text, color = palette.inkSecondary) }
+                    }
+                }
+            } else null,
             confirmButton = {
                 LinDoScaledPopupContent {
-                    TextButton(onClick = onDismiss) { Text(LinDoCommonCopy.DONE.text, color = palette.activeChipText) }
+                    if (onOpenPendingReview != null) {
+                        TextButton(onClick = {
+                            onDismiss()
+                            onOpenPendingReview()
+                        }) {
+                            Text(
+                                LinDoComposerCopy.VIEW_PENDING_REVIEW.text,
+                                color = palette.activeChipText,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    } else {
+                        TextButton(onClick = onDismiss) { Text(LinDoCommonCopy.DONE.text, color = palette.activeChipText) }
+                    }
                 }
             },
             containerColor = palette.cardSurface

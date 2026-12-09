@@ -1402,6 +1402,22 @@ class Round3BugFixesRegressionTest {
     }
 
     @Test
+    fun flatSiteEmojiCatalogHonorsItemGroupsAndShortcodes() = runTest {
+        withMockHttp({ url, _, _, _ ->
+            if (url.endsWith("/emojis.json")) 200 to """[
+                {"name":"tv_ok","url":"/uploads/tv.png","group":"哔哩哔哩"},
+                {"name":"lark_068","url":"/uploads/lark.png"},
+                {"name":"incomplete"}
+            ]""" else null
+        }) {
+            assertTrue(LinuxDoRepository.syncSiteEmojis(force = true))
+            val groups = LinuxDoEmojiCatalog.getPickerGroups()
+            assertEquals(listOf("tv_ok"), groups.single { it.iconKey == "bilibili" }.items.map { it.shortcode })
+            assertEquals(listOf("lark_068"), groups.single { it.iconKey == "feishu" }.items.map { it.shortcode })
+        }
+    }
+
+    @Test
     fun r6_backgroundSyncIsolationForegroundRetryAndNetworkRestoreRecovery() = runTest {
         val observedRequests = mutableListOf<Pair<String, Boolean>>()
         var latestAttemptCount = 0

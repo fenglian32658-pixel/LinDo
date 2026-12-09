@@ -200,6 +200,38 @@ class AndroidNetworkRecoveryTest {
         assertEquals(1, calls.get())
     }
 
+    @Test fun loadingTheSameFailedTopicDoesNotRestartItsRetryBudget() = runBlocking {
+        val topic = do_.linux.lindo.ui.RecoverableRead.TOPIC
+        val failed = androidx.compose.runtime.mutableStateOf<do_.linux.lindo.ui.RecoverableRead?>(topic)
+        val attempts = mutableListOf<Int>()
+        val waits = mutableListOf<Long>()
+        val observer = launch(start = CoroutineStart.UNDISPATCHED) {
+            do_.linux.lindo.ui.observeReadRecovery({ failed.value }, { waits.add(it) }) { _, attempt ->
+                attempts.add(attempt)
+                failed.value = null
+                androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
+                yield()
+                failed.value = topic
+                androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
+                true
+            }
+        }
+        try {
+            repeat(10) { yield() }
+            assertEquals(listOf(1, 2, 3), attempts)
+            assertEquals(listOf(4_000L, 8_000L, 16_000L), waits)
+            failed.value = null
+            androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
+            yield()
+            failed.value = topic
+            androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
+            repeat(10) { yield() }
+            assertEquals(listOf(1, 2, 3, 1, 2, 3), attempts)
+        } finally {
+            observer.cancelAndJoin()
+        }
+    }
+
     @Test fun androidCanaryErrorClassifierNeverRetriesRateLimitOrCloudflare() {
         assertTrue(do_.linux.lindo.ui.isSafeCanaryRecoverableError("网络连接不稳定，请稍后重试"))
         assertTrue(do_.linux.lindo.ui.isSafeCanaryRecoverableError("加载失败，请重试"))
@@ -867,6 +899,98 @@ class AndroidNetworkRecoveryTest {
                 challenged = false,
                 challengeObserved = false,
                 hasHealthyClearance = true
+            )
+        )
+    }
+
+    @Test fun postVerifyForegroundRead200ClearsStale1822sServerWaitWhilePreservingInFlightRaceGuard() = runBlocking {
+        val prevPlatformHandles = UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit
+        try {
+            UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit = true
+            // 1. Long server wait (e.g. 1822s from pre-verify 429) arms banner deadline and cooldown.
+            LinuxDoRepository.recordServerRateLimit("1822")
+            assertTrue(LinuxDoRepository.serverRateLimitUntilMs.value - System.currentTimeMillis() > 1_800_000L)
+            assertTrue(LinuxDoRepository.isRateLimitedNow())
+
+            // 2. Background 200 OK must NOT prematurely clear a foreground server wait.
+            UserApiKeyAuthManager.webViewHttpExecutor = { _, _, _, _ ->
+                200 to """{"current_user":{"id":1,"username":"android_test","name":"Test","avatar_template":"","trust_level":1}}"""
+            }
+            LinuxDoRepository.fetchCurrentUserProfile(background = true)
+            assertTrue(LinuxDoRepository.hasActiveServerRateLimitWait())
+
+            // 3. Foreground read dispatched AFTER the 429 succeeding with 200 OK immediately clears stale wait & banner.
+            UserApiKeyAuthManager.webViewHttpExecutor = { _, _, _, _ ->
+                200 to """{"topic_list":{"topics":[{"id":901,"title":"验证后刷新出的新帖","slug":"fresh","posts_count":1,"views":10,"posters":[]}]},"users":[]}"""
+            }
+            val topics = LinuxDoRepository.fetchTopics("latest.json", page = 0)
+            assertEquals(1, topics.size)
+            assertEquals(0L, LinuxDoRepository.serverRateLimitUntilMs.value)
+            assertFalse(LinuxDoRepository.isRateLimitedNow())
+
+            // 4. Epoch race guard: a foreground read dispatched BEFORE a newer 429 must NOT clear the newer 429.
+            val started = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            UserApiKeyAuthManager.webViewHttpExecutor = { _, _, _, _ ->
+                started.complete(Unit)
+                release.await()
+                200 to """{"topic_list":{"topics":[]},"users":[]}"""
+            }
+            val slowRead = async { LinuxDoRepository.fetchTopics("latest.json", page = 0) }
+            started.await()
+            LinuxDoRepository.recordServerRateLimit("90")
+            release.complete(Unit)
+            slowRead.await()
+            assertTrue(LinuxDoRepository.serverRateLimitUntilMs.value - System.currentTimeMillis() in 85_000L..90_000L)
+            assertTrue(LinuxDoRepository.isRateLimitedNow())
+        } finally {
+            UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit = prevPlatformHandles
+        }
+    }
+
+    @Test fun actionOnlyWrite429AndBackground429DoNotPoisonGlobalServerWaitPolicy() {
+        val actionJson429 = """{"errors":["您执行此操作的次数过多，请等待 30 分钟后再试。"],"error_type":"rate_limit","extras":{"wait_seconds":1800}}"""
+        // Action-specific Discourse JSON write 429 must stay scoped to that action (never poison home feed).
+        assertFalse(
+            LinuxDoRepository.shouldRecordGlobalServerRateLimit(
+                isRead = false,
+                isBackground = false,
+                isChallengeMitigated = false,
+                body = actionJson429
+            )
+        )
+        // Background 429s must never hijack the foreground home feed banner.
+        assertFalse(
+            LinuxDoRepository.shouldRecordGlobalServerRateLimit(
+                isRead = true,
+                isBackground = true,
+                isChallengeMitigated = false,
+                body = actionJson429
+            )
+        )
+        assertFalse(
+            LinuxDoRepository.shouldRecordGlobalServerRateLimit(
+                isRead = false,
+                isBackground = true,
+                isChallengeMitigated = true,
+                body = "<html>challenge</html>"
+            )
+        )
+        // Foreground read 429 (JSON or CF edge) and foreground CF-mitigated write challenge-429 DO record wait (until cleared by 200 OK).
+        assertTrue(
+            LinuxDoRepository.shouldRecordGlobalServerRateLimit(
+                isRead = true,
+                isBackground = false,
+                isChallengeMitigated = false,
+                body = actionJson429
+            )
+        )
+        assertTrue(
+            LinuxDoRepository.shouldRecordGlobalServerRateLimit(
+                isRead = false,
+                isBackground = false,
+                isChallengeMitigated = true,
+                body = "<html>wait</html>"
             )
         )
     }

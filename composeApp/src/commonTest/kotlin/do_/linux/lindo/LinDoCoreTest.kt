@@ -269,6 +269,24 @@ class LinDoCoreTest {
     }
 
     @Test
+    fun mixedAndNamedEmojiPacksMergeWithoutTruncatingOrDuplicatingItems() {
+        val ordinary = (1..80).map { "face_$it" to "/images/face_$it.png" }
+        LinuxDoEmojiCatalog.registerDynamicServerEmojis(linkedMapOf(
+            "custom" to ordinary + listOf("lark_068" to "/uploads/lark.png", "bili_057" to "/uploads/bili.png"),
+            "飞书" to listOf("lark_068" to "/uploads/lark.png", "feishu_002" to "/uploads/feishu.png"),
+            "哔哩哔哩" to listOf("tv_ok" to "/uploads/tv.png")
+        ))
+        val groups = LinuxDoEmojiCatalog.getPickerGroups()
+        val feishu = groups.single { it.iconKey == "feishu" }.items
+        assertEquals(listOf("lark_068", "feishu_002"), feishu.map { it.shortcode })
+        assertEquals("https://linux.do/uploads/lark.png", feishu.first().resolvedImageUrl)
+        assertEquals(listOf("bili_057", "tv_ok"), groups.single { it.labelZh == "B站" }.items.map { it.shortcode })
+        assertEquals(80, groups.single { it.labelZh == "custom" }.items.size)
+        assertEquals(2, LinuxDoEmojiCatalog.searchEmojis("bilibili").size)
+        assertEquals(listOf("lark_068"), LinuxDoEmojiCatalog.searchEmojis(":lark_068:").map { it.shortcode })
+    }
+
+    @Test
     fun emojiPickerGroupsUseDistinctOfficialIconsAndNeverSparklePrefix() {
         LinuxDoEmojiCatalog.registerDynamicServerEmojis(
             linkedMapOf(

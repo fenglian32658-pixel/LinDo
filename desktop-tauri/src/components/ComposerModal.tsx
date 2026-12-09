@@ -402,6 +402,10 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
   const [tagsLoading, setTagsLoading] = useState(false);
   const [tagsError, setTagsError] = useState<string | null>(null);
   const [tagsRetryNonce, setTagsRetryNonce] = useState(0);
+  const [categoryHadRequiredGroup, setCategoryHadRequiredGroup] = useState(false);
+  const tagIdMapRef = useRef<Record<string, number>>({});
+  const tagReqGenRef = useRef(0);
+  const tagsLoadingHintShownRef = useRef(false);
 
   // @Mention picker state
   const [mentionQuery, setMentionQuery] = useState("");
@@ -694,28 +698,57 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
 
   useEffect(() => {
     setSubmitAttempted(false);
+    setCategoryHadRequiredGroup(false);
   }, [categoryId]);
 
-  // Fetch allowed tags & required_tag_group for current category (re-query on selected tags only when requiredGroup is active)
-  const requiredGroupSelectedKey = tagChoices.requiredGroup ? tags.join(",") : "";
+  // Clear transient "checking tag rules" hint as soon as tag validation finishes
   useEffect(() => {
-    if (!hasMetaControls || !categoryId) return;
+    if (!tagsLoading && tagsLoadingHintShownRef.current) {
+      tagsLoadingHintShownRef.current = false;
+      setSubmitError((prev) =>
+        prev === "正在核验当前版块标签规则，请稍候再点发布" ? null : prev
+      );
+    }
+  }, [tagsLoading]);
+
+  // Fetch allowed tags & required_tag_group for current category.
+  // Re-query on selected tags whenever a required_tag_group is active OR was active for this category
+  // (so removing a required tag immediately re-validates).
+  const requiredGroupSelectedKey =
+    tagChoices.requiredGroup || categoryHadRequiredGroup ? tags.join(",") : "";
+  useEffect(() => {
+    if (!hasMetaControls || !categoryId) {
+      setTagsLoading(false);
+      return;
+    }
     let cancelled = false;
+    const reqGen = ++tagReqGenRef.current;
     const timer = setTimeout(
       () => {
+        if (cancelled || reqGen !== tagReqGenRef.current) return;
         setTagsLoading(true);
         setTagsError(null);
-        fetchCategoryAllowedTags(categoryId, tagQuery, tags)
+        fetchCategoryAllowedTags(categoryId, tagQuery, tags, tagIdMapRef.current)
           .then((res) => {
-            if (!cancelled) setTagChoices(res);
+            if (cancelled || reqGen !== tagReqGenRef.current) return;
+            for (const opt of res.options) {
+              if (typeof opt.id === "number" && Number.isInteger(opt.id) && opt.id > 0) {
+                tagIdMapRef.current[opt.name] = opt.id;
+                tagIdMapRef.current[opt.name.toLowerCase()] = opt.id;
+              }
+            }
+            if (res.requiredGroup) setCategoryHadRequiredGroup(true);
+            setTagChoices(res);
           })
           .catch((err: any) => {
-            if (!cancelled) {
+            if (!cancelled && reqGen === tagReqGenRef.current) {
               setTagsError(err?.message || "标签加载失败，请重试");
             }
           })
           .finally(() => {
-            if (!cancelled) setTagsLoading(false);
+            if (reqGen === tagReqGenRef.current) {
+              setTagsLoading(false);
+            }
           });
       },
       tagQuery.trim() ? 220 : 0
@@ -1702,11 +1735,47 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
     };
   }, [viewMode, previewHtml]);
 
+  const clearCloudDraftAfterPendingReview = useCallback(async () => {
+    if (!cloudDraftKey) return;
+    // Discourse backend clears cloud drafts automatically on immediate PostCreator#create,
+    // but leaves them intact when NewPostManager#enqueue puts a post into pending review.
+    // Match Discourse Web (`composer.js` destroyDraft) while never clobbering another floor's reply draft.
+    await cloudLookup.current.catch(() => {});
+    const canDelete =
+      request.action === "NEW_TOPIC"
+        ? knownCloudSequence.current !== null ||
+          cloudSavedContent !== null ||
+          Boolean(savedDraft) ||
+          cloudDraftSeqRef.current > 0
+        : knownCloudSequence.current !== null;
+    if (!canDelete) return;
+    const seq = knownCloudSequence.current ?? cloudDraftSeqRef.current;
+    try {
+      await deleteCloudDraft(cloudDraftKey, seq);
+      knownCloudSequence.current = null;
+    } catch {
+      try {
+        const latest = await fetchSingleCloudDraft(cloudDraftKey);
+        if (
+          latest.draft &&
+          (request.action === "NEW_TOPIC" ||
+            (latest.draft.replyToPostNumber ?? null) === (request.replyToPostNumber ?? null))
+        ) {
+          await deleteCloudDraft(cloudDraftKey, latest.sequence);
+          knownCloudSequence.current = null;
+        }
+      } catch {
+        // Best-effort: never block or fail an already-enqueued submission
+      }
+    }
+  }, [cloudDraftKey, request.action, request.replyToPostNumber, cloudSavedContent, savedDraft]);
+
   const executePublish = async () => {
     if (publishInFlight.current) return;
     publishInFlight.current = true;
     setSubmitting(true);
     setSubmitError(null);
+    tagsLoadingHintShownRef.current = false;
     setSubmitNeedsVerification(false);
     const now = Date.now();
     const composerOpenDurationMs = Math.max(1000, now - composerOpenedAtRef.current);
@@ -1727,7 +1796,11 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
           typingDurationMs,
           composerOpenDurationMs,
         });
+        closingDraft.current = true;
         await writeLocal(null).catch(() => {});
+        if (res.pendingReview) {
+          await clearCloudDraftAfterPendingReview();
+        }
         onPublished({ topicId: res.topicId, pendingReview: res.pendingReview });
       } else if (request.action === "REPLY" && request.topicId) {
         const res = await publishReply({
@@ -1737,7 +1810,11 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
           typingDurationMs,
           composerOpenDurationMs,
         });
+        closingDraft.current = true;
         await writeLocal(null).catch(() => {});
+        if (res.pendingReview) {
+          await clearCloudDraftAfterPendingReview();
+        }
         onPublished({
           topicId: request.topicId,
           post: res.post,
@@ -1770,6 +1847,7 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
         onPublished({ topicId: request.topicId, post: updated });
       }
     } catch (err: any) {
+      closingDraft.current = false;
       setSubmitNeedsVerification(err instanceof SiteError && err.retryReadAfterVerification);
       setSubmitError(err?.message || "提交未完成，编辑内容已保留");
     } finally {
@@ -1779,7 +1857,12 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
   };
 
   const handleAttemptSubmit = async () => {
-    if (cloudDraftConflict || submitting || uploading || rawReadFailed || loadingRawEdit || (validateTags && tagsLoading)) return;
+    if (cloudDraftConflict || submitting || uploading || rawReadFailed || loadingRawEdit) return;
+    if (validateTags && tagsLoading) {
+      tagsLoadingHintShownRef.current = true;
+      setSubmitError("正在核验当前版块标签规则，请稍候再点发布");
+      return;
+    }
     if (titleErrorMsg || tagErrorMsg || bodyErrorMsg) {
       setSubmitAttempted(true);
       if (titleErrorMsg) {
@@ -2090,9 +2173,15 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
             type="button"
             disabled={Boolean(cloudDraftConflict) || submitting || uploading || rawReadFailed || loadingRawEdit}
             onClick={handleAttemptSubmit}
-            title={submitting ? "提交中" : actionLabel}
+            title={
+              submitting
+                ? "提交中"
+                : validateTags && tagsLoading
+                  ? "正在核验版块标签规则，请稍候"
+                  : actionLabel
+            }
             aria-label={submitting ? "提交中" : actionLabel}
-            aria-busy={submitting}
+            aria-busy={submitting || (validateTags && tagsLoading)}
             className="ml-0.5 flex h-8 w-8 items-center justify-center rounded-full transition-opacity hover:opacity-90 cursor-pointer disabled:opacity-45"
             style={{
               backgroundColor: "var(--publish-btn-bg)",

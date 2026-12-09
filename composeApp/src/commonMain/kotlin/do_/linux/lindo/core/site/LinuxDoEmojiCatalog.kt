@@ -142,7 +142,7 @@ object LinuxDoEmojiCatalog {
                 GroupMetaSpec("旗帜", "flags", "🏁")
             key.contains("feishu") || key.contains("lark") || clean.contains("飞书") ->
                 GroupMetaSpec("飞书", "feishu", null, isBrandPack = true)
-            key.contains("bili") || clean.contains("B站", ignoreCase = true) || clean.contains("小电视") ->
+            key.contains("bili") || clean.contains("B站", ignoreCase = true) || clean.contains("小电视") || clean.contains("哔哩哔哩") ->
                 GroupMetaSpec("B站", "bilibili", null, isBrandPack = true)
             key.contains("tieba") || clean.contains("贴吧") || clean.contains("滑稽") ->
                 GroupMetaSpec("贴吧", "tieba", null, isBrandPack = true)
@@ -178,87 +178,43 @@ object LinuxDoEmojiCatalog {
      */
     fun registerDynamicServerEmojis(rawGroups: Map<String, List<Pair<String, String>>>) {
         if (rawGroups.isEmpty()) return
-        val brandGroups = mutableListOf<LinuxDoEmojiGroup>()
-        val standardGroups = mutableListOf<LinuxDoEmojiGroup>()
-        val seenIconKeys = HashSet<String>()
-
+        val groups = linkedMapOf<GroupMetaSpec, MutableList<LinuxDoEmojiItem>>()
+        val seen = mutableSetOf<String>()
         for ((groupKey, entries) in rawGroups) {
-            if (entries.isEmpty()) continue
-            val cleanGroupKey = groupKey.trim()
-            val meta = resolveGroupMeta(cleanGroupKey)
-            val items = entries.mapNotNull { (rawName, rawUrl) ->
-                val cleanName = rawName.trim().removeSurrounding(":")
-                val cleanUrl = rawUrl.trim()
-                if (cleanName.isEmpty() || cleanUrl.isEmpty()) return@mapNotNull null
-                val fullUrl = LinuxDoSiteRules.resolveUrl(cleanUrl)
-                dynamicCustomUrls[cleanName.lowercase()] = fullUrl
-                LinuxDoEmojiItem(
-                    shortcode = cleanName,
-                    unicode = builtInShortcodeToUnicode[cleanName.lowercase()],
-                    customUrl = fullUrl,
-                    group = cleanGroupKey,
-                    keywordsZh = "${meta.labelZh} $cleanName"
+            val group = resolveGroupMeta(groupKey.trim())
+            for ((rawName, rawUrl) in entries) {
+                val name = rawName.trim().removeSurrounding(":")
+                val url = rawUrl.trim()
+                val key = name.lowercase()
+                if (name.isEmpty() || url.isEmpty() || !seen.add(key)) continue
+                val pack = when (key.substringBefore('_', "")) {
+                    "lark", "feishu" -> resolveGroupMeta("feishu")
+                    "bili", "bilibili" -> resolveGroupMeta("bilibili")
+                    "tieba" -> resolveGroupMeta("tieba")
+                    "qq" -> resolveGroupMeta("qq")
+                    else -> group
+                }
+                val fullUrl = LinuxDoSiteRules.resolveUrl(url)
+                dynamicCustomUrls[key] = fullUrl
+                groups.getOrPut(pack) { mutableListOf() }.add(
+                    LinuxDoEmojiItem(name, builtInShortcodeToUnicode[key], fullUrl,
+                        group = pack.labelZh, keywordsZh = "${pack.labelZh} ${pack.iconKey} $name")
                 )
             }
-            if (items.isNotEmpty()) {
-                // 如果 default 分组里混有按前缀命名的飞书/B站/贴吧等自定义包，自动按品牌前缀拆分为独立品牌分组
-                val normalizedKey = cleanGroupKey.lowercase()
-                if (normalizedKey == "default" || normalizedKey == "ungrouped") {
-                    val prefixBuckets = mapOf(
-                        "feishu" to items.filter { it.shortcode.startsWith("feishu_", true) || it.shortcode.startsWith("lark_", true) },
-                        "bilibili" to items.filter { it.shortcode.startsWith("bili_", true) || it.shortcode.startsWith("bilibili_", true) },
-                        "tieba" to items.filter { it.shortcode.startsWith("tieba_", true) },
-                        "qq" to items.filter { it.shortcode.startsWith("qq_", true) }
-                    )
-                    val groupedShortcodes = HashSet<String>()
-                    for ((brandKey, brandItems) in prefixBuckets) {
-                        if (brandItems.isNotEmpty() && seenIconKeys.add(brandKey)) {
-                            val bMeta = resolveGroupMeta(brandKey)
-                            brandItems.forEach { groupedShortcodes.add(it.shortcode) }
-                            brandGroups.add(
-                                LinuxDoEmojiGroup(
-                                    id = "server_$brandKey",
-                                    labelZh = bMeta.labelZh,
-                                    items = brandItems,
-                                    iconKey = bMeta.iconKey,
-                                    iconUnicode = bMeta.iconUnicode,
-                                    iconUrl = brandItems.firstOrNull()?.resolvedImageUrl
-                                )
-                            )
-                        }
-                    }
-                    val remaining = items.filterNot { it.shortcode in groupedShortcodes }
-                    if (remaining.isNotEmpty()) {
-                        brandGroups.add(
-                            LinuxDoEmojiGroup(
-                                id = "server_$cleanGroupKey",
-                                labelZh = meta.labelZh,
-                                items = remaining,
-                                iconKey = meta.iconKey,
-                                iconUnicode = meta.iconUnicode,
-                                iconUrl = remaining.firstOrNull()?.resolvedImageUrl
-                            )
-                        )
-                    }
-                } else {
-                    seenIconKeys.add(meta.iconKey)
-                    val group = LinuxDoEmojiGroup(
-                        id = "server_$cleanGroupKey",
-                        labelZh = meta.labelZh,
-                        items = items,
-                        iconKey = meta.iconKey,
-                        iconUnicode = meta.iconUnicode,
-                        iconUrl = if (meta.isBrandPack) items.firstOrNull()?.resolvedImageUrl else null
-                    )
-                    if (meta.isBrandPack) {
-                        brandGroups.add(group)
-                    } else {
-                        standardGroups.add(group)
-                    }
-                }
-            }
         }
-        val combined = brandGroups + standardGroups
+        val combined = groups.entries.sortedBy { (group, _) ->
+            when (group.iconKey) {
+                "feishu" -> 0
+                "bilibili" -> 1
+                else -> if (group.isBrandPack) 2 else 3
+            }
+        }.map { (group, items) ->
+            LinuxDoEmojiGroup(
+                id = "server_${group.iconKey}", labelZh = group.labelZh, items = items,
+                iconKey = group.iconKey, iconUnicode = group.iconUnicode,
+                iconUrl = if (group.isBrandPack) items.first().resolvedImageUrl else null
+            )
+        }
         synchronized(catalogLock) {
             if (combined.isNotEmpty()) {
                 dynamicServerGroups = combined
@@ -577,49 +533,6 @@ object LinuxDoEmojiCatalog {
             iconKey = "official_reactions",
             iconUnicode = "❤️"
         )
-        val builtInBrandPacks = listOf(
-            LinuxDoEmojiGroup(
-                id = "feishu",
-                labelZh = "飞书",
-                items = listOf(
-                    LinuxDoEmojiItem("+1", "👍", keywordsZh = "飞书 赞 强"),
-                    LinuxDoEmojiItem("tada", "🎉", keywordsZh = "飞书 撒花 庆祝"),
-                    LinuxDoEmojiItem("pray", "🙏", keywordsZh = "飞书 感谢 拜托"),
-                    LinuxDoEmojiItem("fire", "🔥", keywordsZh = "飞书 给力 加油"),
-                    LinuxDoEmojiItem("heart", "❤️", keywordsZh = "飞书 比心 喜欢"),
-                    LinuxDoEmojiItem("saluting_face", "🫡", keywordsZh = "飞书 收到 敬礼")
-                ),
-                iconKey = "feishu"
-            ),
-            LinuxDoEmojiGroup(
-                id = "bilibili",
-                labelZh = "B站",
-                items = buildList {
-                    if (dynamicCustomUrls.containsKey("bili_057")) {
-                        add(LinuxDoEmojiItem("bili_057", null, customUrl = dynamicCustomUrls["bili_057"], keywordsZh = "B站 小电视 赞"))
-                    }
-                    add(LinuxDoEmojiItem("clap", "👏", keywordsZh = "B站 鼓掌 支持"))
-                    add(LinuxDoEmojiItem("open_mouth", "😮", keywordsZh = "B站 吃惊"))
-                    add(LinuxDoEmojiItem("sob", "😭", keywordsZh = "B站 泪目 哭"))
-                    add(LinuxDoEmojiItem("laughing", "😆", keywordsZh = "B站 大笑"))
-                },
-                iconKey = "bilibili"
-            ),
-            LinuxDoEmojiGroup(
-                id = "tieba",
-                labelZh = "贴吧",
-                items = buildList {
-                    if (dynamicCustomUrls.containsKey("tieba_087")) {
-                        add(LinuxDoEmojiItem("tieba_087", null, customUrl = dynamicCustomUrls["tieba_087"], keywordsZh = "贴吧 滑稽 狗头"))
-                    }
-                    add(LinuxDoEmojiItem("smirk", "😏", keywordsZh = "贴吧 滑稽 坏笑"))
-                    add(LinuxDoEmojiItem("sweat_smile", "😅", keywordsZh = "贴吧 流汗黄豆"))
-                    add(LinuxDoEmojiItem("joy", "😂", keywordsZh = "贴吧 笑哭"))
-                    add(LinuxDoEmojiItem("rofl", "🤣", keywordsZh = "贴吧 笑死"))
-                },
-                iconKey = "tieba"
-            )
-        )
         val builtInFallbacks = listOf(
             LinuxDoEmojiGroup(
                 id = "smileys",
@@ -665,9 +578,8 @@ object LinuxDoEmojiCatalog {
             )
         )
         val serverIconKeys = dynamicServerGroups.map { it.iconKey }.toSet()
-        val nonOverlappingBrands = builtInBrandPacks.filterNot { it.iconKey in serverIconKeys }
         val nonOverlappingFallbacks = builtInFallbacks.filterNot { it.iconKey in serverIconKeys }
-        return listOf(baseFirst) + dynamicServerGroups + nonOverlappingFallbacks + nonOverlappingBrands
+        return listOf(baseFirst) + dynamicServerGroups + nonOverlappingFallbacks
     }
 
     /**
@@ -678,11 +590,11 @@ object LinuxDoEmojiCatalog {
         if (q.isEmpty()) return officialReactions + communityMemeEmojis
         return getPickerGroups()
             .flatMap { it.items }
-            .distinctBy { it.shortcode.lowercase() }
             .filter { item ->
                 item.shortcode.lowercase().contains(q) ||
                     item.keywordsZh.lowercase().contains(q) ||
                     item.unicode == q
             }
+            .distinctBy { it.shortcode.lowercase() }
     }
 }

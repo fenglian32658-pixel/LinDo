@@ -177,6 +177,9 @@ class NetworkPolicyEngineTddTest {
         assertFalse(postBudget.canRetryTransient())
         assertFalse(postBudget.consumeTransient())
 
+        for ((value, expected) in listOf("5.43" to 6_000L, "6.67" to 7_000L, "0.01" to 1_000L, "\"8.8\"" to 9_000L)) {
+            assertEquals(expected, NetworkPolicyEngine.serverRetryAfterMillis(bodyText = """{"extras":{"wait_seconds":$value}}"""))
+        }
         // 4-source Retry-After parser
         assertEquals(12_000L, NetworkPolicyEngine.parseRetryAfterMillis("12", null, null, nowMs = 1_700_000_000_000L))
         assertEquals(18_000L, NetworkPolicyEngine.parseRetryAfterMillis(null, null, """{"errors":["操作频繁"],"extras":{"wait_seconds":18}}""", nowMs = 1_700_000_000_000L))

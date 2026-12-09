@@ -92,6 +92,7 @@ import {
   StatusEmojiIcon,
 } from "./SecondaryScreens";
 
+import { SiteEmojiPicker } from "./SiteEmojiPicker";
 import { useLiveTopicReplies } from "../lib/useLiveTopicReplies";
 
 interface TopicReaderPaneProps {
@@ -623,15 +624,12 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
     setPendingScroll(null);
   }, [detail, pendingScroll, triggerFloorFlash]);
   const [activeReactionPickerPostId, setActiveReactionPickerPostId] = useState<number | null>(null);
-  const [reactionEmojiSearch, setReactionEmojiSearch] = useState("");
   const [activeFloorMorePostId, setActiveFloorMorePostId] = useState<number | null>(null);
   const pendingReactionPostsRef = useRef<Set<number>>(new Set());
   const [pendingReactionPostIds, setPendingReactionPostIds] = useState<Set<number>>(() => new Set());
   const [activeBoostComposerPostId, setActiveBoostComposerPostId] = useState<number | null>(null);
   const [expandedLinkPostIds, setExpandedLinkPostIds] = useState<Set<number>>(() => new Set());
   const [boostEmojiOpen, setBoostEmojiOpen] = useState(false);
-  const [boostEmojiTab, setBoostEmojiTab] = useState<"QUICK" | "CUSTOM">("QUICK");
-  const [boostEmojiSearch, setBoostEmojiSearch] = useState("");
   const [siteCustomEmojis, setSiteCustomEmojis] = useState<CustomEmojiItem[]>([]);
   const customEmojiUrlMap = useMemo(() => {
     const map: Record<string, string> = {};
@@ -643,7 +641,6 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
 
   useEffect(() => {
     if (!boostEmojiOpen && activeReactionPickerPostId === null) return;
-    if (siteCustomEmojis.length > 0) return;
     let alive = true;
     fetchSiteCustomEmojis()
       .then((list) => {
@@ -653,7 +650,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
     return () => {
       alive = false;
     };
-  }, [boostEmojiOpen, activeReactionPickerPostId, siteCustomEmojis.length]);
+  }, [boostEmojiOpen, activeReactionPickerPostId]);
   const [boostDraftText, setBoostDraftText] = useState("");
   const [boostSubmitting, setBoostSubmitting] = useState(false);
   const [expandedBoostId, setExpandedBoostId] = useState<number | null>(null);
@@ -3526,77 +3523,36 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                         </div>
 
                         {/* 按需展开的表情与快捷短语抽屉（含搜索 + `/emojis.json` 站内自定义表情, `P1-6`） */}
-                        {boostEmojiOpen && (() => {
-                          const bq = boostEmojiSearch.trim().toLowerCase();
-                          const filteredBoostCustom = siteCustomEmojis.filter(
-                            (ce) => !bq || ce.name.toLowerCase().includes(bq) || ce.group.toLowerCase().includes(bq)
-                          );
-                          return (
-                            <div
-                              className="rounded-xl p-2.5 space-y-2"
-                              style={{
-                                backgroundColor: "var(--subtle-surface)",
-                                border: "0.5px solid var(--hairline-soft)",
-                              }}
-                            >
-                              <div className="flex flex-wrap items-center gap-1">
-                                {BOOST_QUICK_PHRASES.map((phrase) => (
-                                  <button
-                                    key={phrase}
-                                    type="button"
-                                    onClick={() => setBoostDraftText(phrase)}
-                                    className="lindo-interactive rounded-full px-2.5 py-0.5 text-[11.2px] font-medium"
-                                    style={{
-                                      backgroundColor: "var(--canvas)",
-                                      border: "0.5px solid var(--hairline)",
-                                      color: "var(--ink-secondary)",
-                                    }}
-                                  >
-                                    {phrase}
-                                  </button>
-                                ))}
-                              </div>
-                              <div
-                                className="flex flex-wrap items-center gap-1.5 pt-1.5"
-                                style={{ borderTop: "0.5px solid var(--hairline-soft)" }}
-                              >
-                                {[
-                                  { key: "QUICK", label: "常用" },
-                                  { key: "CUSTOM", label: `站内自定义 (${siteCustomEmojis.length})` },
-                                ].map((t) => (
-                                  <button
-                                    key={t.key}
-                                    type="button"
-                                    onClick={() => setBoostEmojiTab(t.key as "QUICK" | "CUSTOM")}
-                                    className="rounded-full px-2 py-0.5 text-[11px] font-medium cursor-pointer"
-                                    style={{
-                                      backgroundColor:
-                                        boostEmojiTab === t.key ? "var(--active-chip-bg)" : "var(--canvas)",
-                                      color:
-                                        boostEmojiTab === t.key
-                                          ? "var(--active-chip-text)"
-                                          : "var(--ink-secondary)",
-                                    }}
-                                  >
-                                    {t.label}
-                                  </button>
-                                ))}
-                                {boostEmojiTab === "CUSTOM" && (
-                                  <input
-                                    type="text"
-                                    value={boostEmojiSearch}
-                                    onChange={(e) => setBoostEmojiSearch(e.target.value)}
-                                    placeholder="搜索站内表情..."
-                                    className="ml-auto h-6 w-36 rounded-md px-2 text-[11.5px] outline-none"
-                                    style={{
-                                      backgroundColor: "var(--canvas)",
-                                      border: "0.5px solid var(--hairline)",
-                                      color: "var(--ink-primary)",
-                                    }}
-                                  />
-                                )}
-                              </div>
-                              {boostEmojiTab === "QUICK" ? (
+                        {boostEmojiOpen && (
+                          <div
+                            className="rounded-xl p-2.5 space-y-2"
+                            style={{
+                              backgroundColor: "var(--subtle-surface)",
+                              border: "0.5px solid var(--hairline-soft)",
+                            }}
+                          >
+                            <div className="flex flex-wrap items-center gap-1">
+                              {BOOST_QUICK_PHRASES.map((phrase) => (
+                                <button
+                                  key={phrase}
+                                  type="button"
+                                  onClick={() => setBoostDraftText(phrase)}
+                                  className="lindo-interactive rounded-full px-2.5 py-0.5 text-[11.2px] font-medium"
+                                  style={{
+                                    backgroundColor: "var(--canvas)",
+                                    border: "0.5px solid var(--hairline)",
+                                    color: "var(--ink-secondary)",
+                                  }}
+                                >
+                                  {phrase}
+                                </button>
+                              ))}
+                            </div>
+                            <SiteEmojiPicker
+                              items={siteCustomEmojis}
+                              disabled={!boostStats.canAddEmoji}
+                              onSelect={item => setBoostDraftText(prev => `${prev}:${item.name}: `)}
+                              quick={
                                 <div className="flex flex-wrap items-center gap-0.5">
                                   {BOOST_QUICK_EMOJIS.map((em) => (
                                     <button
@@ -3612,42 +3568,10 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                                     </button>
                                   ))}
                                 </div>
-                              ) : (
-                                <div className="max-h-[110px] flex flex-wrap items-center gap-1 overflow-y-auto lindo-scroll">
-                                  {filteredBoostCustom.slice(0, 36).map((ce) => (
-                                    <button
-                                      key={ce.name}
-                                      type="button"
-                                      title={`:${ce.name}:`}
-                                      disabled={!boostStats.canAddEmoji}
-                                      onClick={() =>
-                                        setBoostDraftText((prev) => `${prev}:${ce.name}: `)
-                                      }
-                                      className="lindo-interactive inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] disabled:opacity-35"
-                                      style={{
-                                        backgroundColor: "var(--canvas)",
-                                        border: "0.5px solid var(--hairline)",
-                                        color: "var(--ink-secondary)",
-                                      }}
-                                    >
-                                      <img
-                                        src={ce.url}
-                                        alt={`:${ce.name}:`}
-                                        className="h-3.5 w-3.5 object-contain"
-                                      />
-                                      <span>:{ce.name}:</span>
-                                    </button>
-                                  ))}
-                                  {filteredBoostCustom.length === 0 && (
-                                    <span className="text-[11.5px]" style={{ color: "var(--ink-tertiary)" }}>
-                                      未找到匹配的站内表情
-                                    </span>
-                                  )}
-                                </div>
-                              )}
-                            </div>
-                          );
-                        })()}
+                              }
+                            />
+                          </div>
+                        )}
                       </div>
                     );
                   })()}
@@ -3891,10 +3815,14 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                                           : "var(--ink-tertiary)",
                                       }}
                                     >
-                                      {customReactionId ? (
-                                        <span className="text-[14px] leading-none">
-                                          {REACTION_EMOJI_MAP[customReactionId] || "😊"}
-                                        </span>
+                                      {customReactionId && REACTION_EMOJI_MAP[customReactionId] ? (
+                                        <span className="text-[14px] leading-none">{REACTION_EMOJI_MAP[customReactionId]}</span>
+                                      ) : customReactionId && customEmojiUrlMap[customReactionId.toLowerCase()] ? (
+                                        <img
+                                          src={customEmojiUrlMap[customReactionId.toLowerCase()]}
+                                          alt={customReactionId}
+                                          className="h-4 w-4 object-contain"
+                                        />
                                       ) : (
                                         <LinDoIcons.Smile size={15} />
                                       )}
@@ -3904,95 +3832,50 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                               );
                             })()}
 
-                            {showReactionBar && (() => {
-                              const rq = reactionEmojiSearch.trim().toLowerCase();
-                              const customHits = siteCustomEmojis.filter(
-                                (ce) => !rq || ce.name.toLowerCase().includes(rq) || ce.group.toLowerCase().includes(rq)
-                              );
-                              return (
-                                <div
-                                  className="absolute bottom-9 right-0 z-30 w-[268px] rounded-2xl p-2 shadow-xl space-y-1.5"
-                                  style={{
-                                    backgroundColor: "var(--subtle-surface)",
-                                    border: "0.5px solid var(--hairline)",
-                                  }}
-                                >
-                                  <div className="flex items-center justify-between gap-0.5">
-                                    {REACTION_CHOICES.map((rc) => {
-                                      const isSelected = activeReactionId === rc.id;
-                                      return (
-                                        <button
-                                          key={rc.id}
-                                          type="button"
-                                          disabled={isReactionBusy}
-                                          title={rc.label}
-                                          onClick={() => {
-                                            void executeToggleReaction(post.id, rc.id, "回应未成功");
-                                          }}
-                                          className="lindo-interactive rounded-full p-1 text-[15px] leading-none cursor-pointer"
-                                          style={
-                                            isSelected
-                                              ? {
-                                                  backgroundColor: "var(--active-chip-bg)",
-                                                }
-                                              : undefined
-                                          }
-                                        >
-                                          {rc.emoji}
-                                        </button>
-                                      );
-                                    })}
-                                  </div>
-                                  {siteCustomEmojis.length > 0 && (
-                                    <div
-                                      className="space-y-1.5 pt-1.5"
-                                      style={{ borderTop: "0.5px solid var(--hairline-soft)" }}
-                                    >
-                                      <input
-                                        type="text"
-                                        value={reactionEmojiSearch}
-                                        onChange={(e) => setReactionEmojiSearch(e.target.value)}
-                                        placeholder="搜索站内表情回应..."
-                                        className="h-6 w-full rounded-md px-2 text-[11px] outline-none"
-                                        style={{
-                                          backgroundColor: "var(--canvas)",
-                                          border: "0.5px solid var(--hairline)",
-                                          color: "var(--ink-primary)",
+                            {showReactionBar && (
+                              <div
+                                className="absolute bottom-9 right-0 z-30 w-[268px] rounded-2xl p-2 shadow-xl space-y-1.5"
+                                style={{
+                                  backgroundColor: "var(--subtle-surface)",
+                                  border: "0.5px solid var(--hairline)",
+                                }}
+                              >
+                                <div className="flex items-center justify-between gap-0.5">
+                                  {REACTION_CHOICES.map((rc) => {
+                                    const isSelected = activeReactionId === rc.id;
+                                    return (
+                                      <button
+                                        key={rc.id}
+                                        type="button"
+                                        disabled={isReactionBusy}
+                                        title={rc.label}
+                                        onClick={() => {
+                                          void executeToggleReaction(post.id, rc.id, "回应未成功");
                                         }}
-                                      />
-                                      <div className="max-h-[84px] flex flex-wrap gap-1 overflow-y-auto lindo-scroll">
-                                        {customHits.slice(0, 24).map((ce) => {
-                                          const isSelected = activeReactionId === ce.name;
-                                          return (
-                                            <button
-                                              key={ce.name}
-                                              type="button"
-                                              disabled={isReactionBusy}
-                                              title={`:${ce.name}:`}
-                                              onClick={() => {
-                                                void executeToggleReaction(post.id, ce.name, "回应未成功");
-                                              }}
-                                              className="lindo-interactive flex h-6 w-6 items-center justify-center rounded-md cursor-pointer"
-                                              style={
-                                                isSelected
-                                                  ? { backgroundColor: "var(--active-chip-bg)" }
-                                                  : undefined
+                                        className="lindo-interactive rounded-full p-1 text-[15px] leading-none cursor-pointer"
+                                        style={
+                                          isSelected
+                                            ? {
+                                                backgroundColor: "var(--active-chip-bg)",
                                               }
-                                            >
-                                              <img
-                                                src={ce.url}
-                                                alt={`:${ce.name}:`}
-                                                className="h-4 w-4 object-contain"
-                                              />
-                                            </button>
-                                          );
-                                        })}
-                                      </div>
-                                    </div>
-                                  )}
+                                            : undefined
+                                        }
+                                      >
+                                        {rc.emoji}
+                                      </button>
+                                    );
+                                  })}
                                 </div>
-                              );
-                            })()}
+                                {siteCustomEmojis.length > 0 && (
+                                  <SiteEmojiPicker
+                                    items={siteCustomEmojis}
+                                    disabled={isReactionBusy}
+                                    selectedName={activeReactionId}
+                                    onSelect={item => { void executeToggleReaction(post.id, item.name, "回应未成功"); }}
+                                  />
+                                )}
+                              </div>
+                            )}
                           </div>
 
                           {/* 2. 短评按钮（仅当服务端允许且当前可正常发送时展示；达上限/已发过/本人/归档/访客一律隐藏） */}

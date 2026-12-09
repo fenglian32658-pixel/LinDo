@@ -651,7 +651,8 @@ enum class UserActionFilterTab(val apiFilter: String?, val labelCopy: LinDoMessa
     ALL(null, LinDoMessagesCopy.ACTIVITY_TAB_ALL),
     TOPICS("4", LinDoMessagesCopy.ACTIVITY_TAB_TOPICS),
     REPLIES("5", LinDoMessagesCopy.ACTIVITY_TAB_REPLIES),
-    LIKES("1", LinDoMessagesCopy.ACTIVITY_TAB_LIKES)
+    LIKES("1", LinDoMessagesCopy.ACTIVITY_TAB_LIKES),
+    PENDING(null, LinDoMessagesCopy.ACTIVITY_TAB_PENDING)
 }
 
 enum class PublicUserCardTab {

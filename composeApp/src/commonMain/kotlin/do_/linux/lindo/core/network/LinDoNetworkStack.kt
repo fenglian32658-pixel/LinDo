@@ -39,6 +39,7 @@ import do_.linux.lindo.core.model.SearchPageResult
 import do_.linux.lindo.core.model.TopicDetailModel
 import do_.linux.lindo.core.model.TopicSummary
 import do_.linux.lindo.core.model.TopicUser
+import do_.linux.lindo.core.model.PendingPostItem
 import do_.linux.lindo.core.model.UserActivityItem
 import do_.linux.lindo.core.model.UserFullProfileSummary
 import do_.linux.lindo.core.model.UserNotificationItem
@@ -3616,6 +3617,7 @@ object LinuxDoRepository {
     private val serverWaitDeadline = MutableStateFlow(0L)
     internal val serverRateLimitUntilMs: StateFlow<Long> = serverWaitDeadline
     private val rateLimitedUntilMs = java.util.concurrent.atomic.AtomicLong(0L)
+    private val rateLimitEpoch = java.util.concurrent.atomic.AtomicLong(0L)
     private val challengeBlockedUntilMs = java.util.concurrent.atomic.AtomicLong(0L)
     private val challenge429Streak = java.util.concurrent.atomic.AtomicInteger(0)
     private val foregroundPriorityUntilMs = java.util.concurrent.atomic.AtomicLong(0L)
@@ -3628,12 +3630,59 @@ object LinuxDoRepository {
         }
     )
 
+    private val backgroundReadWaitUntilMs = java.util.concurrent.atomic.AtomicLong(0L)
+
+    internal fun recordBackgroundReadRateLimit(retryAfter: String?, body: String?) {
+        val now = System.currentTimeMillis()
+        val wait = NetworkPolicyEngine.serverRetryAfterMillis(retryAfter, bodyText = body, nowMs = now) ?: return
+        backgroundReadWaitUntilMs.updateAndGet { maxOf(it, now + wait) }
+    }
+
+    internal fun currentRateLimitEpoch(): Long = rateLimitEpoch.get()
+
+    internal fun shouldRecordGlobalServerRateLimit(
+        isRead: Boolean,
+        isBackground: Boolean,
+        isChallengeMitigated: Boolean,
+        body: String?
+    ): Boolean {
+        if (isBackground) return false
+        val isJsonBody = body?.trimStart()?.startsWith("{") == true
+        // Action-specific Discourse JSON 429s on writes (e.g. daily like/post/boost/PM cooldowns
+        // with 1800s-86400s Retry-After) stay scoped to that write action and must NEVER poison
+        // the global home-feed countdown banner or suppress verification escape hatches.
+        val isActionOnlyWrite429 = !isRead && !isChallengeMitigated && isJsonBody
+        return !isActionOnlyWrite429
+    }
+
+    /**
+     * 仅当某次在最近一次 429 之后发出的前台只读请求实际拿回健康 2xx 时，立即清除已失效的全局
+     * `serverWaitDeadline` 与 `rateLimitedUntilMs`（如验证通过后的探针/列表刷新或用户点击「立即重试」成功），
+     * 防止旧的 1800s+ 限流倒计时横幅在列表已正常加载后仍长期滞留；
+     * 若请求早于最新 429 发出（`dispatchedRateLimitEpoch != rateLimitEpoch.get()`），则严格保留新限流窗。
+     */
+    @Synchronized
+    internal fun clearServerRateLimitOnHealthyRead(dispatchedRateLimitEpoch: Long) {
+        if (rateLimitEpoch.get() != dispatchedRateLimitEpoch) return
+        if (serverWaitDeadline.value <= 0L && rateLimitedUntilMs.get() <= 0L) return
+        rateLimitEpoch.incrementAndGet()
+        serverWaitDeadline.value = 0L
+        rateLimitedUntilMs.set(0L)
+        challenge429Streak.set(0)
+        readRateLimitRecovery.reset()
+    }
+
+    @Synchronized
     private fun noteRateLimitHit(cooldownMs: Long = if (NetworkRecoveryPolicy.enabled) 2_000L else 8_000L) {
         val now = System.currentTimeMillis()
         val until = now + cooldownMs.coerceIn(0L, Long.MAX_VALUE - now)
+        if (until > now) {
+            rateLimitEpoch.incrementAndGet()
+        }
         rateLimitedUntilMs.updateAndGet { prev -> maxOf(prev, until) }
     }
 
+    @Synchronized
     internal fun recordServerRateLimit(retryAfter: String?, body: String? = null) {
         val now = System.currentTimeMillis()
         val waitMs = NetworkPolicyEngine.serverRetryAfterMillis(retryAfter, bodyText = body, nowMs = now) ?: return
@@ -3811,6 +3860,7 @@ object LinuxDoRepository {
      * 验证完成后清除无服务端 `Retry-After` 的本地短挑战退让窗（严格保留真实服务端 `serverWaitDeadline`），
      * 确保过盾后被挑战 429 阻塞的话题与信息流能够立刻自动重载。
      */
+    @Synchronized
     internal fun clearLocalChallengeRateLimitCooldown() {
         challenge429Streak.set(0)
         val serverDeadline = serverWaitDeadline.value
@@ -3822,7 +3872,10 @@ object LinuxDoRepository {
         }
     }
 
+    @Synchronized
     internal fun clearTransientRateLimit() {
+        backgroundReadWaitUntilMs.set(0L)
+        rateLimitEpoch.incrementAndGet()
         rateLimitedUntilMs.set(0L)
         serverWaitDeadline.value = 0L
         challenge429Streak.set(0)
@@ -3885,6 +3938,11 @@ object LinuxDoRepository {
     ): Pair<Int, String>? = AccountSessionGate.read {
         if (!NetworkRecoveryPolicy.enabled || method.uppercase() !in setOf("GET", "HEAD")) {
             return@read executeHttpUncoalesced(url, method, formParams, extraHeaders, preserveFailure, clientOverride, explicitAuthExchange, onPreSendFailure)
+        }
+        if (extraHeaders["Discourse-Background"] == "true" && url.startsWith("https://linux.do/") &&
+            System.currentTimeMillis() < backgroundReadWaitUntilMs.get()
+        ) {
+            return@read if (preserveFailure) 429 to """{"errors":["请求较频繁，请稍后再试"],"localCooldown":true}""" else null
         }
         val key = "${UserApiKeyAuthManager.sessionGeneration}|$method|$url|${extraHeaders.toSortedMap()}|${System.identityHashCode(clientOverride)}"
         val generation = UserApiKeyAuthManager.sessionGeneration
@@ -4179,6 +4237,7 @@ object LinuxDoRepository {
             if (UserApiKeyAuthManager.webViewHttpExecutor != null) {
                 for (attempt in 0 until maxReadAttempts) {
                     if (attempt > 0 && deadline.isExpired()) break
+                    val rateLimitEpochAtDispatch = rateLimitEpoch.get()
                     var candidate = callWebView()
                     if (candidate != null && !isSessionProbeUrl && isDiscourseNotLoggedInResponse(candidate.first, candidate.second)) {
                         scheduleAuthVerificationIfNeeded()
@@ -4234,7 +4293,11 @@ object LinuxDoRepository {
                         }
                         NetworkPolicyEngine.backgroundChallengeTracker.noteHealthyResponse(isWrite = false)
                         if (isForegroundRequest) {
-                            if (!NetworkRecoveryPolicy.enabled) rateLimitedUntilMs.set(0L)
+                            if (isReadMethod) {
+                                clearServerRateLimitOnHealthyRead(rateLimitEpochAtDispatch)
+                            } else if (!NetworkRecoveryPolicy.enabled) {
+                                rateLimitedUntilMs.set(0L)
+                            }
                             UserPresenceService.recordSuccessfulForegroundRequest()
                         }
                         return@withContext candidate
@@ -4292,6 +4355,7 @@ object LinuxDoRepository {
             var lastResponse: Pair<Int, String>? = null
             for (attempt in 0 until maxReadAttempts) {
                 val attemptStartMs = System.currentTimeMillis()
+                val rateLimitEpochAtDispatch = rateLimitEpoch.get()
                 try {
                     val cfTlsBoundCookies = setOf("cf_clearance", "__cf_bm", "_cfuvid", "cf_chl_rc_i", "cf_chl_rc_ni")
                     fun currentSafeCookieHeader(): String = CookieSentinel.resolveWinningCookies(targetHost = "linux.do")
@@ -4371,12 +4435,25 @@ object LinuxDoRepository {
                     if (!isSessionProbeUrl && isDiscourseNotLoggedInResponse(status, text)) {
                         scheduleAuthVerificationIfNeeded()
                     }
-                    // Include a 429 returned by an authentication/CSRF recovery request as well (excluding background /topics/timings).
+                    // Include a 429 returned by an authentication/CSRF recovery request as well (excluding background /topics/timings
+                    // and action-only Discourse JSON write 429s that carry per-action 30m-24h cooldowns).
                     if (!isSilentTiming && status == 429 && NetworkRecoveryPolicy.enabled) {
-                        if (cfMitigated?.contains("challenge", ignoreCase = true) == true) {
-                            noteChallengeRateLimitHit(response.headers["Retry-After"])
-                        } else {
-                            noteRetryAfter(response.headers["Retry-After"])
+                        val isCfChallenge429 = cfMitigated?.contains("challenge", ignoreCase = true) == true
+                        if (isReadMethod && !isForegroundRequest && !isCfChallenge429) {
+                            recordBackgroundReadRateLimit(response.headers["Retry-After"], text)
+                        }
+                        if (shouldRecordGlobalServerRateLimit(
+                                isRead = isReadMethod,
+                                isBackground = !isForegroundRequest,
+                                isChallengeMitigated = isCfChallenge429,
+                                body = text
+                            )
+                        ) {
+                            if (isCfChallenge429) {
+                                noteChallengeRateLimitHit(response.headers["Retry-After"])
+                            } else {
+                                recordServerRateLimit(response.headers["Retry-After"], text)
+                            }
                         }
                     }
                     // 避免在已挂载 WebView 的平台上，用 OkHttp 缺少 cf_clearance 触发的 Cloudflare HTML 403 覆盖真实响应
@@ -4391,7 +4468,11 @@ object LinuxDoRepository {
                         challenge429Streak.set(0)
                         NetworkPolicyEngine.cf429Classifier.noteHealthy2xx()
                         if (isForegroundRequest) {
-                            if (!NetworkRecoveryPolicy.enabled) rateLimitedUntilMs.set(0L)
+                            if (isReadMethod) {
+                                clearServerRateLimitOnHealthyRead(rateLimitEpochAtDispatch)
+                            } else if (!NetworkRecoveryPolicy.enabled) {
+                                rateLimitedUntilMs.set(0L)
+                            }
                             if (!DesktopNetworkPolicy.enabled) {
                                 challengeBlockedUntilMs.set(0L)
                             }
@@ -6409,6 +6490,49 @@ object LinuxDoRepository {
                     createdAtText = createdAt,
                     categoryName = catName,
                     actionType = actionType
+                )
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: ApiReadException) {
+            throw error
+        } catch (error: Exception) {
+            throw ApiReadException(ApiFailureKind.InvalidPayload, error)
+        }
+    }
+
+    /**
+     * 拉取当前用户正处于社区人工审核队列中的待审核主帖/回复 (`/posts/{username}/pending.json`)
+     */
+    suspend fun fetchPendingPosts(username: String): List<PendingPostItem> = withContext(Dispatchers.IO) {
+        if (username.isBlank() || username == "linuxdo_user") throw ApiReadException(ApiFailureKind.Authentication)
+        val url = "https://linux.do/posts/${encodeUrlSegment(username)}/pending.json"
+        val res = executeHttp(url, method = "GET", preserveFailure = true) ?: throw ApiReadException(ApiFailureKind.Connection)
+        try {
+            val root = readApiObject(res)
+            val arr = root["pending_posts"] as? JsonArray ?: return@withContext emptyList()
+            arr.mapNotNull { elem ->
+                val obj = elem as? JsonObject ?: return@mapNotNull null
+                val id = obj["id"]?.jsonPrimitive?.longOrNull ?: 0L
+                val topicId = obj["topic_id"]?.jsonPrimitive?.intOrNull?.takeIf { it > 0 }
+                val catId = obj["category_id"]?.jsonPrimitive?.intOrNull?.takeIf { it > 0 }
+                val catName = catId?.let { resolveCategoryMeta(it).first }.orEmpty()
+                val title = obj["title"]?.jsonPrimitive?.contentOrNull
+                    ?.let { decodeDiscourseHtmlSnippet(it) }
+                    ?.trim()
+                    .orEmpty()
+                val rawText = obj["raw_text"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                if (id <= 0L && title.isBlank() && rawText.isBlank()) return@mapNotNull null
+                PendingPostItem(
+                    id = id,
+                    title = title,
+                    rawText = rawText,
+                    categoryId = catId,
+                    categoryName = catName,
+                    topicId = topicId,
+                    topicUrl = obj["topic_url"]?.jsonPrimitive?.contentOrNull,
+                    username = obj["username"]?.jsonPrimitive?.contentOrNull ?: username,
+                    createdAtText = formatRelativeTime(obj["created_at"]?.jsonPrimitive?.contentOrNull)
                 )
             }
         } catch (cancelled: CancellationException) {
@@ -8684,6 +8808,7 @@ object LinuxDoRepository {
         userVisualCache.clear()
         topicOpCache.clear()
         postAuthorCache.clear()
+        rateLimitEpoch.incrementAndGet()
         rateLimitedUntilMs.set(0L)
         serverWaitDeadline.value = 0L
     }
@@ -10020,21 +10145,23 @@ object LinuxDoRepository {
                 method = "GET",
                 extraHeaders = headers
             ) ?: return@withLock false
-            if (res.first !in 200..299 || !res.second.trimStart().startsWith("{")) return@withLock false
+            if (res.first !in 200..299) return@withLock false
             try {
-                val root = json.parseToJsonElement(res.second).jsonObject
-                val parsedGroups = LinkedHashMap<String, List<Pair<String, String>>>()
-                for ((groupName, groupElement) in root) {
-                    val arr = groupElement as? JsonArray ?: continue
-                    val pairs = arr.mapNotNull { item ->
-                        val obj = item as? JsonObject ?: return@mapNotNull null
-                        val name = obj["name"]?.jsonPrimitive?.contentOrNull?.trim() ?: return@mapNotNull null
-                        val url = obj["url"]?.jsonPrimitive?.contentOrNull?.trim() ?: return@mapNotNull null
-                        if (name.isNotEmpty() && url.isNotEmpty()) name to url else null
+                val parsedGroups = linkedMapOf<String, MutableList<Pair<String, String>>>()
+                fun readGroup(group: String, items: JsonArray) {
+                    for (item in items) {
+                        val obj = item as? JsonObject ?: continue
+                        val name = (obj["name"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+                        val url = (obj["url"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+                        if (name.isBlank() || url.isBlank()) continue
+                        val label = (obj["group"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty().ifBlank { group }
+                        parsedGroups.getOrPut(label) { mutableListOf() }.add(name to url)
                     }
-                    if (pairs.isNotEmpty()) {
-                        parsedGroups[groupName] = pairs
-                    }
+                }
+                when (val data = json.parseToJsonElement(res.second)) {
+                    is JsonArray -> readGroup("default", data)
+                    is JsonObject -> data.forEach { (label, items) -> if (items is JsonArray) readGroup(label, items) }
+                    else -> return@withLock false
                 }
                 if (parsedGroups.isNotEmpty()) {
                     LinuxDoEmojiCatalog.registerDynamicServerEmojis(parsedGroups)

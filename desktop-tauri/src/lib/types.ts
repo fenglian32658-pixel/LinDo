@@ -503,6 +503,17 @@ export interface MentionUserCandidate {
   isGroup?: boolean;
 }
 
+export interface PendingPostItem {
+  id: number;
+  title: string;
+  rawText: string;
+  categoryId?: number | null;
+  topicId?: number | null;
+  topicUrl?: string | null;
+  username: string;
+  createdAt: string;
+}
+
 export interface FollowUserEntry {
   username: string;
   displayName: string;

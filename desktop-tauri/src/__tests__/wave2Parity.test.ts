@@ -545,6 +545,34 @@ describe("P1-4, P1-5, P1-6: Composer drafts/conflicts, interactive builders, [bg
     expect(badBgHtml).not.toContain("url(evil)");
   });
 
+  it("retries an unavailable emoji catalog on a later open and caches the recovered packs", async () => {
+    vi.resetModules();
+    const { fetchSiteCustomEmojis: loadCatalog } = await import("../lib/api");
+    const timestamp = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(timestamp);
+    const catalogRequests = vi.fn()
+      .mockReturnValueOnce(jsonResponse({}, 503))
+      .mockReturnValue(jsonResponse([{ name: "bili_057", url: "/uploads/bili_057.png" }]));
+    invokeMock.mockImplementation(async (cmd: string, args: any) =>
+      cmd === "site_request" && args?.url.endsWith("/emojis.json") ? catalogRequests() : jsonResponse({})
+    );
+    try {
+      const fallback = await loadCatalog();
+      expect(fallback.some(item => item.name === "tieba_087")).toBe(true);
+      expect(await loadCatalog()).toEqual(fallback);
+      expect(catalogRequests).toHaveBeenCalledTimes(1);
+
+      clock.mockReturnValue(timestamp + 60_001);
+      const [first, second] = await Promise.all([loadCatalog(), loadCatalog()]);
+      expect(first).toEqual([{ name: "bili_057", group: "B站", url: "https://linux.do/uploads/bili_057.png" }]);
+      expect(second).toBe(first);
+      expect(await loadCatalog()).toBe(first);
+      expect(catalogRequests).toHaveBeenCalledTimes(2);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it("syncs /emojis.json, surfaces cloud draft conflict & delete-on-discard, and inserts builder snippets in ComposerModal", async () => {
     const deleteCalls: Array<{ cmd: string; args: any }> = [];
     invokeMock.mockImplementation(async (cmd: string, args: any) => {
@@ -559,6 +587,8 @@ describe("P1-4, P1-5, P1-6: Composer drafts/conflicts, interactive builders, [bg
           return jsonResponse({
             custom_linuxdo: [
               { name: "lindo_cat", url: "/uploads/emojis/lindo_cat.png" },
+              { name: "lark_068", url: "/uploads/emojis/lark_068.png" },
+              { name: "bili_057", url: "/uploads/emojis/bili_057.png" },
             ],
           });
         }
@@ -586,6 +616,9 @@ describe("P1-4, P1-5, P1-6: Composer drafts/conflicts, interactive builders, [bg
 
     const emojis = await fetchSiteCustomEmojis(true);
     expect(emojis.some((e) => e.name === "lindo_cat" && e.url === "https://linux.do/uploads/emojis/lindo_cat.png")).toBe(true);
+    expect(emojis.map(({ name, group }) => [name, group])).toEqual([
+      ["lindo_cat", "custom_linuxdo"], ["lark_068", "飞书"], ["bili_057", "B站"],
+    ]);
     expect(renderDiscourseMarkdownPreview("你好 :lindo_cat:")).toContain("lindo_cat.png");
 
     const savedDraft: LocalDraftRecord = {

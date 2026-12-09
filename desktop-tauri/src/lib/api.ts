@@ -1,3 +1,4 @@
+import { siteEmojiGroup } from "./siteEmojiPacks";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useEffect, useRef, useState } from "react";
@@ -22,6 +23,7 @@ import type {
   LocalHistoryItem,
   MentionUserCandidate,
   NotificationItem,
+  PendingPostItem,
   PollVoterItem,
   PostBoostItem,
   PostItemModel,
@@ -3565,16 +3567,26 @@ export async function recordForumTemplateUse(id: number) {
 export async function fetchCategoryAllowedTags(
   categoryId: number,
   query: string,
-  selectedTags: string[]
+  selectedTags: string[],
+  selectedTagIds?: Record<string, number | null>
 ): Promise<TagChoiceResult> {
   const cleanQ = query.trim().replace(/^#/, "").trim();
   let url = `https://linux.do/tags/filter/search.json?q=${encodeURIComponent(cleanQ)}&filterForInput=true&categoryId=${categoryId}`;
   if (!cleanQ) {
     url += "&prioritizeRecentTags=true";
   }
-  for (const t of selectedTags) {
-    if (t.trim()) {
-      url += `&selected_tags%5B%5D=${encodeURIComponent(t.trim())}`;
+  const cleanSelected = selectedTags.map((t) => t.trim()).filter(Boolean);
+  const resolvedIds = cleanSelected.map((name) => {
+    const rawId = selectedTagIds?.[name] ?? selectedTagIds?.[name.toLowerCase()];
+    return typeof rawId === "number" && Number.isInteger(rawId) && rawId > 0 ? rawId : null;
+  });
+  if (cleanSelected.length > 0 && resolvedIds.every((id): id is number => id !== null)) {
+    for (const id of resolvedIds) {
+      url += `&selected_tag_ids%5B%5D=${id}`;
+    }
+  } else {
+    for (const name of cleanSelected) {
+      url += `&selected_tags%5B%5D=${encodeURIComponent(name)}`;
     }
   }
 
@@ -4130,6 +4142,7 @@ const DEFAULT_SITE_CUSTOM_EMOJIS: CustomEmojiItem[] = [
   },
 ];
 
+let nextEmojiRetryAt = 0;
 let cachedSiteCustomEmojis: CustomEmojiItem[] | null = null;
 let inflightSiteCustomEmojis: Promise<CustomEmojiItem[]> | null = null;
 
@@ -4146,7 +4159,8 @@ export async function fetchSiteCustomEmojis(forceRefresh = false): Promise<Custo
   if (!forceRefresh && cachedSiteCustomEmojis && cachedSiteCustomEmojis.length > 0) {
     return cachedSiteCustomEmojis;
   }
-  if (!forceRefresh && inflightSiteCustomEmojis) {
+  if (!forceRefresh && Date.now() < nextEmojiRetryAt) return DEFAULT_SITE_CUSTOM_EMOJIS;
+  if (inflightSiteCustomEmojis) {
     return inflightSiteCustomEmojis;
   }
 
@@ -4166,7 +4180,7 @@ export async function fetchSiteCustomEmojis(forceRefresh = false): Promise<Custo
         out.push({
           name,
           url,
-          group: String(raw?.group || groupName || "社区自定义").trim() || "社区自定义",
+          group: siteEmojiGroup(name, String(raw?.group || groupName)),
         });
       };
 
@@ -4182,17 +4196,21 @@ export async function fetchSiteCustomEmojis(forceRefresh = false): Promise<Custo
         }
       }
 
-      const finalList = out.length > 0 ? out : DEFAULT_SITE_CUSTOM_EMOJIS;
-      cachedSiteCustomEmojis = finalList;
-      registerCustomSiteEmojis(finalList);
-      return finalList;
-    } catch {
-      cachedSiteCustomEmojis = DEFAULT_SITE_CUSTOM_EMOJIS;
-      registerCustomSiteEmojis(DEFAULT_SITE_CUSTOM_EMOJIS);
-      return DEFAULT_SITE_CUSTOM_EMOJIS;
+      if (out.length) {
+        nextEmojiRetryAt = 0;
+        cachedSiteCustomEmojis = out;
+        registerCustomSiteEmojis(out);
+        return out;
+      }
+      nextEmojiRetryAt = Date.now() + 60_000;
+    } catch (error) {
+      nextEmojiRetryAt = Date.now() + Math.max(60_000, error instanceof SiteError ? error.retryAfterMs : 0);
     } finally {
       inflightSiteCustomEmojis = null;
     }
+    if (cachedSiteCustomEmojis) return cachedSiteCustomEmojis;
+    registerCustomSiteEmojis(DEFAULT_SITE_CUSTOM_EMOJIS);
+    return DEFAULT_SITE_CUSTOM_EMOJIS;
   })();
 
   inflightSiteCustomEmojis = run;
@@ -4286,6 +4304,28 @@ export async function fetchUserActions(username: string, filter = "1,4,5", offse
     `https://linux.do/user_actions.json?offset=${Math.max(0, offset)}&username=${encodeURIComponent(username)}${filterQs}`
   );
   return data?.user_actions ?? [];
+}
+
+export async function fetchPendingPosts(username: string): Promise<PendingPostItem[]> {
+  const cleanUser = username.trim();
+  if (!cleanUser) return [];
+  const data = await getJsonOrThrow(
+    `https://linux.do/posts/${encodeURIComponent(cleanUser)}/pending.json`
+  );
+  const rows: any[] = Array.isArray(data?.pending_posts) ? data.pending_posts : [];
+  return rows
+    .filter((row) => row && typeof row === "object")
+    .map((row) => ({
+      id: Number(row.id || 0),
+      title: String(row.title || "").trim(),
+      rawText: String(row.raw_text || "").trim(),
+      categoryId: row.category_id != null && Number(row.category_id) > 0 ? Number(row.category_id) : null,
+      topicId: row.topic_id != null && Number(row.topic_id) > 0 ? Number(row.topic_id) : null,
+      topicUrl: row.topic_url ? String(row.topic_url) : null,
+      username: String(row.username || cleanUser),
+      createdAt: String(row.created_at || ""),
+    }))
+    .filter((item) => item.id > 0 || item.title.length > 0 || item.rawText.length > 0);
 }
 
 export async function fetchUserBadges(username: string): Promise<any[]> {

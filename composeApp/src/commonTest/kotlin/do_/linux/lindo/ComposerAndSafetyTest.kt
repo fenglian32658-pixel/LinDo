@@ -650,4 +650,64 @@ class ComposerAndSafetyTest {
             assertEquals(12, session.savedSequence)
         }
     }
+
+    @Test fun fetchPendingPostsParsesQueuedTopicsAndReplies() = runTest {
+        val requests = mutableListOf<String>()
+        withTransport({ url, method, _ ->
+            assertEquals("GET", method)
+            requests += url
+            200 to """
+                {
+                  "pending_posts": [
+                    {
+                      "id": 901,
+                      "title": "【开源推广 Lindo】新话题待审",
+                      "raw_text": "这是待审核的新话题正文",
+                      "category_id": 46,
+                      "topic_id": null,
+                      "topic_url": null,
+                      "username": "jedilus",
+                      "created_at": "2026-12-09T06:44:00.000Z"
+                    },
+                    {
+                      "id": 902,
+                      "title": "某个已有话题",
+                      "raw_text": "这是待审核的回复",
+                      "category_id": 4,
+                      "topic_id": 54321,
+                      "topic_url": "/t/topic/54321",
+                      "username": "jedilus",
+                      "created_at": "2026-12-09T06:45:00.000Z"
+                    }
+                  ]
+                }
+            """.trimIndent()
+        }) {
+            val pending = LinuxDoRepository.fetchPendingPosts("jedilus")
+            assertEquals(listOf("https://linux.do/posts/jedilus/pending.json"), requests)
+            assertEquals(2, pending.size)
+            assertEquals(901L, pending[0].id)
+            assertEquals("【开源推广 Lindo】新话题待审", pending[0].title)
+            assertEquals(46, pending[0].categoryId)
+            assertFalse(pending[0].isReply)
+            assertEquals(902L, pending[1].id)
+            assertEquals(54321, pending[1].topicId)
+            assertTrue(pending[1].isReply)
+        }
+    }
+
+    @Test fun pendingReviewTabAndPostApprovedNotificationCopyAreRegistered() {
+        assertTrue(do_.linux.lindo.core.copy.UserActionFilterTab.entries.contains(do_.linux.lindo.core.copy.UserActionFilterTab.PENDING))
+        assertEquals("待审核", do_.linux.lindo.core.copy.UserActionFilterTab.PENDING.labelCopy.text)
+        val approvedNotif = UserNotificationItem(
+            id = 2001,
+            notificationType = 20,
+            read = false,
+            createdAtText = "1m",
+            title = "已过审话题",
+            actingUsername = ""
+        )
+        assertEquals(do_.linux.lindo.core.copy.DiscourseNotificationKind.POST_APPROVED, approvedNotif.kind)
+        assertEquals("帖子已通过审核", approvedNotif.typeLabel)
+    }
 }

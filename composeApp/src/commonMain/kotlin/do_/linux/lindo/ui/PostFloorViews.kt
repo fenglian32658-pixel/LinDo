@@ -8,6 +8,9 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
@@ -37,6 +40,8 @@ import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -46,6 +51,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import do_.linux.lindo.core.copy.GuestGateScenario
+import do_.linux.lindo.core.copy.LinDoComposerCopy
 import do_.linux.lindo.core.copy.LinDoCommonCopy
 import do_.linux.lindo.core.copy.LinDoReaderCopy
 import do_.linux.lindo.core.copy.SmallActionKind
@@ -61,6 +67,7 @@ import do_.linux.lindo.core.network.LinuxDoRepository
 import do_.linux.lindo.core.network.UserApiKeyAuthManager
 import do_.linux.lindo.core.render.postPreviewText
 import do_.linux.lindo.core.site.LinuxDoEmojiCatalog
+import do_.linux.lindo.core.site.LinuxDoEmojiItem
 import do_.linux.lindo.ui.components.LinDoIcons
 import do_.linux.lindo.ui.components.LocalRequestGuestLogin
 import do_.linux.lindo.ui.components.SmartAvatar
@@ -293,15 +300,6 @@ internal fun PostInlineBoostComposerPanel(
     val palette = LocalPalette.current
     AnimatedVisibility(visible = visible) {
         val boostStats = remember(boostInputText) { BoostInputStats.compute(boostInputText) }
-        val emojiCatalogVer = LinuxDoEmojiCatalog.catalogVersion
-        val pickerGroups = remember(emojiCatalogVer) { LinuxDoEmojiCatalog.getPickerGroups() }
-        val safeGroupIdx = remember(pickerGroups, selectedBoostEmojiGroupKey) {
-            pickerGroups.indexOfFirst {
-                it.id == selectedBoostEmojiGroupKey ||
-                    it.iconKey == selectedBoostEmojiGroupKey ||
-                    it.labelZh == selectedBoostEmojiGroupKey
-            }.let { if (it >= 0) it else 0 }
-        }
         val boostBringIntoViewRequester = remember { BringIntoViewRequester() }
         val boostFocusRequester = remember { FocusRequester() }
         val imeBottomPx = WindowInsets.ime.getBottom(LocalDensity.current)
@@ -499,46 +497,154 @@ internal fun PostInlineBoostComposerPanel(
                 }
             }
 
-            AnimatedVisibility(visible = showBoostEmojiPicker && pickerGroups.isNotEmpty()) {
-                val activeGroup = pickerGroups.getOrNull(safeGroupIdx)
-                if (activeGroup != null) {
-                    Column(
+            AnimatedVisibility(visible = showBoostEmojiPicker) {
+                PostSiteEmojiPicker(selectedBoostEmojiGroupKey, onSelectEmojiGroupKey) { item ->
+                    onAppendEmoji(item.unicode ?: item.markdownCode)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun PostReactionPicker(
+    myReactionId: String?,
+    onClose: () -> Unit,
+    onReact: (String, String) -> Unit
+) {
+    val palette = LocalPalette.current
+    var expanded by remember { mutableStateOf(false) }
+    var groupKey by remember { mutableStateOf("feishu") }
+    Column {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(bottom = 10.dp)
+                .height(42.dp)
+                .clip(RoundedCornerShape(21.dp))
+                .background(palette.subtleSurface)
+                .border(0.6.dp, palette.hairline, RoundedCornerShape(21.dp))
+                .padding(horizontal = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                LinuxDoEmojiCatalog.officialReactions.forEach { reactionItem ->
+                    val rId = reactionItem.shortcode
+                    val emo = reactionItem.unicode ?: reactionItem.markdownCode
+                    val isMine = myReactionId == rId
+                    Box(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(palette.subtleSurface)
-                            .border(0.5.dp, palette.hairline, RoundedCornerShape(12.dp))
-                            .padding(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                            .size(32.dp)
+                            .clip(CircleShape)
+                            .background(if (isMine) palette.activeChipBg else Color.Transparent)
+                            .then(
+                                if (isMine) Modifier.border(0.6.dp, palette.brandGold.copy(alpha = 0.45f), CircleShape)
+                                else Modifier
+                            )
+                            .clickable { onReact(rId, emo) },
+                        contentAlignment = Alignment.Center
                     ) {
-                        LinDoEmojiGroupTabs(pickerGroups, safeGroupIdx, fontSize = 12.sp) { idx ->
-                            pickerGroups.getOrNull(idx)?.let { grp -> onSelectEmojiGroupKey(grp.id) }
-                        }
-                        FlowRow(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 160.dp, max = 220.dp)
-                                .verticalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        PostReactionGlyph(
+                            reactionId = rId,
+                            emojiFallback = emo,
+                            isSelected = isMine,
+                            size = 19.5.dp
+                        )
+                    }
+                }
+            }
+            Text(
+                text = if (expanded) LinDoReaderCopy.COLLAPSE_EMOJI_GROUPS.text else LinDoReaderCopy.MORE_EMOJIS.text,
+                fontSize = 12.sp,
+                color = palette.brandGold,
+                modifier = Modifier.clickable { expanded = !expanded }.padding(6.dp)
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            Box(
+                modifier = Modifier
+                    .size(26.dp)
+                    .clip(CircleShape)
+                    .clickable { onClose() },
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = LinDoIcons.Close,
+                    contentDescription = LinDoReaderCopy.COLLAPSE_REACTIONS_DESC.text,
+                    modifier = Modifier.size(14.dp),
+                    tint = palette.inkTertiary
+                )
+            }
+        }
+        if (expanded) {
+            PostSiteEmojiPicker(groupKey, { groupKey = it }, myReactionId) { item ->
+                onReact(item.shortcode, item.unicode ?: item.markdownCode)
+            }
+        }
+    }
+}
+
+@Composable
+internal fun PostSiteEmojiPicker(
+    selectedGroupKey: String,
+    onSelectGroup: (String) -> Unit,
+    selectedReaction: String? = null,
+    onSelectEmoji: (LinuxDoEmojiItem) -> Unit
+) {
+    val palette = LocalPalette.current
+    val version = LinuxDoEmojiCatalog.catalogVersion
+    val groups = remember(version) { LinuxDoEmojiCatalog.getPickerGroups() }
+    val index = groups.indexOfFirst { it.iconKey == selectedGroupKey }.coerceAtLeast(0)
+    val group = groups[index]
+    var query by remember { mutableStateOf("") }
+    val visible = remember(version, group, query) {
+        if (query.isBlank()) group.items else LinuxDoEmojiCatalog.searchEmojis(query)
+    }
+    Column(
+        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+            .background(palette.subtleSurface).padding(8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        BasicTextField(
+            value = query, onValueChange = { query = it }, singleLine = true,
+            textStyle = TextStyle(color = palette.inkPrimary, fontSize = 13.sp),
+            cursorBrush = SolidColor(palette.brandGold),
+            modifier = Modifier.fillMaxWidth().background(palette.canvas, RoundedCornerShape(8.dp))
+                .semantics { contentDescription = LinDoReaderCopy.SEARCH_SITE_EMOJIS.text }.padding(8.dp),
+            decorationBox = { field ->
+                Box {
+                    if (query.isEmpty()) Text(LinDoReaderCopy.SEARCH_EMOJI_GROUP_PLACEHOLDER.text, fontSize = 13.sp, color = palette.inkTertiary)
+                    field()
+                }
+            }
+        )
+        LinDoEmojiGroupTabs(groups, if (query.isBlank()) index else -1, fontSize = 12.sp) { idx ->
+            query = ""
+            onSelectGroup(groups[idx].iconKey)
+        }
+        if (visible.isEmpty()) {
+            Text(LinDoComposerCopy.NO_MATCHING_EMOJIS.text, fontSize = 12.sp, color = palette.inkSecondary)
+        } else {
+            key(group.iconKey, query) {
+                LazyVerticalGrid(
+                    columns = GridCells.Adaptive(40.dp),
+                    modifier = Modifier.fillMaxWidth().heightIn(max = 200.dp)
+                ) {
+                    items(visible, key = { it.shortcode }) { item ->
+                        val selected = item.shortcode == selectedReaction
+                        Box(
+                            modifier = Modifier.height(40.dp).clip(CircleShape)
+                                .background(if (selected) palette.activeChipBg else Color.Transparent)
+                                .clickable { onSelectEmoji(item) }
+                                .semantics { contentDescription = item.markdownCode },
+                            contentAlignment = Alignment.Center
                         ) {
-                            activeGroup.items.forEach { emojiItem ->
-                                val token = emojiItem.unicode ?: emojiItem.markdownCode
-                                Box(
-                                    modifier = Modifier
-                                        .size(40.dp)
-                                        .clip(CircleShape)
-                                        .clickable { onAppendEmoji(token) },
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    PostReactionGlyph(
-                                        reactionId = emojiItem.shortcode,
-                                        emojiFallback = emojiItem.unicode ?: emojiItem.markdownCode,
-                                        isSelected = false,
-                                        size = 19.dp
-                                    )
-                                }
-                            }
+                            PostReactionGlyph(item.shortcode, item.unicode ?: item.markdownCode, selected, 20.dp)
                         }
                     }
                 }

@@ -6,6 +6,9 @@ import androidx.compose.runtime.setValue
 import do_.linux.lindo.core.runUiSafeStateWrite
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import java.time.Instant
 import java.time.OffsetDateTime
 import java.time.ZonedDateTime
@@ -1576,7 +1579,6 @@ object NetworkPolicyEngine {
     @Volatile
     private var csrfCooldownUntilMs: Long = 0L
 
-    private val waitSecondsJsonRegex = Regex("""\"(?:wait_seconds|time_left)\"\s*:\s*\"?(\d+)\"?""", RegexOption.IGNORE_CASE)
     private val cnWaitRegex = Regex("""(?:等待|请稍候|再试|间隔)\s*(\d+)\s*(秒|分钟|分|小时|天)|(\d+)\s*(秒|分钟|分|小时|天)\s*(?:后|之后)?(?:再试|重试)""")
     private val enWaitRegex = Regex("""(?:wait|try again in|retry in|again in)\s+(\d+)\s*(seconds?|secs?|minutes?|mins?|hours?|hrs?|days?)""", RegexOption.IGNORE_CASE)
 
@@ -1689,8 +1691,15 @@ object NetworkPolicyEngine {
         // 3. JSON extras.wait_seconds / extras.time_left
         val body = bodyText.orEmpty()
         if (body.isNotBlank()) {
-            waitSecondsJsonRegex.find(body)?.groupValues?.getOrNull(1)?.toLongOrNull()?.let { secs ->
-                if (secs > 0L) return secs.coerceIn(1L, 604_800L) * 1000L
+            if (body.trimStart().startsWith("{")) {
+                val json = runCatching { Json.parseToJsonElement(body) as? JsonObject }.getOrNull()
+                val extras = json?.get("extras") as? JsonObject ?: json
+                for (key in listOf("wait_seconds", "time_left")) {
+                    val seconds = (extras?.get(key) as? JsonPrimitive)?.content?.trim()?.toDoubleOrNull()
+                    if (seconds != null && seconds.isFinite() && seconds > 0) {
+                        return kotlin.math.ceil(seconds.coerceAtMost(604_800.0)).toLong() * 1000L
+                    }
+                }
             }
             // 4. CN / EN text hints (秒/分/小时/天, seconds/minutes/hours/days)
             cnWaitRegex.find(body)?.let { m ->

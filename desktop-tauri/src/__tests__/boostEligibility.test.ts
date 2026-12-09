@@ -7,6 +7,8 @@ import { mergePostPreservingBadges } from "../App";
 import {
   canShowPostBoostAction,
   classifyBoostSubmitFailure,
+  fetchSiteCustomEmojis,
+  togglePostReaction,
   parsePostModel,
 } from "../lib/api";
 
@@ -248,26 +250,8 @@ describe("Boost eligibility & max-limit hiding", () => {
     });
   });
 
-  it("hides the boost rocket button in TopicReaderPane when canBoost=false, already boosted, archived, or guest, and self-heals on race-condition limit error", async () => {
-    const posts = [
-      makePost({ id: 1, postNumber: 1, canBoost: true }),
-      makePost({ id: 2, postNumber: 2, canBoost: false }),
-      makePost({
-        id: 3,
-        postNumber: 3,
-        canBoost: true,
-        boosts: [
-          {
-            id: 77,
-            username: "lucas",
-            avatarTemplate: "",
-            cooked: "<p>已发</p>",
-            canDelete: true,
-          },
-        ],
-      }),
-    ];
-    let currentDetail = makeDetail(posts);
+  function mountPane(detail: TopicDetailModel) {
+    let currentDetail = detail;
     const root = createRoot(container);
 
     const renderPane = (detailToRender: TopicDetailModel, isAuth = true) => {
@@ -310,9 +294,80 @@ describe("Boost eligibility & max-limit hiding", () => {
       );
     };
 
-    await act(async () => {
-      renderPane(currentDetail, true);
-    });
+    act(() => renderPane(currentDetail));
+    return { root, renderPane };
+  }
+
+  it("browses site packs beyond the initial page and uses the selected shortcode for the correct action", async () => {
+    const entry = (name: string, group: string) => ({ name, group, url: `/uploads/${name}.png` });
+    const catalog = [
+      ...Array.from({ length: 70 }, (_, i) => entry(`face_${i}`, "常规")),
+      entry("lark_068", "飞书"),
+      entry("bili_057", "B站"),
+    ];
+    vi.mocked(fetchSiteCustomEmojis).mockResolvedValueOnce(catalog).mockResolvedValueOnce(catalog);
+    const post = makePost({ id: 41, canBoost: true });
+    vi.mocked(togglePostReaction).mockResolvedValueOnce({ ...post, currentUserReaction: "lark_068" });
+    const { root } = mountPane(makeDetail([post]));
+    const buttons = () => Array.from(container.querySelectorAll("button"));
+    const click = async (btn?: HTMLButtonElement) => {
+      expect(btn).toBeDefined();
+      await act(async () => btn!.click());
+    };
+    const titled = (title: string) => buttons().find(btn => btn.title === title);
+    const labeled = (label: string) => buttons().find(btn => btn.textContent === label);
+
+    try {
+      await click(titled("选择表情回应"));
+      expect(titled(":lark_068:")).toBeUndefined();
+      await click(labeled("显示更多表情"));
+      expect(titled(":lark_068:")).toBeDefined();
+      await click(labeled("飞书"));
+      expect(titled(":bili_057:")).toBeUndefined();
+      expect(titled(":lark_068:")?.querySelector("img")?.getAttribute("src")).toBe("/uploads/lark_068.png");
+      await click(titled(":lark_068:"));
+      expect(togglePostReaction).toHaveBeenCalledWith(41, "lark_068");
+      expect(titled("切换或取消表情回应")?.querySelector("img")?.getAttribute("src")).toBe("/uploads/lark_068.png");
+
+      await click(titled("发短评"));
+      await click(titled("选择表情或快捷短语"));
+      await click(labeled("飞书"));
+      const search = container.querySelector('input[aria-label="搜索站内表情"]') as HTMLInputElement;
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(search, "bilibili");
+        search.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      expect(titled(":bili_057:")).toBeDefined();
+      await click(labeled("B站"));
+      await click(titled(":bili_057:"));
+      const draft = container.querySelector('input[placeholder="说点什么…"]') as HTMLInputElement;
+      expect(draft.value.trim()).toBe(":bili_057:");
+      expect(sendPostBoostMock).not.toHaveBeenCalled();
+    } finally {
+      await act(async () => root.unmount());
+    }
+  });
+
+  it("hides the boost rocket button in TopicReaderPane when canBoost=false, already boosted, archived, or guest, and self-heals on race-condition limit error", async () => {
+    const posts = [
+      makePost({ id: 1, postNumber: 1, canBoost: true }),
+      makePost({ id: 2, postNumber: 2, canBoost: false }),
+      makePost({
+        id: 3,
+        postNumber: 3,
+        canBoost: true,
+        boosts: [
+          {
+            id: 77,
+            username: "lucas",
+            avatarTemplate: "",
+            cooked: "<p>已发</p>",
+            canDelete: true,
+          },
+        ],
+      }),
+    ];
+    const { root, renderPane } = mountPane(makeDetail(posts));
 
     // Only post #1 (canBoost=true, not boosted yet) renders the rocket button
     const boostButtons = container.querySelectorAll('button[title="发短评"]');

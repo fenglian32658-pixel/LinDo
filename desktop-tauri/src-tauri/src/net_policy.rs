@@ -1920,10 +1920,10 @@ pub fn parse_retry_after_secs(
             for key in ["wait_seconds", "time_left"] {
                 if let Some(raw_v) = extras.get(key) {
                     let parsed = raw_v
-                        .as_u64()
-                        .or_else(|| raw_v.as_str().and_then(|s| s.trim().parse::<u64>().ok()));
-                    if let Some(secs) = parsed.filter(|&s| s > 0) {
-                        return Some(secs);
+                        .as_f64()
+                        .or_else(|| raw_v.as_str().and_then(|s| s.trim().parse::<f64>().ok()));
+                    if let Some(secs) = parsed.filter(|s| s.is_finite() && *s > 0.0) {
+                        return Some(secs.min(604_800.0).ceil() as u64);
                     }
                 }
             }
@@ -2336,6 +2336,11 @@ mod tests {
             parse_retry_after_secs(None, None, r#"{"extras":{"time_left":"18"}}"#, now),
             Some(18)
         );
+
+        for (value, expected) in [("8.8", 9), ("5.07", 6), ("0.01", 1), (r#""6.67""#, 7)] {
+            let body = format!(r#"{{"extras":{{"wait_seconds":{value}}}}}"#);
+            assert_eq!(parse_retry_after_secs(None, None, &body, now), Some(expected));
+        }
 
         // 5. Discourse Chinese & English error text
         assert_eq!(

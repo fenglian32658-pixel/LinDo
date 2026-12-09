@@ -1167,6 +1167,8 @@ struct BridgeRuntime {
     last_login_at: Option<Instant>,
     last_expiry_check: Option<Instant>,
     rate_limit_until: Option<Instant>,
+    background_read_wait_until: Option<Instant>,
+    rate_limit_epoch: u64,
     fg_challenge_until: Option<Instant>,
     bg_challenge_until: Option<Instant>,
     media_cooldown_until: Option<Instant>,
@@ -1191,7 +1193,15 @@ impl BridgeRuntime {
     #[allow(dead_code)]
     fn extend_rate_limit(&mut self, now: Instant, duration: Duration) {
         let until = now + duration;
+        self.rate_limit_epoch = self.rate_limit_epoch.wrapping_add(1);
         self.rate_limit_until = Some(self.rate_limit_until.map_or(until, |old| old.max(until)));
+    }
+
+    fn clear_rate_limit_if_epoch(&mut self, dispatched_epoch: u64) {
+        if self.rate_limit_epoch == dispatched_epoch && self.rate_limit_until.is_some() {
+            self.rate_limit_epoch = self.rate_limit_epoch.wrapping_add(1);
+            self.rate_limit_until = None;
+        }
     }
 }
 
@@ -1251,6 +1261,8 @@ impl BridgeEngine {
                 last_login_at: None,
                 last_expiry_check: None,
                 rate_limit_until: None,
+                background_read_wait_until: None,
+                rate_limit_epoch: 0,
                 fg_challenge_until: None,
                 bg_challenge_until: None,
                 media_cooldown_until: None,
@@ -1945,6 +1957,7 @@ impl BridgeEngine {
             timeouts,
             true,
         );
+        let rate_limit_epoch_at_dispatch = self.inner.lock().unwrap().rate_limit_epoch;
         let reply = native_call(
             "evaluate",
             json!({ "script": script }),
@@ -1955,6 +1968,11 @@ impl BridgeEngine {
         let result = read.target.classify(&reply);
         if let Some(ms) = server_wait_ms(&reply, (now_epoch_ms() / 1000) as i64) {
             self.inner.lock().unwrap().extend_rate_limit(Instant::now(), Duration::from_millis(ms));
+        } else if result == ReadResult::Ready {
+            self.inner
+                .lock()
+                .unwrap()
+                .clear_rate_limit_if_epoch(rate_limit_epoch_at_dispatch);
         }
         let detail = json!({ "round": timeline.round, "resource": read.target.label(),
             "originalRequest": read.session_generation.is_some(), "result": format!("{result:?}"),
@@ -2782,9 +2800,19 @@ impl BridgeEngine {
         let mut call_deadline = CallDeadline::for_request(idempotent, is_background, Instant::now());
         let mut auth_replayed = false;
         let mut force_no_store_replay = false;
+        let mut rate_limit_epoch_at_dispatch: u64;
 
         // Execute fetch inside scoped `account_lock.read()` + `PriorityGate` (always released before verification!)
         let (eval_res, request_navigation) = loop {
+            {
+                let rt = self.inner.lock().unwrap();
+                if is_background && !is_write && !in_verification {
+                    if let Some(wait) = rt.background_read_wait_until.and_then(|t| t.checked_duration_since(Instant::now())) {
+                        return Ok(SiteHttpResponse::cooldown(wait.as_millis().max(1) as u64));
+                    }
+                }
+                rate_limit_epoch_at_dispatch = rt.rate_limit_epoch;
+            }
             if !in_verification && call_deadline.is_expired(Instant::now()) {
                 return Err("请求超出端到端逻辑时限，请稍后重试".to_string());
             }
@@ -3136,10 +3164,16 @@ impl BridgeEngine {
             self.api_pacer.lock().unwrap().on_rate_limit(now);
             rate_limited_ms = server_wait_ms(&eval_res, (now_epoch_ms() / 1000) as i64);
             if let Some(ms) = rate_limited_ms {
-                self.inner
-                    .lock()
-                    .unwrap()
-                    .extend_rate_limit(now, Duration::from_millis(ms));
+                let is_action_only_write_429 =
+                    is_write && !is_challenge && body.trim_start().starts_with('{');
+                let mut rt = self.inner.lock().unwrap();
+                let wait = Duration::from_millis(ms);
+                if is_background && !is_write && !is_challenge {
+                    let until = now + wait;
+                    rt.background_read_wait_until = Some(rt.background_read_wait_until.map_or(until, |old| old.max(until)));
+                } else if !is_background && !is_action_only_write_429 {
+                    rt.extend_rate_limit(now, wait);
+                }
             }
         }
         if is_challenge {
@@ -3228,6 +3262,9 @@ impl BridgeEngine {
                 let mut rt = self.inner.lock().unwrap();
                 rt.challenge_429_streak = 0;
                 if !is_background {
+                    if !is_write {
+                        rt.clear_rate_limit_if_epoch(rate_limit_epoch_at_dispatch);
+                    }
                     rt.fg_challenge_until = None;
                     rt.bootstrap_challenged = false;
                     // Never clear `bg_challenge_until` or hide `cf-attention-needed` on a foreground GET 200
@@ -5895,6 +5932,42 @@ mod tests {
         assert_eq!(response.rate_limited_ms, Some(70_000));
         assert!(!response.is_challenge);
         assert!(rt.rate_limit_response(t + Duration::from_secs(75)).is_none());
+    }
+
+    #[test]
+    fn healthy_foreground_read_after_429_clears_stale_rate_limit_without_racing_newer_429() {
+        let eng = BridgeEngine::new(PersistedState::default());
+        let t = Instant::now();
+        let epoch_before_429 = eng.inner.lock().unwrap().rate_limit_epoch;
+        eng.inner
+            .lock()
+            .unwrap()
+            .extend_rate_limit(t, Duration::from_secs(1822));
+        let epoch_after_429 = eng.inner.lock().unwrap().rate_limit_epoch;
+
+        // An in-flight read dispatched BEFORE the 429 must NOT clear the newer 429.
+        eng.inner
+            .lock()
+            .unwrap()
+            .clear_rate_limit_if_epoch(epoch_before_429);
+        assert!(eng
+            .inner
+            .lock()
+            .unwrap()
+            .rate_limit_response(t + Duration::from_secs(5))
+            .is_some());
+
+        // A foreground read dispatched AFTER the 429 succeeding with 200 OK clears stale wait immediately.
+        eng.inner
+            .lock()
+            .unwrap()
+            .clear_rate_limit_if_epoch(epoch_after_429);
+        assert!(eng
+            .inner
+            .lock()
+            .unwrap()
+            .rate_limit_response(t + Duration::from_secs(5))
+            .is_none());
     }
 
     #[test]

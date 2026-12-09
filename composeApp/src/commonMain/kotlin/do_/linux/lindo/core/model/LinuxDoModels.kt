@@ -616,6 +616,25 @@ data class UserActivityItem(
 }
 
 /**
+ * 处于社区人工审核队列中的待审核帖子/话题条目（来自 `/posts/{username}/pending.json`）
+ */
+@Serializable
+data class PendingPostItem(
+    val id: Long,
+    val title: String,
+    val rawText: String = "",
+    val categoryId: Int? = null,
+    val categoryName: String = "",
+    val topicId: Int? = null,
+    val topicUrl: String? = null,
+    val username: String = "",
+    val createdAtText: String = ""
+) {
+    val isReply: Boolean
+        get() = (topicId ?: 0) > 0
+}
+
+/**
  * 全局搜索结果条目（来自 `/search.json?q=...`）
  */
 @Serializable

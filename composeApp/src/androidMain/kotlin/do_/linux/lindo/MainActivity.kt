@@ -675,7 +675,8 @@ class MainActivity : ComponentActivity() {
         val isBackground: Boolean,
         val isRead: Boolean,
         val createdAtWallMs: Long,
-        val docEpoch: Long = 0L
+        val docEpoch: Long = 0L,
+        val rateLimitEpochAtDispatch: Long = LinuxDoRepository.currentRateLimitEpoch()
     )
     private data class PendingHttpEdgeMeta(
         val cfRay: String,
@@ -1403,12 +1404,21 @@ class MainActivity : ComponentActivity() {
             val isChallengeMitigated = cfMitigated.contains("challenge", ignoreCase = true)
             val isPendingActive = pendingHttpCallbacks.containsKey(reqId)
             val isTiming = silentTimingReqIds.contains(reqId)
+            val reqMeta = pendingHttpMeta[reqId]
 
             if (status in 200..299 && !isChallengeMitigated) {
                 do_.linux.lindo.core.network.NetworkPolicyEngine.timeoutBlackholeDetector.noteHealthyResponse()
                 if (!isTiming) {
                     do_.linux.lindo.core.network.NetworkPolicyEngine.apiTokenBucket.onSuccess2xx()
                     do_.linux.lindo.core.network.NetworkPolicyEngine.cf429Classifier.noteHealthy2xx()
+                    if (isPendingActive &&
+                        reqMeta != null &&
+                        reqMeta.isRead &&
+                        !reqMeta.isBackground &&
+                        !do_.linux.lindo.core.network.looksLikeCloudflareChallenge(body)
+                    ) {
+                        LinuxDoRepository.clearServerRateLimitOnHealthyRead(reqMeta.rateLimitEpochAtDispatch)
+                    }
                 }
                 if (loggedOutHeader.equals("true", ignoreCase = true) && UserApiKeyAuthManager.isAuthorized()) {
                     LinuxDoRepository.scheduleAuthVerificationIfNeeded()
@@ -1416,13 +1426,25 @@ class MainActivity : ComponentActivity() {
             }
 
             // 403 / 429 / 503 只要带真实 `cf-mitigated: challenge` 信号且非源站 JSON 响应体一律如实打标，
-            // 同时对所有 429（含 Cloudflare 速率挑战型 429）触发 AIMD 令牌桶降速并记录 Retry-After。
+            // 同时对所有 429（含 Cloudflare 速率挑战型 429）触发 AIMD 令牌桶降速；
+            // 仅将前台读取或全局边缘 429 写入全局 serverWaitDeadline，避免后台请求或单动作写限流（如点赞/发帖 30 分钟冷却）毒化首页横幅。
             val tagAsChallenge = isChallengeMitigated && status in setOf(403, 429, 503) && !body.trimStart().startsWith("{")
             if (isPendingActive && !isTiming) {
                 if (status == 429) {
                     do_.linux.lindo.core.network.NetworkPolicyEngine.apiTokenBucket.onTrue429()
-                    val errorJson = body.takeIf { !isChallengeMitigated && it.trimStart().startsWith("{") }
-                    LinuxDoRepository.recordServerRateLimit(retryAfter, errorJson)
+                    if (reqMeta?.isRead == true && reqMeta.isBackground && !isChallengeMitigated) {
+                        LinuxDoRepository.recordBackgroundReadRateLimit(retryAfter, body)
+                    }
+                    if (LinuxDoRepository.shouldRecordGlobalServerRateLimit(
+                            isRead = reqMeta?.isRead ?: true,
+                            isBackground = reqMeta?.isBackground ?: false,
+                            isChallengeMitigated = isChallengeMitigated,
+                            body = body
+                        )
+                    ) {
+                        val errorJson = body.takeIf { !isChallengeMitigated && it.trimStart().startsWith("{") }
+                        LinuxDoRepository.recordServerRateLimit(retryAfter, errorJson)
+                    }
                 }
                 val cleanRetryAfter = retryAfter.trim()
                 if (cleanRetryAfter.isNotEmpty()) {
@@ -3443,7 +3465,8 @@ class MainActivity : ComponentActivity() {
                     isBackground = isBackground,
                     isRead = isRead,
                     createdAtWallMs = createdWallMs,
-                    docEpoch = apiWebViewDocEpoch.get()
+                    docEpoch = apiWebViewDocEpoch.get(),
+                    rateLimitEpochAtDispatch = LinuxDoRepository.currentRateLimitEpoch()
                 )
                 attachApiWebViewInTinyHost(liveWv)
                 if (UserPresenceService.isForeground) {

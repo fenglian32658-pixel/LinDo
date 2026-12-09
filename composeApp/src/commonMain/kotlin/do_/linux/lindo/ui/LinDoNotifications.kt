@@ -160,6 +160,8 @@ internal fun LinDoNotificationRow(
                 "${effectiveItem.count.coerceAtLeast(2)} 个回复"
             notificationKind == DiscourseNotificationKind.GRANTED_BADGE ->
                 "获得徽章"
+            notificationKind == DiscourseNotificationKind.POST_APPROVED ->
+                LinDoNetworkCopy.NOTIF_POST_APPROVED.text
             actor != null && effectiveItem.count > 1 &&
                 (notificationKind == DiscourseNotificationKind.LIKED ||
                     notificationKind == DiscourseNotificationKind.LIKED_CONSOLIDATED) ->
@@ -404,6 +406,8 @@ internal fun resolveNotificationIcon(item: UserNotificationItem): ImageVector {
             else -> LinDoIcons.Heart
         }
 
+        DiscourseNotificationKind.POST_APPROVED -> LinDoIcons.ShieldCheck
+
         DiscourseNotificationKind.EDITED,
         DiscourseNotificationKind.INVITED_TO_PRIVATE_MESSAGE,
         DiscourseNotificationKind.INVITEE_ACCEPTED,
@@ -414,7 +418,6 @@ internal fun resolveNotificationIcon(item: UserNotificationItem): ImageVector {
         DiscourseNotificationKind.GROUP_MENTIONED,
         DiscourseNotificationKind.GROUP_MESSAGE_SUMMARY,
         DiscourseNotificationKind.TOPIC_REMINDER,
-        DiscourseNotificationKind.POST_APPROVED,
         DiscourseNotificationKind.CODE_REVIEW_COMMIT_APPROVED,
         DiscourseNotificationKind.MEMBERSHIP_REQUEST_ACCEPTED,
         DiscourseNotificationKind.MEMBERSHIP_REQUEST_CONSOLIDATED,

@@ -215,6 +215,7 @@ import do_.linux.lindo.core.model.PrivateMessageSendOutcome
 import do_.linux.lindo.core.model.TopicDetailModel
 import do_.linux.lindo.core.model.TopicSummary
 import do_.linux.lindo.core.model.TopicUser
+import do_.linux.lindo.core.model.PendingPostItem
 import do_.linux.lindo.core.model.UserActivityItem
 import do_.linux.lindo.core.model.UserFullProfileSummary
 import do_.linux.lindo.core.model.UserNotificationItem
@@ -2061,6 +2062,7 @@ internal fun LinDoApp(
     var showCreateTopicSheet by remember { mutableStateOf(false) }
     var showNotificationsSheet by remember { mutableStateOf(false) }
     var showActivitiesSheet by remember { mutableStateOf(false) }
+    var activitiesInitialTab by remember { mutableStateOf(UserActionFilterTab.ALL) }
     var showBookmarksSheet by remember { mutableStateOf(false) }
     var showReadHistorySheet by remember { mutableStateOf(false) }
     var showCloudDraftsSheet by remember { mutableStateOf(false) }
@@ -3061,100 +3063,51 @@ internal fun LinDoApp(
         }
     }
 
-    // 全局单飞防限流「金丝雀后台自愈器」：
-    // 当 VPN 内部切节点或瞬时丢包导致前台列表/翻页/帖子停在瞬时网络错（严格排除 429 限流、CF 挑战、权限错与已发写请求）时，
-    // 仅在前台可见且无冷却状态下按 4s -> 8s -> 16s 温和退避最多探测 3 次（每次只发 1 个主请求），遇限流/验证立刻熔断停手。
-    val canaryNeedsDetail = (isAuthorized || isGuestMode) &&
-        (mobileShowingDetail || isWideLayout) &&
-        activeTopicSummary != null &&
-        activeTopicDetail?.posts.isNullOrEmpty() &&
-        isSafeCanaryRecoverableError(activeTopicDetail?.loadError)
-    val canaryNeedsFeed = (isAuthorized || isGuestMode) &&
-        currentTab == MainTab.HOME &&
-        isSafeCanaryRecoverableError(feedError)
-    val canaryNeedsLoadMore = (isAuthorized || isGuestMode) &&
-        currentTab == MainTab.HOME &&
-        loadMoreError &&
-        topics.isNotEmpty() &&
-        isSafeCanaryRecoverableError(loadMoreErrorMessage)
+    // Observe a reading context for its lifetime. Clearing an error while fetching must not
+    // cancel the retry loop and give the same failed read a fresh three-attempt budget.
     LaunchedEffect(
-        canaryNeedsDetail,
-        canaryNeedsFeed,
-        canaryNeedsLoadMore,
-        activeTopicSummary?.id,
-        currentTab
+        UserApiKeyAuthManager.sessionGeneration, isAuthorized, isGuestMode, currentTab,
+        activeTopicSummary?.id, activeTargetPostNumber, mobileShowingDetail, isWideLayout,
+        selectedCategoryId, selectedTag, currentSort, currentTopPeriod, currentPage
     ) {
-        if (!canaryNeedsDetail && !canaryNeedsFeed && !canaryNeedsLoadMore) return@LaunchedEffect
-        val backoffDelays = listOf(4_000L, 8_000L, 16_000L)
-        for ((idx, waitMs) in backoffDelays.withIndex()) {
-            kotlinx.coroutines.delay(waitMs)
-            // 等待当前正在进行的加载结束，防止重叠并发
+        if (!isAuthorized && !isGuestMode) return@LaunchedEffect
+        fun failedRead(): RecoverableRead? = when {
+            (mobileShowingDetail || isWideLayout) && activeTopicSummary != null &&
+                activeTopicDetail?.posts.isNullOrEmpty() &&
+                isSafeCanaryRecoverableError(activeTopicDetail?.loadError) -> RecoverableRead.TOPIC
+            currentTab == MainTab.HOME && isSafeCanaryRecoverableError(feedError) -> RecoverableRead.FEED
+            currentTab == MainTab.HOME && loadMoreError && topics.isNotEmpty() &&
+                isSafeCanaryRecoverableError(loadMoreErrorMessage) -> RecoverableRead.NEXT_PAGE
+            else -> null
+        }
+        observeReadRecovery(::failedRead) { target, attempt ->
             androidx.compose.runtime.snapshotFlow {
                 !isLoadingTopics && !isLoadingMoreTopics && !isLoadingDetail
             }.first { it }
-            if (!do_.linux.lindo.core.connect.UserPresenceService.isForeground) break
-            if (activeWebLoginUrl != null || showSiteVerifySheet) break
-            if (LinuxDoRepository.isRateLimitedNow() ||
-                LinuxDoRepository.isChallengeCooldownActive() ||
-                NetworkRecoveryPolicy.verifying
-            ) {
-                break
-            }
-            val detailSummary = activeTopicSummary
-            val retryDetailNow = (mobileShowingDetail || isWideLayout) &&
-                detailSummary != null &&
-                activeTopicDetail?.posts.isNullOrEmpty() &&
-                isSafeCanaryRecoverableError(activeTopicDetail?.loadError)
-            val retryFeedNow = currentTab == MainTab.HOME && isSafeCanaryRecoverableError(feedError)
-            val retryLoadMoreNow = currentTab == MainTab.HOME &&
-                loadMoreError &&
-                topics.isNotEmpty() &&
-                isSafeCanaryRecoverableError(loadMoreErrorMessage)
-            if (!retryDetailNow && !retryFeedNow && !retryLoadMoreNow) break
-
-            val targetLabel = when {
-                retryDetailNow -> "topic#${detailSummary?.id}"
-                retryFeedNow -> "feed"
-                else -> "feed_page_${currentPage + 1}"
-            }
+            if (failedRead() != target || !do_.linux.lindo.core.connect.UserPresenceService.isForeground ||
+                activeWebLoginUrl != null || showSiteVerifySheet || NetworkRecoveryPolicy.verifying ||
+                LinuxDoRepository.isRateLimitedNow() || LinuxDoRepository.isChallengeCooldownActive()
+            ) return@observeReadRecovery false
             LinDoDiagnosticLogger.info(
-                DiagnosticCategory.NETWORK,
-                "RecoveryCanary",
-                "Single-flight auto-recovery probe ($targetLabel, attempt=${idx + 1}/${backoffDelays.size})"
+                DiagnosticCategory.NETWORK, "RecoveryCanary",
+                "Single-flight auto-recovery probe ($target, topic=${activeTopicSummary?.id}, attempt=$attempt/3)"
             )
-            when {
-                retryDetailNow -> {
-                    detailSummary?.let { openTopic(it, activeTargetPostNumber, isManualRetry = true) }
+            val job = when (target) {
+                RecoverableRead.TOPIC -> {
+                    activeTopicSummary?.let { openTopic(it, activeTargetPostNumber, isManualRetry = true) }
+                    detailLoadJob
                 }
-                retryFeedNow -> {
-                    if (topics.isNotEmpty()) feedError = null
+                RecoverableRead.FEED -> {
                     loadTopics(currentSort, selectedCategoryId, selectedTag, currentTopPeriod, isManualRefresh = true)
+                    loadTopicsJob
                 }
-                retryLoadMoreNow -> {
-                    loadMoreError = false
-                    loadMoreErrorMessage = LinDoCommonCopy.NETWORK_ERROR.text
+                RecoverableRead.NEXT_PAGE -> {
                     loadNextPageTopics(forcePrepareRecovery = true)
+                    loadMoreJob
                 }
             }
-            // 等待本次探针结束再决定是否继续退避
-            kotlinx.coroutines.delay(350L)
-            androidx.compose.runtime.snapshotFlow {
-                !isLoadingTopics && !isLoadingMoreTopics && !isLoadingDetail
-            }.first { it }
-            val stillBroken = ((mobileShowingDetail || isWideLayout) &&
-                activeTopicSummary != null &&
-                activeTopicDetail?.posts.isNullOrEmpty() &&
-                isSafeCanaryRecoverableError(activeTopicDetail?.loadError)) ||
-                (currentTab == MainTab.HOME && isSafeCanaryRecoverableError(feedError)) ||
-                (currentTab == MainTab.HOME && loadMoreError && isSafeCanaryRecoverableError(loadMoreErrorMessage))
-            if (!stillBroken) {
-                LinDoDiagnosticLogger.info(
-                    DiagnosticCategory.NETWORK,
-                    "RecoveryCanary",
-                    "Auto-recovery succeeded ($targetLabel, attempt=${idx + 1})"
-                )
-                break
-            }
+            job?.join()
+            failedRead() == target
         }
     }
 
@@ -4839,7 +4792,10 @@ internal fun LinDoApp(
                                             UserApiKeyAuthManager.updateHomeSearchExpanded(it)
                                         },
                                         onOpenNotifications = { currentTab = MainTab.MESSAGES },
-                                        onOpenActivities = { showActivitiesSheet = true },
+                                        onOpenActivities = {
+                                            activitiesInitialTab = UserActionFilterTab.ALL
+                                            showActivitiesSheet = true
+                                        },
                                         onOpenBookmarks = { showBookmarksSheet = true },
                                         onOpenReadHistory = { showReadHistorySheet = true },
                                         onOpenCloudDrafts = { showCloudDraftsSheet = true },
@@ -5087,7 +5043,10 @@ internal fun LinDoApp(
                                                     UserApiKeyAuthManager.updateHomeSearchExpanded(it)
                                                 },
                                                 onOpenNotifications = { currentTab = MainTab.MESSAGES },
-                                                onOpenActivities = { showActivitiesSheet = true },
+                                                onOpenActivities = {
+                                                    activitiesInitialTab = UserActionFilterTab.ALL
+                                                    showActivitiesSheet = true
+                                                },
                                                 onOpenBookmarks = { showBookmarksSheet = true },
                                                 onOpenReadHistory = { showReadHistorySheet = true },
                                                 onOpenCloudDrafts = { showCloudDraftsSheet = true },
@@ -5237,6 +5196,7 @@ internal fun LinDoApp(
                     val uname = fullUserProfile?.username ?: currentUser?.username.orEmpty()
                     UserActivitiesSheet(
                         username = uname,
+                        initialTab = activitiesInitialTab,
                         onDismiss = { showActivitiesSheet = false },
                         onSelectActivity = { tid, title, postNum ->
                             showActivitiesSheet = false
@@ -5452,6 +5412,12 @@ internal fun LinDoApp(
                         onDismiss = {
                             showCreateTopicSheet = false
                             pendingNewTopicDraft = null
+                        },
+                        onOpenPendingReview = {
+                            showCreateTopicSheet = false
+                            pendingNewTopicDraft = null
+                            activitiesInitialTab = UserActionFilterTab.PENDING
+                            showActivitiesSheet = true
                         },
                         onTopicCreated = { newTopicId, title ->
                             showCreateTopicSheet = false
@@ -5880,6 +5846,23 @@ internal fun isTransientRecoverableLoadError(err: String?): Boolean {
 internal fun isRateLimitErrorMessage(err: String?): Boolean {
     val clean = err?.trim().orEmpty()
     return clean.contains("频繁") || clean.contains("429") || clean.contains("限流")
+}
+
+internal enum class RecoverableRead { TOPIC, FEED, NEXT_PAGE }
+
+/** Keep collecting sequentially so a read's temporary loading state cannot restart its budget. */
+internal suspend fun observeReadRecovery(
+    failedRead: () -> RecoverableRead?,
+    pause: suspend (Long) -> Unit = { delay(it) },
+    retry: suspend (RecoverableRead, Int) -> Boolean
+) {
+    androidx.compose.runtime.snapshotFlow(failedRead).collect { target ->
+        if (target == null) return@collect
+        for ((index, waitMs) in listOf(4_000L, 8_000L, 16_000L).withIndex()) {
+            pause(waitMs)
+            if (failedRead() != target || !retry(target, index + 1)) break
+        }
+    }
 }
 
 internal fun isSafeCanaryRecoverableError(err: String?): Boolean {
@@ -7806,8 +7789,21 @@ internal fun CommunityHomeFeedPane(
                                         modifier = Modifier.size(15.dp),
                                         tint = amber
                                     )
+                                    val formattedWait = when {
+                                        rateLimitRemainSecs >= 3600 -> {
+                                            val hours = rateLimitRemainSecs / 3600
+                                            val mins = (rateLimitRemainSecs % 3600) / 60
+                                            if (mins > 0) "${hours} 小时 ${mins} 分" else "${hours} 小时"
+                                        }
+                                        rateLimitRemainSecs >= 60 -> {
+                                            val mins = rateLimitRemainSecs / 60
+                                            val secs = rateLimitRemainSecs % 60
+                                            if (secs > 0) "${mins} 分 ${secs} 秒" else "${mins} 分钟"
+                                        }
+                                        else -> "${rateLimitRemainSecs} 秒"
+                                    }
                                     Text(
-                                        text = "站点要求等待，${rateLimitRemainSecs} 秒后刷新",
+                                        text = "站点要求等待，${formattedWait}后刷新",
                                         fontSize = 12.2.sp,
                                         fontWeight = FontWeight.Medium,
                                         color = amber,
@@ -13296,67 +13292,8 @@ internal fun CommunityPostFloor(
             }
         }
 
-        // 2.7 独立单行「表情点赞」选择条 (`discourse-reactions`：与小火箭彻底分离，纯粹单行胶囊)
         AnimatedVisibility(visible = showReactionPopover) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 10.dp)
-                    .height(42.dp)
-                    .clip(RoundedCornerShape(21.dp))
-                    .background(palette.subtleSurface)
-                    .border(0.6.dp, palette.hairline, RoundedCornerShape(21.dp))
-                    .padding(horizontal = 10.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(
-                    modifier = Modifier
-                        .weight(1f)
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    LinuxDoEmojiCatalog.officialReactions.forEach { reactionItem ->
-                        val rId = reactionItem.shortcode
-                        val emo = reactionItem.unicode ?: reactionItem.markdownCode
-                        val isMine = myReactionId == rId
-                        Box(
-                            modifier = Modifier
-                                .size(32.dp)
-                                .clip(CircleShape)
-                                .background(if (isMine) palette.activeChipBg else Color.Transparent)
-                                .then(
-                                    if (isMine) Modifier.border(0.6.dp, palette.brandGold.copy(alpha = 0.45f), CircleShape)
-                                    else Modifier
-                                )
-                                .clickable { toggleReaction(rId, emo) },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            PostReactionGlyph(
-                                reactionId = rId,
-                                emojiFallback = emo,
-                                isSelected = isMine,
-                                size = 19.5.dp
-                            )
-                        }
-                    }
-                }
-                Spacer(modifier = Modifier.width(6.dp))
-                Box(
-                    modifier = Modifier
-                        .size(26.dp)
-                        .clip(CircleShape)
-                        .clickable { showReactionPopover = false },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = LinDoIcons.Close,
-                        contentDescription = LinDoReaderCopy.COLLAPSE_REACTIONS_DESC.text,
-                        modifier = Modifier.size(14.dp),
-                        tint = palette.inkTertiary
-                    )
-                }
-            }
+            PostReactionPicker(myReactionId, { showReactionPopover = false }, ::toggleReaction)
         }
 
         // 2.8 独立极简「小火箭 Boost」单行输入条 (`discourse-boosts`：独立抽取至 PostFloorViews.kt 减轻 ART 字节码验证压力)
@@ -14379,15 +14316,24 @@ internal fun CommunityDiscoverScreen(
                 renderDiscoverHeader()
             }
 
-            LazyColumn(
+            BoxWithConstraints(
                 modifier = Modifier
-                    .fillMaxSize()
-                    .background(palette.cardSurface),
-                contentPadding = PaddingValues(
-                    top = discoverTopClearance,
-                    bottom = 128.dp
-                )
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .background(palette.cardSurface)
             ) {
+                val wideSidePad = ((maxWidth - 960.dp) / 2f).coerceAtLeast(0.dp)
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(palette.cardSurface),
+                    contentPadding = PaddingValues(
+                        start = wideSidePad,
+                        end = wideSidePad,
+                        top = discoverTopClearance,
+                        bottom = 128.dp
+                    )
+                ) {
             // 0. 热门话题排行榜（今日 / 本周切换，Rank 1..10，支持手动刷新，点击直达话题）
             item(key = "discover_hot_leaderboard") {
                 Column(
@@ -14769,7 +14715,8 @@ internal fun CommunityDiscoverScreen(
                     }
                 }
             }
-        }
+                }
+            }
         }
         if (discoverFloatingGlass) {
             Column(
@@ -15821,16 +15768,25 @@ internal fun CommunityProfileScreen(
                 renderProfileHeader()
             }
 
-            LazyColumn(
-                state = listState,
+            BoxWithConstraints(
                 modifier = Modifier
-                    .fillMaxSize()
-                    .background(palette.cardSurface),
-                contentPadding = PaddingValues(
-                    top = profileTopClearance,
-                    bottom = 128.dp
-                )
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .background(palette.cardSurface)
             ) {
+                val wideSidePad = ((maxWidth - 768.dp) / 2f).coerceAtLeast(0.dp)
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(palette.cardSurface),
+                    contentPadding = PaddingValues(
+                        start = wideSidePad,
+                        end = wideSidePad,
+                        top = profileTopClearance,
+                        bottom = 128.dp
+                    )
+                ) {
             // 1. 个人信息与顶部 4 项线性图标快捷栏（统一 16dp 左右基准线）
             item {
                 Column(
@@ -16377,7 +16333,8 @@ internal fun CommunityProfileScreen(
             }
 
 
-        }
+                }
+            }
         }
         if (profileFloatingGlass) {
             Column(
@@ -17536,7 +17493,9 @@ private fun TopicReplyComposerSheet(
 @Composable
 private fun CreateTopicModalSheet(
     initialCategoryId: Int, initialDraft: CloudDraftItem? = null,
-    onDismiss: () -> Unit, onTopicCreated: (Int, String) -> Unit
+    onDismiss: () -> Unit,
+    onOpenPendingReview: (() -> Unit)? = null,
+    onTopicCreated: (Int, String) -> Unit
 ) {
     TrackComposerVerifyGuard()
     ComposerSheet(
@@ -17544,6 +17503,7 @@ private fun CreateTopicModalSheet(
         initialCategoryId = initialCategoryId,
         initialDraft = initialDraft,
         onDismiss = onDismiss,
+        onOpenPendingReview = onOpenPendingReview,
         onPublished = { onTopicCreated(it.topicId ?: 0, it.title.orEmpty()) }
     )
 }
@@ -21257,7 +21217,8 @@ private fun UserNotificationsSheet(
 private fun UserActivitiesSheet(
     username: String,
     onDismiss: () -> Unit,
-    onSelectActivity: (Int, String, Int?) -> Unit
+    onSelectActivity: (Int, String, Int?) -> Unit,
+    initialTab: UserActionFilterTab = UserActionFilterTab.ALL
 ) {
     val palette = LocalPalette.current
     val scope = rememberCoroutineScope()
@@ -21265,9 +21226,11 @@ private fun UserActivitiesSheet(
     var lastHandledNetRestoreVer by remember { mutableIntStateOf(netRestoreVer) }
     val siteVerifyVer = LocalSiteVerificationRestoreVersion.current
     var lastHandledSiteVerifyVer by remember { mutableIntStateOf(siteVerifyVer) }
-    var selectedFilter by remember { mutableStateOf(UserActionFilterTab.ALL) }
+    var selectedFilter by remember(initialTab) { mutableStateOf(initialTab) }
     val filterCode = selectedFilter.apiFilter
     var items by remember { mutableStateOf<List<UserActivityItem>>(emptyList()) }
+    var pendingItems by remember(username) { mutableStateOf<List<PendingPostItem>>(emptyList()) }
+    var expandedPendingId by remember(username) { mutableStateOf<Long?>(null) }
     var actOffset by remember { mutableIntStateOf(0) }
     var hasMore by remember { mutableStateOf(true) }
     var isLoadingMore by remember { mutableStateOf(false) }
@@ -21279,7 +21242,7 @@ private fun UserActivitiesSheet(
     var isLoading by remember { mutableStateOf(true) }
 
     fun loadMoreActivities() {
-        if (isLoading || isLoadingMore || !hasMore) return
+        if (selectedFilter == UserActionFilterTab.PENDING || isLoading || isLoadingMore || !hasMore) return
         val retryingAfterError = loadMoreError
         isLoadingMore = true
         loadMoreError = false
@@ -21302,7 +21265,7 @@ private fun UserActivitiesSheet(
         }
     }
 
-    LaunchedEffect(username, filterCode, reloadToken) {
+    LaunchedEffect(username, selectedFilter, reloadToken) {
         loadMoreJob?.cancel()
         isLoadingMore = false
         loadMoreError = false
@@ -21314,10 +21277,16 @@ private fun UserActivitiesSheet(
             if (shouldPrepareRecovery) {
                 LinuxDoRepository.prepareForManualRecovery()
             }
-            val loaded = LinuxDoRepository.fetchUserActivities(username, filterCode, offset = 0)
-            items = loaded
-            actOffset = loaded.size
-            hasMore = loaded.size >= 20
+            if (selectedFilter == UserActionFilterTab.PENDING) {
+                val loadedPending = LinuxDoRepository.fetchPendingPosts(username)
+                pendingItems = loadedPending
+                hasMore = false
+            } else {
+                val loaded = LinuxDoRepository.fetchUserActivities(username, filterCode, offset = 0)
+                items = loaded
+                actOffset = loaded.size
+                hasMore = loaded.size >= 20
+            }
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
         } catch (error: Exception) {
@@ -21365,7 +21334,13 @@ private fun UserActivitiesSheet(
                 .padding(horizontal = 16.dp)
         ) {
             LinDoSectionTabs(
-                labels = UserActionFilterTab.entries.map { it.labelCopy.text },
+                labels = UserActionFilterTab.entries.map { tab ->
+                    if (tab == UserActionFilterTab.PENDING && pendingItems.isNotEmpty()) {
+                        "${tab.labelCopy.text} (${pendingItems.size})"
+                    } else {
+                        tab.labelCopy.text
+                    }
+                },
                 selectedIndex = selectedFilter.ordinal,
                 fontSize = 14.sp
             ) { idx ->
@@ -21394,7 +21369,37 @@ private fun UserActivitiesSheet(
                         })
                     }
                 }
-                if (items.isEmpty() && loadError == null) {
+                if (selectedFilter == UserActionFilterTab.PENDING) {
+                    if (pendingItems.isEmpty() && loadError == null) {
+                        item(key = "pending_empty") {
+                            Box(
+                                modifier = Modifier.fillMaxWidth().padding(vertical = 48.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                LinDoEmptyState(message = LinDoMessagesCopy.EMPTY_PENDING_POSTS.text)
+                            }
+                        }
+                    } else {
+                        itemsIndexed(pendingItems, key = { idx, item -> "pending_${item.id}_$idx" }, contentType = { _, _ -> "pending" }) { _, item ->
+                            PendingPostActivityRow(
+                                item = item,
+                                expanded = expandedPendingId == item.id,
+                                onClick = {
+                                    val tid = item.topicId
+                                    if (tid != null && tid > 0) {
+                                        onSelectActivity(
+                                            tid,
+                                            item.title.ifBlank { LinDoMessagesCopy.PENDING_REPLY_TITLE.format(tid) },
+                                            1
+                                        )
+                                    } else {
+                                        expandedPendingId = if (expandedPendingId == item.id) null else item.id
+                                    }
+                                }
+                            )
+                        }
+                    }
+                } else if (items.isEmpty() && loadError == null) {
                     item(key = "empty") {
                         Box(
                             modifier = Modifier.fillMaxWidth().padding(vertical = 48.dp),
@@ -23094,6 +23099,101 @@ internal fun ProfileActivityRow(
         if (trailingAction != null) {
             Spacer(modifier = Modifier.width(6.dp))
             trailingAction()
+        }
+    }
+    HorizontalDivider(thickness = 0.5.dp, color = palette.hairline)
+}
+
+@Composable
+internal fun PendingPostActivityRow(
+    item: PendingPostItem,
+    expanded: Boolean,
+    onClick: () -> Unit
+) {
+    val palette = LocalPalette.current
+    val (_, morandiFg) = remember(item.categoryName, palette.isDark) {
+        resolveMorandiCategoryColors(item.categoryName, palette.isDark)
+    }
+    val displayTitle = item.title.ifBlank {
+        if (item.isReply && item.topicId != null) {
+            LinDoMessagesCopy.PENDING_REPLY_TITLE.format(item.topicId)
+        } else {
+            LinDoMessagesCopy.PENDING_TOPIC_UNTITLED.text
+        }
+    }
+    val hintText = if (item.isReply) {
+        LinDoMessagesCopy.PENDING_REPLY_HINT.text
+    } else {
+        LinDoMessagesCopy.PENDING_TOPIC_HINT.text
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .rowClickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(5.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(5.dp))
+                    .background(palette.brandGold.copy(alpha = 0.16f))
+                    .padding(horizontal = 6.dp, vertical = 1.5.dp)
+            ) {
+                Text(
+                    text = LinDoMessagesCopy.PENDING_REVIEW_STATUS.text,
+                    color = palette.brandGold,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1
+                )
+            }
+            if (item.categoryName.isNotBlank()) {
+                LinDoCategoryLabel(
+                    name = item.categoryName,
+                    dotColor = morandiFg,
+                    dotSize = 12.dp
+                )
+            }
+            Spacer(modifier = Modifier.weight(1f))
+            if (item.createdAtText.isNotBlank()) {
+                Text(
+                    text = item.createdAtText,
+                    color = palette.inkTertiary,
+                    fontSize = 11.5.sp,
+                    maxLines = 1
+                )
+            }
+        }
+        Text(
+            text = displayTitle,
+            color = palette.inkPrimary,
+            fontSize = 15.sp,
+            lineHeight = 21.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis
+        )
+        Text(
+            text = hintText,
+            color = palette.inkTertiary,
+            fontSize = 11.5.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        if (item.rawText.isNotBlank() && item.rawText != displayTitle) {
+            Text(
+                text = item.rawText,
+                color = palette.inkSecondary,
+                fontSize = 12.6.sp,
+                lineHeight = 18.sp,
+                maxLines = if (expanded) Int.MAX_VALUE else 2,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
     HorizontalDivider(thickness = 0.5.dp, color = palette.hairline)

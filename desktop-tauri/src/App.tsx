@@ -305,6 +305,14 @@ export const App: React.FC = () => {
     index?: number;
   } | null>(null);
   const [globalNotice, setGlobalNotice] = useState<string | null>(null);
+  const [pendingReviewNotice, setPendingReviewNotice] = useState<{
+    action: "NEW_TOPIC" | "REPLY";
+  } | null>(null);
+  const [profileOpenRequest, setProfileOpenRequest] = useState<{
+    sheet: "activity";
+    activityFilter: "pending";
+    nonce: number;
+  } | null>(null);
   const [feedCollapsed, setFeedCollapsed] = useState(false);
   const [isDraggingSplit, setIsDraggingSplit] = useState(false);
   const [verification, dispatchVerification] = useReducer(verificationStatus, initialVerificationStatus);
@@ -326,7 +334,7 @@ export const App: React.FC = () => {
     bootstrapped,
     (isAuthorized || isGuestMode) && !composerReq && !showAuthModal && !showQrLoginModal &&
       !guestPrompt && !authCompleting && !switchingBusy && !showLogoutConfirm &&
-      !verifyActive && verification.stage !== "panel" && !globalNotice && !showGlobalSearch &&
+      !verifyActive && verification.stage !== "panel" && !globalNotice && !pendingReviewNotice && !showGlobalSearch &&
       !lightboxState && !inspectedBadge && !inspectedUsername && !showSiteBadgesModal,
     setGlobalNotice
   );
@@ -2243,7 +2251,9 @@ export const App: React.FC = () => {
           setComposerAppendQuote(null);
           syncFromRustState();
           if (pendingReview) {
-            setGlobalNotice("内容已提交审核");
+            setPendingReviewNotice({
+              action: act === "REPLY" ? "REPLY" : "NEW_TOPIC",
+            });
             return;
           }
           if (act === "NEW_TOPIC" && topicId) {
@@ -2432,6 +2442,8 @@ export const App: React.FC = () => {
                   setNarrowShowingReader(false);
                   setCurrentTab("MESSAGES");
                 }}
+                openSheetRequest={profileOpenRequest}
+                onConsumeOpenSheetRequest={() => setProfileOpenRequest(null)}
                 lastVerifiedAtMs={lastVerifiedAtMs}
                 onTriggerVerify={handleReactiveVerify}
               />
@@ -3194,6 +3206,31 @@ export const App: React.FC = () => {
           error={updateError}
           onStartInstall={handleStartInstallUpdate}
           onClose={closeUpdate}
+        />
+      )}
+
+      {/* 帖子/回复进入社区人工审核确认弹窗 */}
+      {pendingReviewNotice && (
+        <ConfirmDialog
+          title={pendingReviewNotice.action === "REPLY" ? "回复已提交审核" : "话题已提交审核"}
+          detail={
+            pendingReviewNotice.action === "REPLY"
+              ? "你的回复已进入社区人工审核队列，审核通过后会自动公开发布（原草稿已自动清理）。可前往「我的 → 活动 → 待审核」查看进度。"
+              : "你的话题已进入社区人工审核队列，审核通过后会自动公开发布，期间不会显示在帖子列表中（原草稿已自动清理）。可前往「我的 → 活动 → 待审核」查看进度。"
+          }
+          confirmLabel="查看待审核"
+          cancelLabel="我知道了"
+          onCancel={() => setPendingReviewNotice(null)}
+          onConfirm={() => {
+            setPendingReviewNotice(null);
+            setNarrowShowingReader(false);
+            setCurrentTab("PROFILE");
+            setProfileOpenRequest({
+              sheet: "activity",
+              activityFilter: "pending",
+              nonce: Date.now(),
+            });
+          }}
         />
       )}
 
