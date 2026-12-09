@@ -50,7 +50,6 @@ jobs:
           distribution: temurin
           java-version: "21"
           cache: gradle
-      - uses: android-actions/setup-android@v3
       - name: Run Android unit tests and shared UI regressions on a virtual display
         run: >
           xvfb-run -a ./gradlew --max-workers=1 -Pkotlin.compiler.execution.strategy=in-process
