@@ -9608,6 +9608,8 @@ internal fun CommunityTopicReaderPane(
                 val batchIds = if (earlier) candidateIds.takeLast(batchSize) else candidateIds.take(batchSize)
                 val knownAuthorBadges = currentDetail.posts.associate { it.userId to it.authorBadges }
                 val morePosts = LinuxDoRepository.fetchMoreTopicPosts(summary.id, batchIds, knownAuthorBadges)
+                if (readerWindow !== currentReaderWindow || readerListState !== currentReaderListState ||
+                    latestDetail?.id != currentDetail.id) return@launch
                 val missingIds = batchIds.toSet() - morePosts.map { it.id }.toSet()
                 if (morePosts.isNotEmpty()) {
                     val prevPosts = latestDetail?.posts.orEmpty()
@@ -9628,10 +9630,8 @@ internal fun CommunityTopicReaderPane(
                         if (anchorPostId != null) {
                             val newPostIdx = merged.indexOfFirst { it.id == anchorPostId }
                             if (newPostIdx >= 0) {
-                                readerListState.scrollToItem(newPostIdx + 1, (-anchorOffset).coerceAtLeast(0))
+                                readerListState.scrollToItem(newPostIdx + 1, -anchorOffset)
                             }
-                        } else {
-                            readerListState.scrollToItem(1 + prependedCount, 0)
                         }
                     }
                 } else if (missingIds.isNotEmpty()) {
@@ -9642,6 +9642,7 @@ internal fun CommunityTopicReaderPane(
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (err: Throwable) {
+                if (readerWindow !== currentReaderWindow || readerListState !== currentReaderListState) return@launch
                 loadMorePostsError = true
                 floorLoadError = err.message?.takeIf { it.isNotBlank() } ?: LinDoReaderCopy.FLOOR_LOAD_FAILED.text
             } finally {
@@ -10125,6 +10126,15 @@ internal fun CommunityTopicReaderPane(
     val readerPullDeadZonePx = with(readerDensity) { 28.dp.toPx() }
     val readerPullThresholdPx = with(readerDensity) { 88.dp.toPx() }
     val readerMaxPullPx = with(readerDensity) { 140.dp.toPx() }
+    var requestedEarlier by remember(readerWindow, readerListState, previousPostIds) { mutableStateOf(false) }
+    val onScrollTowardEarlier by rememberUpdatedState {
+        if (!requestedEarlier && previousPostIds.isNotEmpty() && !isLoading && !isInPlaceRefreshing &&
+            !fetchingJumpWindow && !changingReaderFilter && !isLoadingMorePosts && !isLoadingGapPosts &&
+            !loadMorePostsError && floorLoadError == null) {
+            requestedEarlier = true
+            loadMoreFloorBatch(earlier = true)
+        }
+    }
     val canReaderPullRefresh by rememberUpdatedState(
         !isLoading && !isInPlaceRefreshing && !changingReaderFilter && !fetchingJumpWindow && previousPostIds.isEmpty()
     )
@@ -10141,6 +10151,11 @@ internal fun CommunityTopicReaderPane(
     val readerPullNestedScroll = remember(readerListState, readerPullThresholdPx, readerMaxPullPx) {
         object : NestedScrollConnection {
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (source == NestedScrollSource.UserInput && available.y > 0f &&
+                    (readerListState.firstVisibleItemIndex == 0 || (readerListState.firstVisibleItemIndex == 1 &&
+                        readerListState.firstVisibleItemScrollOffset <= readerMaxPullPx))) {
+                    onScrollTowardEarlier()
+                }
                 if (readerPullDownPx > 0f && available.y < 0f) {
                     val consumed = maxOf(available.y, -readerPullDownPx)
                     readerPullDownPx = (readerPullDownPx + consumed).coerceAtLeast(0f)

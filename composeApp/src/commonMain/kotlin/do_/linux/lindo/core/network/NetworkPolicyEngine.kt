@@ -738,6 +738,7 @@ class ActiveCallDeadlineContext(
 class BridgeCallDiagSink : AbstractCoroutineContextElement(BridgeCallDiagSink) {
     companion object Key : CoroutineContext.Key<BridgeCallDiagSink>
 
+    @Volatile var challengeHeader: Boolean = false
     @Volatile var cfRay: String? = null
     @Volatile var server: String? = null
     @Volatile var retryAfter: String? = null

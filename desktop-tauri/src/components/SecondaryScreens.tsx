@@ -5786,7 +5786,9 @@ export const ProfileSettingsView: React.FC<{
                   const mergedMap = new Map<string, MergedDraftRow>();
                   for (const ld of localDraftList) {
                     const ck = matchKey(ld, ld.key);
-                    mergedMap.set(ck, { canonicalKey: ck, local: ld });
+                    // Separate local drafts can now address the same floor after an in-place retarget.
+                    const rowKey = mergedMap.has(ck) ? `local:${ld.key}` : ck;
+                    mergedMap.set(rowKey, { canonicalKey: rowKey, local: ld });
                   }
                   for (const cd of cloudDrafts) {
                     const ck = matchKey(cd, cd.draftKey);

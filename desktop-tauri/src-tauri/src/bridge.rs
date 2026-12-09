@@ -33,17 +33,42 @@ const FORUM_DOCUMENT: &str = include_str!("../../../composeApp/src/androidMain/a
 /// Confirms a committed Discourse origin document as soon as `#data-preloaded` or
 /// `[data-discourse-setup]` appears in the DOM (~100-300ms after HTTP 200 commit),
 /// without waiting seconds for `DOMContentLoaded` (`<script defer>` bundles) or `window.onload`
-/// (avatars/images), while strictly rejecting Cloudflare interstitials and Turnstile widgets.
+/// (avatars/images). A rendered forum can retain an idle widget host after verification.
 pub(crate) const DESKTOP_VERIFY_PAGE_PROBE_JS: &str = r#"(function inspectDesktopVerificationDocument(doc, inspectIdentity) {
     if (location.origin !== 'https://linux.do') return {};
     const interstitial = Boolean(doc.querySelector('#challenge-running, #challenge-stage, #challenge-form')) ||
         /^(Just a moment|请稍候|Attention Required!?|Security Check)(?:\.{3}|…|\s*\|\s*Cloudflare)?$/i.test((doc.title || '').trim());
-    const widget = Boolean(doc.querySelector('.cf-turnstile, iframe[src^="https://challenges.cloudflare.com/"]'));
-    if (interstitial) return { challenge: true };
+    if (interstitial) return { challenge: true, reason: 'interstitial' };
     const preload = doc.getElementById('data-preloaded');
     const guest = Boolean(preload && inspectIdentity && inspectIdentity(doc, false, false, true).guest);
-    if (widget) return { challenge: true, guest };
-    return { forum: Boolean(preload || doc.querySelector('[data-discourse-setup]')), guest };
+    const renderedForum = Boolean(doc.querySelector('.d-header') &&
+        doc.querySelector('#main-outlet .topic-list, #main-outlet #topic, #main-outlet .category-list, #main-outlet .categories-list'));
+    const widgetSelector = '.cf-turnstile, iframe[src^="https://challenges.cloudflare.com/"]';
+    if (doc.querySelector(widgetSelector)) {
+        // The forum also includes an empty site-wide host. Only disregard it after the
+        // forum UI has rendered. Frames and controls still require manual interaction.
+        const hidden = node => {
+            if (node.closest('[hidden]')) return true;
+            const view = doc.defaultView;
+            if (!view) return false;
+            const visibility = view.getComputedStyle(node).visibility;
+            if (visibility === 'hidden' || visibility === 'collapse') return true;
+            for (let el = node; el; el = el.parentElement) {
+                if (view.getComputedStyle(el).display === 'none') return true;
+            }
+            return false;
+        };
+        const passive = node => {
+            if (hidden(node)) return true;
+            if (!node.matches('.cf-turnstile') || node.shadowRoot || node.getBoundingClientRect().height !== 0)
+                return false;
+            return Array.from(node.children).every(child => child.matches('input[type="hidden"]') || hidden(child));
+        };
+        if (!renderedForum || !Array.from(doc.querySelectorAll(widgetSelector)).every(passive))
+            return { challenge: true, guest, reason: 'widget' };
+        return { forum: true, guest, reason: 'forum_with_idle_widget' };
+    }
+    return { forum: Boolean(preload || doc.querySelector('[data-discourse-setup]') || renderedForum), guest };
 })"#;
 const CF_CHALLENGE_PREFIX: &str = "<!--lindo-cf-challenge-->";
 const FORUM_CONNECTION_PENDING: &str = "论坛连接尚未恢复";
@@ -4465,6 +4490,15 @@ impl BridgeEngine {
         let mut settled_subpath_non_forum_ticks: u8 = 0;
         let mut consecutive_eval_errors: u8 = 0;
         let mut next_poll_delay = Self::verify_poll_interval(true, false, needs_user);
+        let mut last_observation = None;
+        let mut report_observation = |reason: &'static str, status: &Value| {
+            let observation = (reason, status["mainFrameStatus"].as_u64());
+            if last_observation != Some(observation) {
+                last_observation = Some(observation);
+                emit_diag(app, "INFO", "AUTH", "SiteWindow", "安全确认窗口页面状态",
+                    Some(&json!({"state": reason, "http": observation.1}).to_string()));
+            }
+        };
         emit_diag(app, "INFO", "AUTH", "SiteWindow", "已打开站点页面，等待用户完成操作", None);
         let deadline = Instant::now() + Duration::from_secs(300);
         while Instant::now() < deadline {
@@ -4504,6 +4538,7 @@ impl BridgeEngine {
             }
             // Zero JS injection while the native bridge already knows the main frame is an HTTP 4xx/5xx or CF challenge.
             if Self::should_skip_verify_evaluate(&status, needs_user) {
+                report_observation("main_frame_blocked", &status);
                 challenge_active = true;
                 next_poll_delay = Self::verify_poll_interval_for_state(loading, origin_committed, needs_user, true);
                 if closed { return Ok(SiteWindowResult::Closed); }
@@ -4560,6 +4595,15 @@ impl BridgeEngine {
                 let _ = native_call("hide", json!({}), 5).await;
             } else {
                 let connection_result = Self::verification_result_with_status(&page, &status, closed);
+                let observation = match page["reason"].as_str() {
+                    Some("interstitial") => "interstitial",
+                    Some("widget") => "widget",
+                    Some("forum_with_idle_widget") => "forum_with_idle_widget",
+                    _ if connection_result == Some(true) => "forum",
+                    _ if page.is_null() => "previous_document",
+                    _ => "awaiting_forum",
+                };
+                report_observation(observation, &status);
                 if connection_result == Some(true) {
                     // The manual interaction is finished. A separate account check can take seconds.
                     native_call("hide", json!({}), 5).await?;

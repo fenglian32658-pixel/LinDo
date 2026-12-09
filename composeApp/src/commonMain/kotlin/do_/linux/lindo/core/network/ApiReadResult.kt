@@ -39,11 +39,9 @@ internal enum class CloudflareChallengeMarker(val token: String) {
     CHALLENGE_RUNNING_ID("id=\"challenge-running\""),
     CHALLENGE_STAGE_ID("id=\"challenge-stage\""),
     TURNSTILE_CLASS("class=\"cf-turnstile\""),
-    CF_ERROR_DETAILS("cf-error-details"),
     TITLE_JUST_A_MOMENT("<title>just a moment"),
     TITLE_PLEASE_WAIT_ZH("<title>请稍候"),
     TITLE_ATTENTION_REQUIRED("<title>attention required"),
-    TITLE_SOMETHING_WENT_WRONG("<title>something went wrong"),
     ENABLE_JS_AND_COOKIES("enable javascript and cookies to continue")
 }
 
@@ -92,6 +90,14 @@ internal fun requireMutationObject(response: Pair<Int, String>?): JsonObject {
 enum class ApiFailureKind { Connection, Authentication, PermissionDenied, Verification, RateLimited, Server, InvalidPayload }
 
 internal const val CF_MITIGATED_CHALLENGE_PREFIX = "<!--lindo-cf-challenge-->"
+
+internal fun tagWebViewChallengeBody(status: Int, body: String, cfMitigated: String): String {
+    if (!cfMitigated.trim().equals("challenge", ignoreCase = true)) return body
+    if (status != 403 && status != 429 && status !in 500..599) return body
+    val text = body.trimStart()
+    if (text.startsWith("{") || text.startsWith("[")) return body
+    return CF_MITIGATED_CHALLENGE_PREFIX + body
+}
 
 internal fun looksLikeCloudflareChallenge(rawBody: String?): Boolean {
     if (rawBody.isNullOrBlank()) return false

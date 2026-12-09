@@ -112,6 +112,19 @@ const DEFAULT_PREFS: UserPreferences = {
   echRoutingMode: "smart_auto",
 };
 
+function localReplySlot(req: ComposerLaunchRequest, drafts: Record<string, LocalDraftRecord>): string {
+  const floor = req.replyToPostNumber ?? 0;
+  const existing = Object.values(drafts)
+    .filter(draft => draft.action === "REPLY" && draft.topicId === req.topicId && (draft.replyToPostNumber ?? 0) === floor)
+    .sort((a, b) => b.updatedAt - a.updatedAt)[0];
+  if (existing) return existing.key;
+  const legacy = `reply_${req.topicId}`;
+  if (drafts[legacy] && (drafts[legacy].replyToPostNumber ?? 0) === floor) return legacy;
+  const key = `${legacy}_${floor}`;
+  // The old slot may now hold an unfinished reply retargeted to a different floor.
+  return drafts[key] ? `${key}_${crypto.randomUUID()}` : key;
+}
+
 export function mergePostPreservingBadges(
   existing: PostItemModel | undefined,
   next: PostItemModel
@@ -516,62 +529,70 @@ export const App: React.FC = () => {
   const launchOrAppendComposer = useCallback((req: ComposerLaunchRequest) => {
     const text = req.replyQuote || req.initialRaw;
     const insertion = text ? { text, nonce: Date.now() + Math.random() } : null;
-    setComposerReq((prev) => {
-      let enriched = req;
-      if ((req.action === "REPLY" || req.action === "EDIT") && req.topicId) {
-        const matchDetail =
-          activeDetailRef.current?.id === req.topicId
-            ? activeDetailRef.current
-            : msgDetailRef.current?.id === req.topicId
-              ? msgDetailRef.current
-              : null;
-        const matchSummary =
-          activeSummaryRef.current?.id === req.topicId
-            ? activeSummaryRef.current
-            : msgSummaryRef.current?.id === req.topicId
-              ? msgSummaryRef.current
-              : null;
-        const floor = req.replyToPostNumber ?? req.postNumber ?? 1;
-        const target = matchDetail?.posts.find((post) => post.postNumber === floor);
-        const poster = floor === 1 ? matchSummary?.originalPoster : undefined;
-        const fallbackUsername = target?.username ?? poster?.username;
-        const fallbackDisplayName = target?.displayName ?? poster?.name;
-        const fallbackAvatar = target?.avatarTemplate ?? poster?.avatarTemplate;
-        const fallbackAnim = target?.animatedAvatar ?? poster?.animatedAvatar;
-        enriched = {
-          ...req,
-          topicTitle:
-            req.topicTitle || matchDetail?.title || matchSummary?.title || req.initialTitle,
-          replyToUsername: req.replyToUsername || fallbackUsername || undefined,
-          replyToDisplayName: req.replyToDisplayName || fallbackDisplayName || undefined,
-          replyToAvatarTemplate: req.replyToAvatarTemplate || fallbackAvatar || undefined,
-          replyToAnimatedAvatar:
-            req.replyToAnimatedAvatar !== undefined ? req.replyToAnimatedAvatar : fallbackAnim,
-        };
-      }
-      if (
-        prev &&
-        prev.action === "REPLY" &&
-        enriched.action === "REPLY" &&
-        prev.topicId &&
-        prev.topicId === enriched.topicId
-      ) {
-        if (insertion) setComposerAppendQuote(insertion);
-        return {
-          ...prev,
-          topicTitle: enriched.topicTitle ?? prev.topicTitle,
-          replyToPostNumber: enriched.replyToPostNumber,
-          replyToUsername: enriched.replyToUsername,
-          replyToDisplayName: enriched.replyToDisplayName,
-          replyToAvatarTemplate: enriched.replyToAvatarTemplate,
-          replyToAnimatedAvatar: enriched.replyToAnimatedAvatar,
-          replyToSnippet: enriched.replyToSnippet,
-        };
+    let enriched = req;
+    if ((req.action === "REPLY" || req.action === "EDIT") && req.topicId) {
+      const matchDetail =
+        activeDetailRef.current?.id === req.topicId
+          ? activeDetailRef.current
+          : msgDetailRef.current?.id === req.topicId
+            ? msgDetailRef.current
+            : null;
+      const matchSummary =
+        activeSummaryRef.current?.id === req.topicId
+          ? activeSummaryRef.current
+          : msgSummaryRef.current?.id === req.topicId
+            ? msgSummaryRef.current
+            : null;
+      const floor = req.replyToPostNumber ?? req.postNumber ?? 1;
+      const target = matchDetail?.posts.find((post) => post.postNumber === floor);
+      const poster = floor === 1 ? matchSummary?.originalPoster : undefined;
+      const fallbackUsername = target?.username ?? poster?.username;
+      const fallbackDisplayName = target?.displayName ?? poster?.name;
+      const fallbackAvatar = target?.avatarTemplate ?? poster?.avatarTemplate;
+      const fallbackAnim = target?.animatedAvatar ?? poster?.animatedAvatar;
+      enriched = {
+        ...req,
+        topicTitle:
+          req.topicTitle || matchDetail?.title || matchSummary?.title || req.initialTitle,
+        replyToUsername: req.replyToUsername || fallbackUsername || undefined,
+        replyToDisplayName: req.replyToDisplayName || fallbackDisplayName || undefined,
+        replyToAvatarTemplate: req.replyToAvatarTemplate || fallbackAvatar || undefined,
+        replyToAnimatedAvatar:
+          req.replyToAnimatedAvatar !== undefined ? req.replyToAnimatedAvatar : fallbackAnim,
+      };
+    }
+    const prev = composerReqRef.current;
+    if (
+      prev &&
+      prev.action === "REPLY" &&
+      enriched.action === "REPLY" &&
+      prev.topicId &&
+      prev.topicId === enriched.topicId &&
+      (!req.draftKeyOverride || req.draftKeyOverride === prev.draftKeyOverride)
+    ) {
+      if (insertion) setComposerAppendQuote(insertion);
+      setComposerReq({
+        ...prev,
+        topicTitle: enriched.topicTitle ?? prev.topicTitle,
+        replyToPostNumber: enriched.replyToPostNumber,
+        replyToUsername: enriched.replyToUsername,
+        replyToDisplayName: enriched.replyToDisplayName,
+        replyToAvatarTemplate: enriched.replyToAvatarTemplate,
+        replyToAnimatedAvatar: enriched.replyToAnimatedAvatar,
+        replyToSnippet: enriched.replyToSnippet,
+      });
+      return;
+    }
+    const open = () => {
+      if (enriched.action === "REPLY" && !enriched.draftKeyOverride) {
+        enriched = { ...enriched, draftKeyOverride: localReplySlot(enriched, drafts) };
       }
       setComposerAppendQuote(req.replyQuote ? insertion : null);
-      return enriched;
-    });
-  }, []);
+      setComposerReq(enriched);
+    };
+    if (prev && composerExitGuardRef.current) composerExitGuardRef.current(open);
+    else open();
+  }, [drafts]);
 
   const handleFloorSeen = useCallback((tid: number, floor: number) => {
     const cleared = recordConfirmedTopicFloorForNotifications(tid, floor);
@@ -2212,15 +2233,11 @@ export const App: React.FC = () => {
 
   const renderComposerInstance = (): React.ReactNode => {
     if (!composerReq) return null;
-    const legacyKey = `reply_${composerReq.topicId}`;
-    const legacy = drafts[legacyKey];
-    const replyKey = legacy && (legacy.replyToPostNumber ?? null) === (composerReq.replyToPostNumber ?? null)
-      ? legacyKey : `${legacyKey}_${composerReq.replyToPostNumber ?? 0}`;
     const draftKey = composerReq.draftKeyOverride ?? (composerReq.action === "NEW_TOPIC"
-      ? "new_topic" : composerReq.action === "EDIT" ? `edit_${composerReq.postId}` : replyKey);
+      ? "new_topic" : `edit_${composerReq.postId}`);
     return (
       <ComposerModal
-        key={`${currentUser?.userId ?? 0}_${composerReq.action}_${composerReq.topicId || 0}_${composerReq.postId || 0}`}
+        key={`${currentUser?.userId ?? 0}_${composerReq.action}_${composerReq.topicId || 0}_${composerReq.postId || 0}_${draftKey}`}
         request={composerReq}
         currentUser={currentUser}
         categories={categories}
@@ -2228,6 +2245,7 @@ export const App: React.FC = () => {
         appendQuote={composerAppendQuote}
         exitGuardRef={composerExitGuardRef}
         localDraftKey={draftKey}
+        lastVerifiedAtMs={lastVerifiedAtMs}
         savedDraft={drafts[draftKey]}
         onTopicEdited={(topicId, changes) => {
           const category = categories.find((c) => c.id === changes.categoryId);

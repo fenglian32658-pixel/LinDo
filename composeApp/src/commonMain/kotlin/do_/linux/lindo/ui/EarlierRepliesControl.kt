@@ -18,6 +18,7 @@ import do_.linux.lindo.ui.components.LinDoIcons
 /** A quiet pagination control between the topic summary and the first loaded reply. */
 @Composable
 internal fun EarlierRepliesControl(loading: Boolean, enabled: Boolean, error: Boolean, needsVerification: Boolean, onClick: () -> Unit) {
+    if (!loading && !error && !needsVerification) return
     val palette = LocalPalette.current
     Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp), contentAlignment = Alignment.Center) {
         TextButton(onClick = onClick, enabled = enabled,
@@ -26,7 +27,7 @@ internal fun EarlierRepliesControl(loading: Boolean, enabled: Boolean, error: Bo
             if (loading) CircularProgressIndicator(Modifier.size(14.dp), color = palette.inkSecondary, strokeWidth = 1.5.dp)
             else Icon(LinDoIcons.ChevronUp, null, Modifier.size(16.dp), tint = palette.inkSecondary)
             Spacer(Modifier.width(6.dp))
-            Text(when { loading -> "正在加载…"; needsVerification -> "验证后继续"; error -> "加载未完成，重试"; else -> "查看更早回复" },
+            Text(when { loading -> "正在加载更早回复…"; needsVerification -> "验证后继续"; else -> "加载未完成，重试" },
                 color = palette.inkSecondary, fontSize = 13.sp)
         }
     }

@@ -91,7 +91,7 @@ static void checkAccountBrowserReset(LindoBridgeHost *host, NSString *origin) {
 
 int main(int argc, const char **argv) {
     @autoreleasepool {
-        require(argc == 3, @"Expected loopback URL and request script");
+        require(argc == 4, @"Expected loopback URL, request script and verification probe");
         [NSApplication sharedApplication];
         LindoBridgeHost *host = [LindoBridgeHost new];
         WKWebViewConfiguration *config = [WKWebViewConfiguration new];
@@ -112,6 +112,14 @@ int main(int argc, const char **argv) {
         require(host.panel.isVisible && host.web.window == host.panel, @"Site panel did not attach to its WebView");
         evaluate(host.web, @"document.getElementById('finish').click(); return true", @{});
         waitFor(^BOOL{ return !host.web.loading && [host.web.URL.path isEqualToString:@"/confirmed"]; });
+        NSString *probe = [NSString stringWithContentsOfFile:@(argv[3]) encoding:NSUTF8StringEncoding error:nil];
+        // Simulate a visible prompt followed by the empty widget host that survives on a forum page.
+        evaluate(host.web, @"document.querySelector('.cf-turnstile').innerHTML = '<button>Confirm</button>'; return true", @{});
+        require([evaluate(host.web, probe, @{})[@"challenge"] boolValue], @"Visible interaction must keep the panel open");
+        evaluate(host.web, @"document.querySelector('.cf-turnstile').replaceChildren(); return true", @{});
+        NSDictionary *finished = evaluate(host.web, probe, @{});
+        require([finished[@"forum"] boolValue] && ![finished[@"challenge"] boolValue],
+                @"Rendered forum with an empty widget host should close the panel");
         evaluate(host.web, @"sessionStorage.fixture = 'same tab'; return true", @{});
         [host hide];
         require(!host.panel.isVisible && host.web.window == nil, @"Site panel still visible");

@@ -87,6 +87,66 @@ test('the desktop window reports explicit guest evidence independently from the 
   assert.notEqual(challenge.guest, true);
 });
 
+test('a rendered desktop forum returns to the composer even after bootstrap nodes have been removed', () => {
+  const bridge = read('../desktop-tauri/src-tauri/src/bridge.rs');
+  const inspect = vm.runInNewContext(bridge.match(/DESKTOP_VERIFY_PAGE_PROBE_JS: &str = r#"([^]*?)"#;/)[1],
+    {location:{origin:'https://linux.do'}});
+  const doc = ({header=true, content=true, interstitial=false, widgets=[]}={}) => ({
+    getElementById: () => null,
+    querySelector(selector) {
+      if (selector.startsWith('#challenge')) return interstitial;
+      if (selector === '.d-header') return header;
+      if (selector.startsWith('#main-outlet')) return content;
+      if (selector.startsWith('.cf-turnstile')) return widgets[0];
+      return null;
+    },
+    querySelectorAll: () => widgets,
+  });
+  const hidden = {closest: selector => selector === '[hidden]' ? {} : null};
+  const empty = {
+    closest: () => null, matches: selector => selector === '.cf-turnstile',
+    children: [], getBoundingClientRect: () => ({height:0}),
+  };
+  const active = {...empty, getBoundingClientRect: () => ({height:65})};
+  assert.equal(inspect(doc(), null).forum, true);
+  assert.equal(inspect(doc({widgets:[hidden]}), null).forum, true);
+  assert.equal(inspect(doc({widgets:[empty]}), null).forum, true);
+  for (const node of [active, {...empty, matches: () => false}, {...empty, shadowRoot:{}},
+    {...empty, children:[{matches:() => false, closest:() => null}]}]) {
+    assert.equal(inspect(doc({widgets:[empty, node]}), null).challenge, true);
+  }
+  assert.equal(inspect(doc({widgets:[hidden, active]}), null).challenge, true);
+  assert.equal(inspect(doc({interstitial:true}), null).challenge, true);
+  assert.equal(inspect(doc({header:false, widgets:[hidden]}), null).challenge, true);
+  assert.equal(inspect(doc({content:false, widgets:[empty]}), null).challenge, true);
+  assert.equal(inspect(doc({header:false}), null).forum, false);
+  assert.equal(inspect(doc({content:false}), null).forum, false);
+});
+
+test('desktop verification distinguishes rendered categories and hidden frames from a pending manual challenge', async () => {
+  const {createRequire} = await import('node:module');
+  const {JSDOM} = createRequire(new URL('../desktop-tauri/package.json', import.meta.url))('jsdom');
+  const bridge = read('../desktop-tauri/src-tauri/src/bridge.rs');
+  const probe = bridge.match(/DESKTOP_VERIFY_PAGE_PROBE_JS: &str = r#"([^]*?)"#;/)[1];
+  const frame = '<iframe src="https://challenges.cloudflare.com/"></iframe>';
+  for (const [content, widget, passed] of [
+    ['categories-list', '<div class="cf-turnstile"></div>', true],
+    ['category-list', '<div class="cf-turnstile"><div style="display:none">' + frame + '</div></div>', true],
+    ['topic-list', '<div style="visibility:hidden">' + frame + '</div>', true],
+    ['topic-list', frame, false],
+    ['topic-list', '<form id="challenge-form"></form><div style="display:none">' + frame + '</div>', false],
+    ['loading', '<div style="display:none">' + frame + '</div>', false],
+  ]) {
+    const dom = new JSDOM('<header class="d-header"></header><main id="main-outlet"><div class="' + content +
+      '"></div></main>' + widget, {url:'https://linux.do/categories', runScripts:'outside-only'});
+    try {
+      const status = dom.window.eval('(' + probe + ')')(dom.window.document, null);
+      assert.equal(status.forum === true, passed, content + ' ' + widget);
+      assert.equal(status.challenge === true, !passed);
+    } finally { dom.window.close(); }
+  }
+});
+
 test('a forum homepage following manual verification is not evidence of session expiry', async () => {
   for (const doc of [
     page({site:{}, siteSettings:{}}),

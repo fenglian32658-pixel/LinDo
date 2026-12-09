@@ -281,9 +281,10 @@ export function createReplyFetchQueue() {
   };
 }
 
-function LazyReaderLoad({ label, load }: {
+function LazyReaderLoad({ label, load, onScrollUp = false }: {
   label: string;
   load: (element: HTMLElement, isCurrent: () => boolean) => Promise<void>;
+  onScrollUp?: boolean;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const latestLoad = useRef(load);
@@ -310,6 +311,43 @@ function LazyReaderLoad({ label, load }: {
         }
       );
     };
+    const check = () => {
+      if (started || !root || !root.clientHeight) return;
+      const bounds = root.getBoundingClientRect();
+      const row = element.getBoundingClientRect();
+      if (row.top < bounds.bottom + 160 && row.bottom > bounds.top - 160) start();
+    };
+    if (attempt > 0) {
+      start();
+      return () => { current = false; };
+    }
+    if (onScrollUp && root) {
+      let previousTop = root.scrollTop;
+      let touchY = 0;
+      const scroll = () => {
+        if (root.scrollTop < previousTop) check();
+        previousTop = root.scrollTop;
+      };
+      // At the very top a wheel or touch gesture can arrive without a scroll event.
+      const wheel = (e: WheelEvent) => { if (!e.ctrlKey && e.deltaY < 0) check(); };
+      const touchStart = (e: TouchEvent) => { touchY = e.touches[0]?.clientY ?? 0; };
+      const touchMove = (e: TouchEvent) => {
+        const y = e.touches[0]?.clientY ?? touchY;
+        if (e.touches.length === 1 && y > touchY) check();
+        touchY = y;
+      };
+      root.addEventListener("scroll", scroll, { passive: true });
+      root.addEventListener("wheel", wheel, { passive: true });
+      root.addEventListener("touchstart", touchStart, { passive: true });
+      root.addEventListener("touchmove", touchMove, { passive: true });
+      return () => {
+        current = false;
+        root.removeEventListener("scroll", scroll);
+        root.removeEventListener("wheel", wheel);
+        root.removeEventListener("touchstart", touchStart);
+        root.removeEventListener("touchmove", touchMove);
+      };
+    }
     if (typeof IntersectionObserver !== "undefined") {
       const observer = new IntersectionObserver(entries => {
         if (entries.some(entry => entry.isIntersecting)) {
@@ -320,12 +358,6 @@ function LazyReaderLoad({ label, load }: {
       observer.observe(element);
       return () => { current = false; observer.disconnect(); };
     }
-    const check = () => {
-      if (!root || !root.clientHeight) return;
-      const bounds = root.getBoundingClientRect();
-      const row = element.getBoundingClientRect();
-      if (row.top < bounds.bottom + 160 && row.bottom > bounds.top - 160) start();
-    };
     check();
     root?.addEventListener("scroll", check, { passive: true });
     window.addEventListener("resize", check);
@@ -334,10 +366,11 @@ function LazyReaderLoad({ label, load }: {
       root?.removeEventListener("scroll", check);
       window.removeEventListener("resize", check);
     };
-  }, [attempt, label]);
+  }, [attempt, label, onScrollUp]);
   return (
-    <div ref={ref} className="min-h-px text-center text-[12px]" style={{ color: "var(--ink-secondary)" }}>
-      {state === "loading" && <span role="status">{label}加载中…</span>}
+    <div ref={ref} className="relative min-h-px text-center text-[12px]" style={{ color: "var(--ink-secondary)" }}>
+      {onScrollUp && state === "waiting" && <button type="button" className="sr-only focus:not-sr-only" onClick={() => setAttempt(n => n + 1)}>加载{label}</button>}
+      {state === "loading" && <span role="status" className={onScrollUp ? "pointer-events-none absolute inset-x-0 bottom-0" : undefined}>{label}加载中…</span>}
       {state === "failed" && <button type="button" onClick={() => { setState("waiting"); setAttempt(n => n + 1); }}>{error} · 点击重试</button>}
     </div>
   );
@@ -611,7 +644,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
     const anchor = gapAnchor.current;
     gapAnchor.current = null;
     const root = scrollContainerRef.current;
-    if (!root || !anchor || detail?.id !== anchor.topic || onlyOpFilter || summaryFilter) return;
+    if (!root || !anchor || detail?.id !== anchor.topic) return;
     const row = root.querySelector<HTMLElement>(`[data-floor="${anchor.floor}"]`);
     if (row) root.scrollTop += row.getBoundingClientRect().top - anchor.top;
   }, [detail?.id, detail?.posts, onlyOpFilter, summaryFilter]);
@@ -1852,17 +1885,18 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
   jumpToFloorRef.current = jumpToFloor;
 
   const missingEarlierIds = useMemo(() => {
-    if (!detail || detail.posts.length === 0 || onlyOpFilter) return [];
+    if (!detail || detail.id !== summary?.id || detail.posts.length === 0 || onlyOpFilter || isFilterSwitching) return [];
     const firstId = detail.posts[0].id;
     const idx = detail.streamIds.indexOf(firstId);
     if (idx <= 0) return [];
-    return detail.streamIds.slice(Math.max(0, idx - 20), idx);
-  }, [detail, onlyOpFilter]);
+    return detail.streamIds.slice(0, idx).filter(id => !unavailableGapPosts.has(id)).slice(-20);
+  }, [detail, summary?.id, onlyOpFilter, isFilterSwitching, unavailableGapPosts]);
 
-  const handleLoadEarlier = async () => {
-    if (!detail || missingEarlierIds.length === 0 || loadingEarlier) return;
-    const container = scrollContainerRef.current;
-    const prevHeight = container?.scrollHeight ?? 0;
+  const earlierRequest = useRef(0);
+  const handleLoadEarlier = async (_marker: HTMLElement, isCurrent: () => boolean) => {
+    if (!detail || missingEarlierIds.length === 0) return;
+    const request = ++earlierRequest.current;
+    const jumpAtLoad = jumpSequence.current;
     setLoadingEarlier(true);
     try {
       const effLastRead = Math.max(detail.lastReadPostNumber ?? 0, confirmedReadFloor);
@@ -1872,16 +1906,20 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
         knownAuthorBadges,
         effLastRead > 0 ? effLastRead : detail.lastReadPostNumber
       );
+      if (!isCurrent()) return;
+      const returned = new Set(earlier.map(p => p.id));
+      const omitted = missingEarlierIds.filter(id => !returned.has(id));
+      if (omitted.length) setUnavailableGapPosts(prev => new Set([...prev, ...omitted]));
       if (earlier.length > 0) {
+        const firstFloor = detail.posts[0].postNumber;
+        const row = scrollContainerRef.current?.querySelector<HTMLElement>(`[data-floor="${firstFloor}"]`);
+        if (row && jumpAtLoad === jumpSequence.current) {
+          gapAnchor.current = { topic: detail.id, floor: firstFloor, top: row.getBoundingClientRect().top };
+        }
         onAppendPosts(earlier, "before");
-        requestAnimationFrame(() => {
-          if (container) {
-            container.scrollTop += container.scrollHeight - prevHeight;
-          }
-        });
       }
     } finally {
-      setLoadingEarlier(false);
+      if (request === earlierRequest.current) setLoadingEarlier(false);
     }
   };
 
@@ -2654,27 +2692,9 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
           </div>
         ) : (
           <div>
-            {/* 向上加载更早楼层按钮 */}
             {missingEarlierIds.length > 0 && (
-              <div className="py-2.5" style={{ borderBottom: "0.5px solid var(--hairline-soft)" }}>
-                <button
-                  type="button"
-                  onClick={handleLoadEarlier}
-                  disabled={loadingEarlier}
-                  className="lindo-interactive flex w-full items-center justify-center gap-1.5 rounded-lg py-1.5 text-[12.5px] font-medium"
-                  style={{
-                    backgroundColor: "var(--subtle-surface)",
-                    color: "var(--active-chip-text)",
-                  }}
-                >
-                  <LinDoIcons.ChevronUp size={13} />
-                  <span>
-                    {loadingEarlier
-                      ? "正在加载更早楼层..."
-                      : `向上加载前序楼层（当前从 ${detail?.posts[0]?.postNumber ?? 1} 楼开始）`}
-                  </span>
-                </button>
-              </div>
+              <LazyReaderLoad key={`earlier-${detail?.id}-${targetJumpNonce}-${summaryFilter}-${missingEarlierIds.join(",")}`}
+                label="更早楼层" onScrollUp load={handleLoadEarlier} />
             )}
 
             {detail?.posts.map((post, postIdx) => {
@@ -2910,11 +2930,6 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                 } catch (err: any) {
                   if (err instanceof SiteError && err.isVerification) {
                     // User dismissed the already-presented compact security card
-                  } else if (err instanceof SiteError && err.isAuthRequired) {
-                    onRequestGuestLogin(
-                      "登录已过期",
-                      "重新登录后即可继续互动"
-                    );
                   } else {
                     const classified = classifyBoostSubmitFailure(err);
                     if (classified.disableCanBoost) {

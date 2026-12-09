@@ -79,6 +79,7 @@ interface ComposerModalProps {
     post?: PostItemModel | null;
     pendingReview?: boolean;
   }) => void;
+  lastVerifiedAtMs?: number | null;
   onTriggerVerify: () => void;
 }
 
@@ -263,6 +264,7 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
   onClose,
   onPublished,
   onTopicEdited,
+  lastVerifiedAtMs = null,
   onTriggerVerify,
 }) => {
   const isDrawer = presentation === "drawer";
@@ -425,6 +427,7 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
   // Lottery 20-point confirmation state
   const [showLotteryConfirm, setShowLotteryConfirm] = useState(false);
   const [showExitConfirm, setShowExitConfirm] = useState(false);
+  const [showUploadExitConfirm, setShowUploadExitConfirm] = useState(false);
   const [showDiscardConfirm, setShowDiscardConfirm] = useState(false);
   const [originalEditRaw, setOriginalEditRaw] = useState<string>(request.initialRaw ?? "");
   const pendingProceedRef = useRef<(() => void) | null>(null);
@@ -435,6 +438,12 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
   const publishInFlight = useRef(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [uploadingCount, setUploadingCount] = useState(0);
+  const [blockedUploads, setBlockedUploads] = useState<PreparedUploadFile[]>([]);
+  const uploadQueue = useRef<Promise<void>>(Promise.resolve());
+  const uploadPaused = useRef(false);
+  const verifiedAtUploadBlock = useRef<number | null>(null);
+  const currentVerification = useRef(lastVerifiedAtMs);
+  useEffect(() => { currentVerification.current = lastVerifiedAtMs; }, [lastVerifiedAtMs]);
   const [uploadProgressLabel, setUploadProgressLabel] = useState<string>("");
   const [isDragActive, setIsDragActive] = useState(false);
   const [uploadedPreviewMap, setUploadedPreviewMap] = useState<Record<string, string>>({});
@@ -493,7 +502,7 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
   const liveMeta = useRef({ title, categoryId, tags });
   liveMeta.current = { title, categoryId, tags };
   const uploadSeqRef = useRef<number>(0);
-  const createdBlobUrlsRef = useRef<string[]>([]);
+  const createdBlobUrlsRef = useRef(new Set<string>());
   const lastAppendedNonceRef = useRef<number | null>(null);
   const pendingQuoteBody = useRef<string | null>(null);
   const composerOpenedAtRef = useRef<number>(Date.now());
@@ -535,7 +544,7 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
           // ignore
         }
       }
-      createdBlobUrlsRef.current = [];
+      createdBlobUrlsRef.current.clear();
     };
   }, []);
 
@@ -1261,13 +1270,17 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
   ]);
 
   const requestClose = useCallback(
-    (afterProceed?: () => void) => {
+    (afterProceed?: () => void, confirmedAttachmentLoss = false) => {
       if (submitting || uploading || closingDraft.current || clearFailure) return;
       if (!afterProceed && activePicker !== "NONE") {
         setActivePicker("NONE");
         return;
       }
       pendingProceedRef.current = afterProceed ?? null;
+      if (blockedUploads.length && !confirmedAttachmentLoss) {
+        setShowUploadExitConfirm(true);
+        return;
+      }
       if (request.action === "EDIT") {
         if (hasChanges) {
           setShowExitConfirm(true);
@@ -1290,6 +1303,7 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
     [
       submitting,
       uploading,
+      blockedUploads.length,
       activePicker,
       hasChanges,
       discardAndClose,
@@ -1304,7 +1318,7 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
   );
 
   useEffect(() => {
-    if (isDrawer || showLotteryConfirm || showExitConfirm || showDiscardConfirm) return;
+    if (isDrawer || showLotteryConfirm || showExitConfirm || showDiscardConfirm || showUploadExitConfirm) return;
     const onWinKeyDown = (e: KeyboardEvent) => {
       if (isImeComposingEvent(e)) return;
       if (e.key === "Escape") {
@@ -1318,7 +1332,7 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
     };
     window.addEventListener("keydown", onWinKeyDown);
     return () => window.removeEventListener("keydown", onWinKeyDown);
-  }, [isDrawer, showLotteryConfirm, showExitConfirm, showDiscardConfirm, inlineSuggest, requestClose]);
+  }, [isDrawer, showLotteryConfirm, showExitConfirm, showDiscardConfirm, showUploadExitConfirm, inlineSuggest, requestClose]);
 
   useEffect(() => {
     if (!exitGuardRef) return;
@@ -1500,8 +1514,15 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
     return true;
   }, []);
 
-  const uploadPreparedFiles = useCallback(async (files: PreparedUploadFile[]) => {
-    if (files.length === 0) return;
+  const uploadBatch = useCallback(async (files: PreparedUploadFile[]) => {
+    if (!mounted.current) return;
+    for (const file of files) {
+      if (file.localPreviewUrl) createdBlobUrlsRef.current.add(file.localPreviewUrl);
+    }
+    if (uploadPaused.current) {
+      setBlockedUploads(prev => [...prev, ...files]);
+      return;
+    }
     setSubmitError(null);
 
     // 1. Insert instant inline placeholders at the exact cursor position (official Discourse UX)
@@ -1509,9 +1530,6 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
       uploadSeqRef.current += 1;
       const tag = `uploading-${uploadSeqRef.current}`;
       const placeholder = buildUploadPlaceholder(file.filename, file.isImage, tag);
-      if (file.localPreviewUrl) {
-        createdBlobUrlsRef.current.push(file.localPreviewUrl);
-      }
       return { file, placeholder };
     });
 
@@ -1536,12 +1554,12 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
       });
     }
 
-    setUploadingCount((c) => c + entries.length);
     const total = entries.length;
     let completed = 0;
 
     try {
       for (const { file, placeholder } of entries) {
+        if (!mounted.current) return;
         completed += 1;
         setUploadProgressLabel(
           total > 1 ? `正在上传 (${completed}/${total})...` : "正在上传..."
@@ -1552,6 +1570,7 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
             file.mime || "application/octet-stream",
             file.dataBase64
           );
+          if (!mounted.current) return;
           const snippet = formatUploadedMarkdown(uploaded, file.isImage);
           const safeName = uploaded.originalFilename.replace(/[[\]|]/g, "_");
           const resolvedCdnUrl = resolveForumAssetUrl(uploaded.url);
@@ -1586,29 +1605,43 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
             });
           }
         } catch (err: any) {
-          setRaw((prev) => {
-            const next = prev
-              .replace(`\n${placeholder}\n`, "\n")
-              .replace(`${placeholder}\n`, "")
-              .replace(`\n${placeholder}`, "")
-              .replace(placeholder, "");
+          if (!mounted.current) return;
+          const paused = err instanceof SiteError && err.retryReadAfterVerification;
+          const pending = paused ? entries.slice(completed - 1) : [{ file, placeholder }];
+          setRaw(prev => {
+            let next = prev;
+            for (const item of pending) {
+              next = next.replace('\n' + item.placeholder + '\n', '\n')
+                .replace(item.placeholder + '\n', '').replace('\n' + item.placeholder, '').replace(item.placeholder, '');
+            }
             rawRef.current = next;
             return next;
           });
-          setSubmitNeedsVerification(err instanceof SiteError && err.retryReadAfterVerification);
-          if (err instanceof SiteError && err.isVerification) {
-            setSubmitError("安全确认未完成，图片未上传");
-          } else {
-            setSubmitError(err?.message || "上传失败，请重试");
+          if (paused) {
+            uploadPaused.current = true;
+            verifiedAtUploadBlock.current = currentVerification.current;
+            setBlockedUploads(prev => [...prev, ...pending.map(item => item.file)]);
+            break;
           }
-        } finally {
-          setUploadingCount((c) => Math.max(0, c - 1));
+          setSubmitError(err?.message || "上传失败，请重试");
         }
       }
     } finally {
-      setUploadProgressLabel("");
+      if (mounted.current) setUploadProgressLabel("");
     }
   }, []);
+
+  const uploadPreparedFiles = useCallback((files: PreparedUploadFile[]) => {
+    if (!files.length) return;
+    setUploadingCount(count => count + 1);
+    const batch = uploadQueue.current.then(() => uploadBatch(files)).catch(() => {
+      if (mounted.current) setSubmitError("上传失败，请重试");
+    }).finally(() => {
+      if (mounted.current) setUploadingCount(count => count - 1);
+    });
+    uploadQueue.current = batch;
+    return batch;
+  }, [uploadBatch]);
 
   // Listen for native OS file drag-and-drop (Finder / Desktop / Explorer) via Tauri 2 webview dragDropEvent
   useEffect(() => {
@@ -1857,7 +1890,7 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
   };
 
   const handleAttemptSubmit = async () => {
-    if (cloudDraftConflict || submitting || uploading || rawReadFailed || loadingRawEdit) return;
+    if (cloudDraftConflict || submitting || uploading || blockedUploads.length > 0 || rawReadFailed || loadingRawEdit) return;
     if (validateTags && tagsLoading) {
       tagsLoadingHintShownRef.current = true;
       setSubmitError("正在核验当前版块标签规则，请稍候再点发布");
@@ -2171,7 +2204,7 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
 
           <button
             type="button"
-            disabled={Boolean(cloudDraftConflict) || submitting || uploading || rawReadFailed || loadingRawEdit}
+            disabled={Boolean(cloudDraftConflict) || submitting || uploading || blockedUploads.length > 0 || rawReadFailed || loadingRawEdit}
             onClick={handleAttemptSubmit}
             title={
               submitting
@@ -4111,6 +4144,24 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
         </div>
       )}
 
+      {blockedUploads.length > 0 && (
+        <div className="shrink-0 px-5 py-2 text-[12.5px]" role="status">
+          {lastVerifiedAtMs === verifiedAtUploadBlock.current ? "上传附件需要站点确认" : "站点确认已完成"}
+          {` · ${blockedUploads.length} 个附件待上传`}
+          {lastVerifiedAtMs === verifiedAtUploadBlock.current ? (
+            <button type="button" className="ml-3 underline" onClick={onTriggerVerify}>去验证</button>
+          ) : (
+            <button type="button" className="ml-3 underline" disabled={uploading} onClick={() => {
+              if (!uploadPaused.current) return;
+              uploadPaused.current = false;
+              setBlockedUploads([]);
+              void uploadPreparedFiles(blockedUploads);
+            }}>继续上传</button>
+          )}
+          <button type="button" className="ml-3 underline" onClick={() => { uploadPaused.current = false; setBlockedUploads([]); }}>移除待传附件</button>
+        </div>
+      )}
+
       {/* 提交错误反馈条 */}
       {submitError && (
         <div
@@ -4603,6 +4654,24 @@ export const ComposerModal: React.FC<ComposerModalProps> = ({
           onConfirm={() => {
             setShowLotteryConfirm(false);
             executePublish();
+          }}
+        />
+      )}
+
+      {showUploadExitConfirm && (
+        <ConfirmDialog
+          title="还有附件未上传"
+          detail={`关闭后将移除 ${blockedUploads.length} 个待传附件。`}
+          confirmLabel="继续关闭"
+          cancelLabel="继续编辑"
+          destructive
+          onCancel={() => {
+            pendingProceedRef.current = null;
+            setShowUploadExitConfirm(false);
+          }}
+          onConfirm={() => {
+            setShowUploadExitConfirm(false);
+            requestClose(pendingProceedRef.current ?? undefined, true);
           }}
         />
       )}

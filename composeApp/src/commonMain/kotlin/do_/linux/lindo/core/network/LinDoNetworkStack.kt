@@ -4117,7 +4117,6 @@ object LinuxDoRepository {
                         url.contains("/message-bus/", ignoreCase = true) &&
                         !looksLikeCloudflareChallenge(result.second)
                     if (!isSilentTiming && !isLocalSyntheticPause && !isExpectedOtpRedirect && !isExpectedUnsupportedMessageBus && (result == null || !isExpectedResponse(result.first, result.second))) {
-                        val cfFlag = if (result != null && looksLikeCloudflareChallenge(result.second)) "challenge" else null
                         val cleanSnippet = when {
                             result != null -> result.second.removePrefix(CF_MITIGATED_CHALLENGE_PREFIX)
                             zeroBody != null && !zeroBody.startsWith("[BRIDGE_DIAG:") -> zeroBody
@@ -4141,6 +4140,7 @@ object LinuxDoRepository {
                         }
                         val combinedMeta = listOfNotNull(
                             diagSink.formatCompactMeta().takeIf { it.isNotBlank() },
+                            "challengeBody=true".takeIf { looksLikeCloudflareChallenge(cleanSnippet) },
                             diagMeta
                         ).joinToString(" | ").takeIf { it.isNotBlank() }
                         LinDoDiagnosticLogger.recordHttpFailure(
@@ -4149,7 +4149,7 @@ object LinuxDoRepository {
                             statusCode = result?.first ?: 0,
                             transport = "WebView",
                             elapsedMs = elapsedMs,
-                            cfMitigated = cfFlag,
+                            cfMitigated = if (diagSink.challengeHeader) "challenge" else null,
                             cfRay = diagSink.cfRay,
                             responseSnippet = cleanSnippet,
                             failureReason = diagReason,

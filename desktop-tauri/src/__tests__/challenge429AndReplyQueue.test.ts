@@ -353,6 +353,46 @@ describe("HTTP 429 Cloudflare challenge escape hatch and serialized inline reply
     expect(feedButtons).toContain("重试");
   });
 
+  it("keeps the open reply, its local slot and pending attachments when retargeting another floor", async () => {
+    vi.stubGlobal("IntersectionObserver", class { observe() {} unobserve() {} disconnect() {} });
+    const topicId = 17845;
+    const posts = [1, 5].map(floor => ({
+      id: 100 + floor, post_number: floor, username: "author", cooked: "<p>test</p>",
+      created_at: "2026-12-04T00:00:00Z",
+    }));
+    invokeMock.mockImplementation(async (cmd: string, args: any) => {
+      if (cmd === "bootstrap_state") return { platform:"windows", isAuthorized:true, state:{currentUser:CURRENT_USER} };
+      if (cmd === "site_upload") return { status:403, isChallenge:true, body:"" };
+      if (cmd !== "site_request") return {};
+      const path = new URL(args.url).pathname;
+      const data = path === "/latest.json" ? { topic_list:{ topics:[{id:topicId,title:"draft test",posts_count:5}] } }
+        : path === `/t/${topicId}.json` ? { id:topicId,title:"draft test",posts_count:5,post_stream:{stream:posts.map(p=>p.id), posts} } : {};
+      return { status:200, body:JSON.stringify(data) };
+    });
+    const node = mount(React.createElement(App));
+    await flushMicrotasks(6);
+    await act(async () => node.querySelector<HTMLElement>(`[data-topic-id="${topicId}"]`)!.click());
+    await flushMicrotasks(6);
+    const reply = (floor: number) => node.querySelector<HTMLButtonElement>(`button[title="回复 #${floor} 楼"]`)!;
+    await act(async () => reply(1).click());
+    const editor = node.querySelector<HTMLTextAreaElement>("textarea")!;
+    const file = new File(["one"], "one.png", {type:"image/png"});
+    Object.defineProperty(file,"arrayBuffer",{value:async()=>new Uint8Array([1]).buffer});
+    const picker = node.querySelector<HTMLInputElement>('input[type="file"]')!;
+    Object.defineProperty(picker,"files",{value:[file]});
+    await act(async () => { picker.dispatchEvent(new Event("change",{bubbles:true})); });
+    expect(node.textContent).toContain("1 个附件待上传");
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,"value")!.set!.call(editor, "尚未落盘的文字");
+      editor.dispatchEvent(new Event("input",{bubbles:true}));
+    });
+    await act(async () => reply(5).click());
+    expect(node.querySelector("textarea")).toBe(editor);
+    expect(editor.value).toBe("尚未落盘的文字");
+    expect(node.textContent).toContain("1 个附件待上传");
+    expect(invokeMock.mock.calls.filter(([cmd])=>cmd==="site_upload")).toHaveLength(1);
+  });
+
   it("auto-reloads a challenge-429 blocked topic in App as soon as manual verification finishes", async () => {
     vi.stubGlobal("IntersectionObserver", class { observe() {} unobserve() {} disconnect() {} });
     Object.defineProperty(window, "innerWidth", { value: 1280, configurable: true, writable: true });

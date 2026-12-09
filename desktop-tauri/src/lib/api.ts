@@ -2618,6 +2618,9 @@ export function classifyBoostSubmitFailure(err: unknown): {
   disableCanBoost: boolean;
   message: string;
 } {
+  if (err instanceof SiteError && err.isAuthRequired) {
+    return { disableCanBoost: false, message: "站点未识别本次登录，短评未发送。文字已保留，可稍后重试。" };
+  }
   const raw = String((err as any)?.message || err || "").trim();
   const lower = raw.toLowerCase();
   if (

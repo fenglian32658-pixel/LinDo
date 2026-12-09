@@ -27,7 +27,9 @@ test('macOS site panel keeps its tab and sends its own confirmed session on both
     } else if (req.url === '/confirmed') {
       confirmations++;
       res.writeHead(200, {'Set-Cookie':'fixture_session=' + session + '; HttpOnly; SameSite=Strict; Path=/', 'Content-Type':'text/html'});
-      res.end('<meta name="csrf-token" content="local"><div data-discourse-setup>Confirmed</div>');
+      res.end('<!doctype html><meta name="csrf-token" content="local"><body>' +
+        '<header class="d-header"></header><main id="main-outlet"><div class="category-list">Categories</div></main>' +
+        '<div class="cf-turnstile" data-sitekey="fixture"></div></body>');
     } else {
       res.writeHead(200, {'Content-Type':'text/html'});
       res.end('<meta name="csrf-token" content="local"><a id="finish" href="/confirmed">Confirm local session</a>');
@@ -45,7 +47,10 @@ test('macOS site panel keeps its tab and sends its own confirmed session on both
       "({method:'POST',url:'/posts.json',headers:{},form:[['raw', raw]],csrfOwner:'local'})");
     const file = join(tmp, 'post.js');
     await writeFile(file, 'return await ' + script);
-    await run(binary, [origin, file], {timeout:65000});
+    const [, probe] = rust.match(/const DESKTOP_VERIFY_PAGE_PROBE_JS: &str = r#"([\s\S]*?)"#;/);
+    const probeFile = join(tmp, 'verify.js');
+    await writeFile(probeFile, 'return (' + probe.replaceAll('https://linux.do', origin) + ')(document, null)');
+    await run(binary, [origin, file, probeFile], {timeout:65000});
     assert.equal(confirmations, 1);
     assert.deepEqual(records, [{raw:'draft',confirmed:false}, {raw:'draft',confirmed:true}, {raw:'next',confirmed:true}]);
   } finally {

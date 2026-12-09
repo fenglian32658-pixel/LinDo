@@ -679,6 +679,7 @@ class MainActivity : ComponentActivity() {
         val rateLimitEpochAtDispatch: Long = LinuxDoRepository.currentRateLimitEpoch()
     )
     private data class PendingHttpEdgeMeta(
+        val challengeHeader: Boolean,
         val cfRay: String,
         val server: String,
         val csrfSource: String,
@@ -1382,6 +1383,7 @@ class MainActivity : ComponentActivity() {
         ) {
             if (pendingHttpCallbacks.containsKey(reqId)) {
                 pendingHttpEdgeMeta[reqId] = PendingHttpEdgeMeta(
+                    challengeHeader = cfMitigated.trim().equals("challenge", ignoreCase = true),
                     cfRay = cfRay.trim(),
                     server = server.trim(),
                     csrfSource = csrfSource.trim(),
@@ -1425,10 +1427,9 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            // 403 / 429 / 503 只要带真实 `cf-mitigated: challenge` 信号且非源站 JSON 响应体一律如实打标，
+            // 403 / 429 / 5xx 只要带真实 `cf-mitigated: challenge` 信号且非源站 JSON 响应体一律如实打标，
             // 同时对所有 429（含 Cloudflare 速率挑战型 429）触发 AIMD 令牌桶降速；
             // 仅将前台读取或全局边缘 429 写入全局 serverWaitDeadline，避免后台请求或单动作写限流（如点赞/发帖 30 分钟冷却）毒化首页横幅。
-            val tagAsChallenge = isChallengeMitigated && status in setOf(403, 429, 503) && !body.trimStart().startsWith("{")
             if (isPendingActive && !isTiming) {
                 if (status == 429) {
                     do_.linux.lindo.core.network.NetworkPolicyEngine.apiTokenBucket.onTrue429()
@@ -1452,11 +1453,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            val taggedBody = if (tagAsChallenge) {
-                "$CF_MITIGATED_CHALLENGE_PREFIX$body"
-            } else {
-                body
-            }
+            val taggedBody = do_.linux.lindo.core.network.tagWebViewChallengeBody(status, body, cfMitigated)
             pendingHttpCallbacks.remove(reqId)?.complete(status to taggedBody)
         }
 
@@ -3542,6 +3539,7 @@ class MainActivity : ComponentActivity() {
                     "Reply transport result (request=${reqId.take(8)}, targetDispatched=${edgeMeta?.targetDispatched}, source=${edgeMeta?.responseSource ?: "unknown"}, status=${bridgeResult?.first ?: 0}, retryAfter=${rawRetryAfter?.take(64) ?: "none"})")
             }
             callerDiagSink?.let { sink ->
+                sink.challengeHeader = edgeMeta?.challengeHeader == true
                 edgeMeta?.cfRay?.takeIf { it.isNotBlank() }?.let { sink.cfRay = it }
                 edgeMeta?.server?.takeIf { it.isNotBlank() }?.let { sink.server = it }
                 edgeMeta?.csrfSource?.takeIf { it.isNotBlank() }?.let { sink.csrfMode = it }

@@ -184,6 +184,91 @@ describe("Pending review lifecycle, approval notifications, and tag query parity
     expect(requestedUrls[1]).not.toContain("selected_tag_ids%5B%5D=");
   });
 
+  it("keeps challenged attachments in the composer for explicit retry after verification", async () => {
+    let attempts = 0;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd !== "site_upload") return jsonResponse({});
+      if (++attempts === 1) return { ...jsonResponse({}, 403), isChallenge: true };
+      return jsonResponse({ short_url: "upload://fixture.png", original_filename: "fixture.png", width: 10, height: 12 });
+    });
+    const onVerify = vi.fn();
+    const published = vi.fn();
+    const render = (verifiedAt: number | null) => React.createElement(ComposerModal, {
+      request: {action: "REPLY", topicId: 12}, categories: [], onTopicEdited: vi.fn(), onPublished: published,
+      onClose: vi.fn(), onTriggerVerify: onVerify, lastVerifiedAtMs: verifiedAt,
+    });
+    const el = mount(render(null));
+    const button = (text: string) => Array.from(el.querySelectorAll("button")).find(b => b.textContent === text);
+    const input = el.querySelector<HTMLInputElement>('input[type="file"]')!;
+    const file = new File(["test"], "fixture.png", {type: "image/png"});
+    Object.defineProperty(file, "arrayBuffer", {value: async () => new Uint8Array([1, 2, 3]).buffer});
+    Object.defineProperty(input, "files", {value: [file]});
+    await act(async () => { input.dispatchEvent(new Event("change", {bubbles:true})); });
+    expect(attempts).toBe(1);
+    expect(button("去验证")).toBeDefined();
+    await act(async () => { button("去验证")!.click(); });
+    expect(onVerify).toHaveBeenCalledOnce();
+    expect(button("继续上传")).toBeUndefined();
+    await act(async () => { root!.render(render(100)); });
+    expect(attempts).toBe(1);
+    await act(async () => { button("继续上传")!.click(); });
+    expect(attempts).toBe(2);
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "site_upload").map(([,args]) => args.dataBase64)).toEqual(["AQID", "AQID"]);
+    expect(el.querySelector("textarea")?.value).toContain("upload://fixture.png");
+    expect(button("继续上传")).toBeUndefined();
+    expect(published).not.toHaveBeenCalled();
+  });
+
+  it.each(["a.png", "b.png"])("pauses the upload batch at %s and retains pending files on close", async (blockedFile) => {
+    const sent: string[] = [];
+    let verified = false;
+    const onClose = vi.fn();
+    invokeMock.mockImplementation(async (cmd, args) => {
+      if (cmd !== "site_upload") return jsonResponse({});
+      sent.push(args.filename);
+      if (args.filename === blockedFile && !verified) {
+        return { ...jsonResponse({}, 429), isChallenge: true, body: "<html></html>" };
+      }
+      return jsonResponse({ short_url: "upload://" + args.filename, original_filename: args.filename });
+    });
+    const render = () => React.createElement(ComposerModal, {
+      request:{action:"REPLY",topicId:42}, categories:[], onPublished:vi.fn(), onTopicEdited:vi.fn(),
+      onClose, onTriggerVerify:vi.fn(), lastVerifiedAtMs:verified ? 1 : null,
+    });
+    const el = mount(render());
+    const names = ["a.png", "b.png", "c.png"];
+    const blockedIndex = names.indexOf(blockedFile);
+    const pendingLabel = `${names.length - blockedIndex} 个附件待上传`;
+    const files = names.map(name => {
+      const file = new File(["1"],name,{type:"image/png"});
+      Object.defineProperty(file,"arrayBuffer",{value:async()=>new Uint8Array([1]).buffer});
+      return file;
+    });
+    const picker = el.querySelector<HTMLInputElement>('input[type="file"]')!;
+    Object.defineProperty(picker,"files",{value:files});
+    await act(async () => { picker.dispatchEvent(new Event("change",{bubbles:true})); });
+    expect(sent).toEqual(names.slice(0, blockedIndex + 1));
+    const raw = el.querySelector("textarea")!.value.trim();
+    if (blockedIndex === 0) expect(raw).toBe("");
+    else expect(raw).toContain("upload://a.png");
+    expect(raw).not.toContain("uploading-");
+    expect(el.textContent).toContain(pendingLabel);
+    await act(async () => el.querySelector<HTMLButtonElement>('button[title="关闭"]')!.click());
+    expect(onClose).not.toHaveBeenCalled();
+    const button = (text:string) => Array.from(document.querySelectorAll("button")).find(b=>b.textContent===text)!;
+    await act(async () => button("继续编辑").click());
+    expect(el.textContent).toContain(pendingLabel);
+    verified = true;
+    await act(async () => { root!.render(render()); });
+    await act(async () => {
+      const resume = button("继续上传");
+      resume.click();
+      resume.click();
+    });
+    expect(sent).toEqual([...names.slice(0, blockedIndex + 1), ...names.slice(blockedIndex)]);
+    expect(el.textContent).not.toContain("个附件待上传");
+  });
+
   it("clears both local and cloud drafts when a new topic enters pending review (enqueued)", async () => {
     const deletedLocalKeys: string[] = [];
     const deletedCloudUrls: string[] = [];

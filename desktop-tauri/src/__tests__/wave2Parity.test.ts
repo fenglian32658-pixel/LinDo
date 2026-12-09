@@ -1271,6 +1271,43 @@ describe("P1-10: Search 1-char CJK, hot keywords, retryable pagination & Home ca
 });
 
 describe("P1-11: Reader archived reply lock & non-contiguous middle-gap floor loader", () => {
+  it("loads one earlier batch on upward input and waits for an explicit retry after failure", async () => {
+    const summary = makeTopicSummary(900);
+    const detail: TopicDetailModel = {
+      ...summary, opUsername: "local", hasSummary: false, notificationLevel: 1, streamIds: [10, 11, 12],
+      posts: [makePost(12, 3)],
+    };
+    let reads = 0;
+    invokeMock.mockImplementation(async (cmd, args) => {
+      if (cmd === "site_request" && String(args?.url).includes("/t/900/posts.json")) {
+        reads++;
+        return reads === 1 ? jsonResponse({ errors: ["读取失败"] }, 503)
+          : jsonResponse({ post_stream: { posts: [{ id: 11, post_number: 2, username: "local", cooked: "old" }] } });
+      }
+      return jsonResponse({});
+    });
+    const append = vi.fn();
+    const el = mountElement(React.createElement(TopicReaderPane, {
+      summary, detail, isLoading: false, errorMessage: null, targetFloor: null, targetJumpNonce: 0,
+      onlyOpFilter: false, isAuthorized: true, currentUser: CURRENT_USER, showBackButton: false,
+      onBack: vi.fn(), onRefresh: vi.fn(), onToggleOnlyOp: vi.fn(), onAppendPosts: append,
+      onOpenComposer: vi.fn(), onInspectUser: vi.fn(), onOpenImageLightbox: vi.fn(),
+      onNavigateTopicLink: vi.fn(), onRequestGuestLogin: vi.fn(), onTriggerVerify: vi.fn(), onFloorSeen: vi.fn(),
+    }));
+    const reader = el.querySelector<HTMLElement>(".lindo-reader-scroll")!;
+    Object.defineProperty(reader, "clientHeight", { value: 600 });
+    const wheel = (deltaY: number) => reader.dispatchEvent(new WheelEvent("wheel", { deltaY }));
+    act(() => { wheel(40); });
+    expect(reads).toBe(0);
+    await act(async () => { wheel(-40); wheel(-50); });
+    expect(reads).toBe(1);
+    await act(async () => { wheel(-30); });
+    expect(reads).toBe(1);
+    await act(async () => findButtonByText(el, "点击重试")!.click());
+    expect(reads).toBe(2);
+    expect(append).toHaveBeenCalledWith([expect.objectContaining({id: 11})], "before");
+  });
+
   it("locks archived topic reply for regular users, unlocks for staff, and loads a visible middle gap without a click", async () => {
     expect(middleGapsByNextPost([10, 11, 12, 13, 14], [makePost(10, 1), makePost(14, 5)], new Set([12])).get(14)).toEqual([11, 13]);
     expect(middleGapsByNextPost([10, 11, 12], [makePost(10, 1), makePost(11, 2)], new Set()).size).toBe(0);

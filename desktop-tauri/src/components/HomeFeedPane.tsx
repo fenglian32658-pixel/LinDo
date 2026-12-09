@@ -900,7 +900,7 @@ export const HomeFeedPane: React.FC<HomeFeedPaneProps> = ({
             scrollRef.current?.scrollTo({ top: 0, behavior: "smooth" });
             onApplyPendingNew();
           }}
-          className="lindo-glass-pill lindo-updates-pill pointer-events-auto mx-auto mt-1.5 mb-2 inline-flex h-[30px] items-center gap-1.5 px-3.5 text-xs font-medium tabular-nums"
+          className="lindo-glass-pill lindo-updates-pill pointer-events-auto absolute top-full left-1/2 mt-1.5 inline-flex h-[30px] -translate-x-1/2 items-center gap-1.5 whitespace-nowrap px-3.5 text-xs font-medium tabular-nums"
         >
           <SmoothRefreshIcon spinning={false} size={13} />
           <span>{formatPendingNewCount(pendingNewCount)} 条新动态</span>

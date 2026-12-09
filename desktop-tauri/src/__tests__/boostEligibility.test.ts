@@ -10,6 +10,7 @@ import {
   fetchSiteCustomEmojis,
   togglePostReaction,
   parsePostModel,
+  SiteError,
 } from "../lib/api";
 
 const sendPostBoostMock = vi.fn();
@@ -250,7 +251,7 @@ describe("Boost eligibility & max-limit hiding", () => {
     });
   });
 
-  function mountPane(detail: TopicDetailModel) {
+  function mountPane(detail: TopicDetailModel, onRequestGuestLogin = vi.fn()) {
     let currentDetail = detail;
     const root = createRoot(container);
 
@@ -285,7 +286,7 @@ describe("Boost eligibility & max-limit hiding", () => {
           onInspectUser: vi.fn(),
           onOpenImageLightbox: vi.fn(),
           onNavigateTopicLink: vi.fn(),
-          onRequestGuestLogin: vi.fn(),
+          onRequestGuestLogin,
           onTriggerVerify: vi.fn(),
           showBackButton: false,
           onBack: vi.fn(),
@@ -297,6 +298,25 @@ describe("Boost eligibility & max-limit hiding", () => {
     act(() => renderPane(currentDetail));
     return { root, renderPane };
   }
+
+  it("keeps the unsent boost after one not_logged_in response and leaves expiry to the session check", async () => {
+    const login = vi.fn();
+    const { root } = mountPane(makeDetail([makePost({ id: 1, canBoost: true })]), login);
+    try {
+      act(() => container.querySelector<HTMLButtonElement>('button[title="发短评"]')!.click());
+      const input = container.querySelector<HTMLInputElement>('input[placeholder="说点什么…"]')!;
+      act(() => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "保留短评");
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      sendPostBoostMock.mockRejectedValueOnce(new SiteError("not_logged_in", { status: 403, isAuthRequired: true }));
+      await act(async () => container.querySelector<HTMLButtonElement>('button[title="发送短评"]')!.click());
+      expect(login).not.toHaveBeenCalled();
+      expect(sendPostBoostMock).toHaveBeenCalledTimes(1);
+      expect(input.isConnected && input.value).toBe("保留短评");
+      expect(container.textContent).toContain("短评未发送");
+    } finally { act(() => root.unmount()); }
+  });
 
   it("browses site packs beyond the initial page and uses the selected shortcode for the correct action", async () => {
     const entry = (name: string, group: string) => ({ name, group, url: `/uploads/${name}.png` });

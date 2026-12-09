@@ -1,7 +1,12 @@
 package do_.linux.lindo
 
 import do_.linux.lindo.core.connect.ScreenTrackEngine
+import do_.linux.lindo.core.copy.LinDoNetworkCopy
 import do_.linux.lindo.core.diagnostics.LinDoDiagnosticLogger
+import do_.linux.lindo.core.network.ApiFailureKind
+import do_.linux.lindo.core.network.ApiReadException
+import do_.linux.lindo.core.network.checkedApiBody
+import do_.linux.lindo.core.network.tagWebViewChallengeBody
 import do_.linux.lindo.core.network.CF_MITIGATED_CHALLENGE_PREFIX
 import do_.linux.lindo.core.network.CfClearanceAuthority
 import do_.linux.lindo.core.network.CookieSentinel
@@ -22,6 +27,7 @@ import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
@@ -201,7 +207,34 @@ class EchRoutingAndVerifyFixTest {
     fun escalatedChallenge429MarkerIsRecognizedAsCloudflareChallenge() {
         val prefixed = "${CF_MITIGATED_CHALLENGE_PREFIX}<html><head><title>Just a moment...</title></head></html>"
         assertTrue(looksLikeCloudflareChallenge(prefixed))
-        assertTrue(looksLikeCloudflareChallenge("<html><head><title>Something went wrong</title></head></html>"))
+    }
+
+    @Test
+    fun gatewayErrorWithoutAChallengeHeaderRemainsAServerFailure() = runTest {
+        val gatewayError = "<html><head><title>Something went wrong</title></head><body id='cf-error-details'>Bad gateway</body></html>"
+        assertFalse(looksLikeCloudflareChallenge(gatewayError))
+        val error = assertFailsWith<ApiReadException> {
+            checkedApiBody(502 to tagWebViewChallengeBody(502, gatewayError, ""))
+        }
+        assertEquals(ApiFailureKind.Server, error.kind)
+        val explicitChallenge = tagWebViewChallengeBody(502, gatewayError, "challenge")
+        assertEquals(ApiFailureKind.Verification, assertFailsWith<ApiReadException> {
+            checkedApiBody(502 to explicitChallenge)
+        }.kind)
+
+        val ticket = "fixture-healthy-ticket"
+        CookieSentinel.syncFromAuthoritativeBrowserCookieString("cf_clearance=$ticket", verified = true)
+        var fetchedFloor = false
+        UserApiKeyAuthManager.requireBrowserTransportOnly = true
+        UserApiKeyAuthManager.webViewHttpExecutor = { url, _, _, _ ->
+            if ("/t/3328943/38.json" in url) fetchedFloor = true
+            502 to gatewayError
+        }
+        val detail = LinuxDoRepository.fetchTopicDetail(3328943, targetPostNumber = 38, trackVisit = false)
+        assertTrue(fetchedFloor)
+        assertEquals(LinDoNetworkCopy.SERVER_UNAVAILABLE_SHORT.text, detail.loadError)
+        assertTrue(CfClearanceAuthority.hasHealthyIncumbent())
+        assertFalse(CfClearanceAuthority.isChallenged(ticket))
     }
 
     @Test
