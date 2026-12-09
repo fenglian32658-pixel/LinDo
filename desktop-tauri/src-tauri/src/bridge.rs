@@ -3560,11 +3560,15 @@ impl BridgeEngine {
         let browser_token = Self::browser_session_token().await?;
         let confirm = include_str!("confirm-session-expiry.js");
         let script = format!("({confirm})({FORUM_DOCUMENT}, {visible_page})");
-        if native_call("evaluate", json!({"isolated":true, "script":script}), 20).await.ok() != Some(json!(true)) {
-            emit_diag(app, "INFO", "AUTH", "SessionCheck", "会话和论坛页面未共同确认游客身份，保留当前账号",
-                Some(if visible_page { "source=site_window" } else { "source=background" }));
-            return None;
-        }
+        let evidence = native_call("evaluate", json!({"isolated":true, "script":script}), 20).await.unwrap_or(Value::Null);
+        let source = if visible_page { "site_window" } else { "background" };
+        let status = evidence["status"].as_u64().map(|code| code.to_string()).unwrap_or_else(|| "unknown".into());
+        let session_guest = evidence["sessionGuest"].as_bool() == Some(true);
+        let page_guest = evidence["pageGuest"].as_bool();
+        let page = match page_guest { Some(true) => "guest", Some(false) => "unconfirmed", None => "unchecked" };
+        emit_diag(app, "INFO", "AUTH", "SessionCheck", "核对站点登录状态",
+            Some(&format!("source={source} status={status} sessionGuest={session_guest} page={page}")));
+        if !session_guest || page_guest != Some(true) { return None; }
         Some(ConfirmedGuestSession { generation, navigation, identity, browser_token })
     }
 
@@ -4516,7 +4520,14 @@ impl BridgeEngine {
                     Some("error" | "denied") => return Err("站点未能确认当前登录账号，请稍后重试".into()),
                     _ => continue,
                 }
+                let _ = native_call("hide", json!({}), 5).await;
             } else {
+                let connection_result = Self::verification_result_with_status(&page, &status, closed);
+                if connection_result == Some(true) {
+                    // The manual interaction is finished. A separate account check can take seconds.
+                    native_call("hide", json!({}), 5).await?;
+                    emit_diag(app, "INFO", "AUTH", "SiteWindow", "已进入论坛页面并收起安全确认窗口", None);
+                }
                 if !guest_checked && page["guest"] == true {
                     guest_checked = true;
                     let generation = self.session_generation.load(Ordering::Acquire);
@@ -4559,15 +4570,12 @@ impl BridgeEngine {
                 }
                 // Even after a close, inspect the current document once. A forum page may
                 // already be ready on the first poll, without an intermediate challenge.
-                match Self::verification_result_with_status(&page, &status, closed) {
+                match connection_result {
                     Some(true) => (),
                     Some(false) => return Ok(SiteWindowResult::Closed),
                     None => continue,
                 }
             }
-            // Hide popup FIRST while `verify_lock`, `nav_lock.write()`, and `VerifyingFlagGuard`
-            // remain held so visual close is instant while cookies & page state finalize safely.
-            let _ = native_call("hide", json!({}), 5).await;
             let window_id = uuid::Uuid::new_v4().to_string();
             let csrf_owner = self.current_csrf_owner();
             let finalize_js = Self::build_post_verify_finalize_script(&window_id, &csrf_owner, true);
@@ -6345,7 +6353,7 @@ mod tests {
         ));
         assert!(DESKTOP_HTTP_BRIDGE_TEMPLATE_JS.contains("isAuthOnlyReadUrl"));
         let confirm_js = include_str!("confirm-session-expiry.js");
-        assert!(confirm_js.contains("invalid_access"));
+        assert!(confirm_js.contains("not_logged_in"));
         assert!(confirm_js.contains("rawText === ''"));
     }
 

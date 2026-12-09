@@ -26,8 +26,12 @@
             const value = typeof data.currentUser === 'string' ? JSON.parse(data.currentUser) : data.currentUser;
             if (value && Number(value.id) > 0 && typeof value.username === 'string' &&
                 value.username.trim() && value.username !== 'linuxdo_user') user = value;
-            guest = value == null && Object.keys(data).length > 0 && Boolean(
-                data.site || data.siteSettings || doc.querySelector('html.anon, meta[name="discourse_current_homepage"]') || csrf);
+            // Site settings, CSRF and homepage metadata are present on signed-in pages too.
+            const settled = doc !== document || doc.readyState !== 'loading';
+            const anonymous = value === null || (value === undefined &&
+                Boolean(doc.querySelector('html.anon, body > form#hidden-login-form')));
+            guest = settled && anonymous &&
+                !doc.querySelector('.d-header #current-user, .d-header #toggle-current-user, .d-header .header-dropdown-toggle.current-user');
         } catch (_) { /* An incomplete preload is inconclusive. */ }
     }
     return {forum, csrf, current_user:user, guest};

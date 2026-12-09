@@ -11,8 +11,16 @@ const response = (status, type, body, blocked = false) => ({
   json: async () => JSON.parse(body), text: async () => body
 });
 const missing = response(404, 'application/json', '{"errors":["missing"]}');
-const page = (data, blocker = false) => ({
-  querySelector: s => s.startsWith('#challenge') && blocker ? {} : null,
+const empty404 = response(404, 'text/plain; charset=utf-8', '');
+const currentUser = {id:7, username:'reader'};
+const page = (data, {blocked = false, guestForm = false, headerUser = false, loading = false} = {}) => ({
+  readyState: loading ? 'loading' : 'complete',
+  querySelector: selector => {
+    if (selector.startsWith('#challenge') && blocked) return {};
+    if (selector.includes('#hidden-login-form') && guestForm) return {};
+    if (selector.includes('#current-user') && headerUser) return {};
+    return null;
+  },
   getElementById: () => data && ({textContent: JSON.stringify(data)})
 });
 
@@ -23,20 +31,22 @@ async function check(me, forum, home = response(200, 'text/html', 'fixture'), vi
     fetch:async path => { calls.push(path); return calls.length === 1 ? me : home; },
     DOMParser: class {parseFromString() { return forum; }}
   };
-  return {expired:await vm.runInNewContext('('+probe+')('+inspector+',visiblePage)',ctx), calls};
+  const evidence = await vm.runInNewContext('('+probe+')('+inspector+',visiblePage)',ctx);
+  return {expired:evidence.sessionGuest === true && evidence.pageGuest === true, calls};
 }
 
 test('two independent guest observations are required to expire the session', async () => {
-  for (const me of [missing, response(200,'application/json','{"current_user":null}')]) {
-    assert.deepEqual(await check(me,page({site:{}})), {expired:true,calls:['/session/current.json','/']});
+  for (const me of [empty404, response(403,'application/json','{"error_type":"not_logged_in"}'), response(200,'application/json','{"current_user":null}')]) {
+    assert.deepEqual(await check(me,page({site:{}}, {guestForm:true})), {expired:true,calls:['/session/current.json','/']});
   }
-  for (const doc of [page({currentUser:{id:7,username:'reader'},site:{}}),page({site:{}},true),page(),page({})]) {
-    assert.equal((await check(missing,doc)).expired,false);
+  for (const doc of [page({currentUser:{id:7,username:'reader'},site:{}}),page({site:{}},{blocked:true}),page(),page({})]) {
+    assert.equal((await check(empty404,doc)).expired,false);
   }
-  assert.equal((await check(missing, page({site:{}}),response(403,'text/html','blocked',true))).expired,false);
+  assert.equal((await check(empty404, page({currentUser:null}),response(403,'text/html','blocked',true))).expired,false);
 });
 test('ambiguous or blocked session responses retain the account without a second request', async () => {
-  for (const me of [response(200,'application/json','{}'),response(200,'application/json','{broken'),
+  for (const me of [missing, response(401,'application/json','{}'),
+    response(403,'application/json','{"error_type":"invalid_access"}'), response(200,'application/json','{}'),response(200,'application/json','{broken'),
     response(200,'application/json','{"current_user":{"id":7}}'),response(404,'text/html','not found'),
     response(403,'application/json','{}',true),response(429,'application/json','{}'),response(500,'application/json','{}')]) {
     assert.deepEqual(await check(me,page({site:{}})),{expired:false,calls:['/session/current.json']});
@@ -44,12 +54,11 @@ test('ambiguous or blocked session responses retain the account without a second
 });
 
 test('a visible guest topic and an empty session 404 confirm expiry without fetching the homepage', async () => {
-  const guest = page({siteSettings:{}});
-  const empty404 = response(404, 'text/plain; charset=utf-8', '');
+  const guest = page({siteSettings:{}}, {guestForm:true});
   assert.deepEqual(await check(empty404, guest, undefined, true), {
     expired:true, calls:['/session/current.json']
   });
-  for (const doc of [page({currentUser:{id:7, username:'reader'},site:{}}),page({site:{}},true),page(),page({})]) {
+  for (const doc of [page({currentUser:{id:7, username:'reader'},site:{}}),page({site:{}},{blocked:true}),page(),page({})]) {
     assert.equal((await check(empty404, doc, undefined, true)).expired, false);
   }
   for (const me of [response(429,'text/html','Just a moment...',true), response(404,'text/html',''),
@@ -65,12 +74,39 @@ test('the desktop window reports explicit guest evidence independently from the 
     '(' + windowProbe + ')(document, ' + (authorized ? inspector : 'null') + ')',
     {location:{origin:'https://linux.do'}, document:doc}
   );
-  const guest = page({siteSettings:{}});
+  const guest = page({siteSettings:{}}, {guestForm:true});
   assert.equal(inspect(guest, true).guest, true);
   assert.equal(inspect(guest, false).guest, false);
+  const recovered = inspect(page({site:{}, siteSettings:{}}, {headerUser:true}), true);
+  assert.equal(recovered.forum, true);
+  assert.equal(recovered.guest, false);
   assert.equal(inspect(page({site:{},currentUser:{id:3,username:'reader'}}), true).guest, false);
   assert.equal(inspect(page(), true).guest, false);
-  const challenge = inspect(page({site:{}}, true), true);
+  const challenge = inspect(page({site:{}}, {blocked:true}), true);
   assert.equal(challenge.challenge, true);
   assert.notEqual(challenge.guest, true);
+});
+
+test('a forum homepage following manual verification is not evidence of session expiry', async () => {
+  for (const doc of [
+    page({site:{}, siteSettings:{}}),
+    page({site:{}}, {headerUser:true}),
+    page({currentUser:null, site:{}}, {headerUser:true, guestForm:true}),
+    page({site:{}}, {guestForm:true, loading:true}),
+    page({currentUser, site:{}}),
+  ]) {
+    assert.equal((await check(empty404, doc, undefined, true)).expired, false);
+  }
+  for (const value of [null, 'null']) {
+    assert.equal((await check(empty404, page({currentUser:value}), undefined, true)).expired, true);
+  }
+});
+
+test('an account appearing while the session request is pending wins over its guest response', async () => {
+  const doc = page({currentUser:null});
+  const me = {...empty404, text:async () => {
+    Object.assign(doc, page({currentUser:null, site:{}}, {headerUser:true}));
+    return '';
+  }};
+  assert.equal((await check(me, doc, undefined, true)).expired, false);
 });
