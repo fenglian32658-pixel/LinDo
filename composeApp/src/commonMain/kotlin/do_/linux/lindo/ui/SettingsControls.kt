@@ -201,21 +201,24 @@ internal fun SettingsFontPreview(scale: Float, tint: Color) {
 
 
 @Composable
-internal fun SettingsToggleRow(icon: ImageVector, title: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+internal fun SettingsToggleRow(icon: ImageVector?, title: String, checked: Boolean, onChange: (Boolean) -> Unit) {
     val palette = LocalPalette.current
+    val inset = if (icon == null) 0.dp else LinDoTokens.PageHorizontalPadding
     Row(Modifier.fillMaxWidth().heightIn(min = LinDoTokens.SettingRowHeight)
         .pointerHoverIcon(PointerIcon.Hand)
         .rowToggleable(value = checked, onValueChange = onChange)
-        .padding(horizontal = LinDoTokens.PageHorizontalPadding),
+        .padding(horizontal = inset),
         verticalAlignment = Alignment.CenterVertically) {
-        Icon(icon, null, Modifier.size(20.dp), tint = palette.inkSecondary)
-        Spacer(Modifier.width(14.dp))
+        if (icon != null) {
+            Icon(icon, null, Modifier.size(20.dp), tint = palette.inkSecondary)
+            Spacer(Modifier.width(14.dp))
+        }
         Text(title, Modifier.weight(1f), fontSize = 15.sp, color = palette.inkPrimary)
         Spacer(Modifier.width(12.dp))
         Switch(checked = checked, onCheckedChange = null,
             colors = SwitchDefaults.colors(checkedThumbColor = palette.onAccent, checkedTrackColor = palette.brandGold))
     }
-    HorizontalDivider(Modifier.padding(start = 50.dp, end = LinDoTokens.PageHorizontalPadding),
+    HorizontalDivider(Modifier.padding(start = if (icon == null) 0.dp else 50.dp, end = inset),
         thickness = 0.5.dp, color = palette.hairline)
 }
 

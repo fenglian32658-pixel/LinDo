@@ -1742,22 +1742,30 @@ html:not(.dark) .lindo-diff-body del {
   left: 0;
 }
 
-/* Fixed slots keep the item under the pointer while its neighbours slide into place. */
-.lindo-custom-options, .lindo-custom-nav {
-  border: 1px solid var(--hairline); border-radius: 14px;
-  background: color-mix(in srgb, var(--subtle-surface) 65%, var(--canvas));
+.lindo-custom-settings {
+  /* Match the label and control columns of the surrounding settings rows. */
+  margin-inline-start: calc(19px + .875rem);
 }
-.lindo-custom-options { overflow: hidden; }
-.lindo-custom-nav { margin-top: 8px; }
-.lindo-custom-disclosure {
-  width: 100%; min-height: 46px; padding: 0 1.25rem;
-  display: flex; gap: .875rem; align-items: center; text-align: start;
-  border-radius: inherit; font-size: 14.5px; color: var(--ink-primary);
+.lindo-custom-row {
+  display: flex; align-items: center; justify-content: space-between; gap: .75rem;
+  width: 100%; min-height: 46px; text-align: start; font-size: 14.5px;
+  color: var(--ink-primary);
 }
-.lindo-custom-disclosure:hover { background: var(--hover-overlay); }
-.lindo-custom-disclosure svg, .lindo-custom-action { color: var(--ink-secondary); }
-.lindo-custom-action { margin-inline-start: auto; font-size: 12px; }
-.lindo-custom-nav .lindo-sort-list { margin: 0 .6rem .5rem; border-top: 1px solid var(--hairline); }
+.lindo-custom-row[role="switch"]:hover > span:last-child { box-shadow: 0 0 0 3px var(--hover-overlay); }
+.lindo-custom-disclosure:hover .lindo-custom-order-preview { color: var(--ink-primary); }
+.lindo-custom-row:focus-visible, .lindo-sort-row:focus-visible {
+  outline: 2px solid var(--brand-gold); outline-offset: 2px; border-radius: 4px;
+}
+.lindo-custom-disclosure { justify-content: start; }
+.lindo-custom-disclosure > svg { flex: none; color: var(--ink-tertiary); }
+.lindo-custom-disclosure > span:first-child { flex: none; }
+.lindo-custom-order-preview {
+  margin-inline-start: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--ink-tertiary); font-size: 13px;
+}
+.lindo-custom-nav .lindo-sort-list {
+  margin: 0; border-radius: 10px; background: var(--subtle-surface);
+}
 
 .lindo-reader-empty {
   flex: 1; min-height: 0; position: relative; isolation: isolate; overflow: hidden;
@@ -1791,6 +1799,7 @@ html:not(.dark) .lindo-diff-body del {
 .lindo-reader-still-life p { color: var(--ink-secondary); font-size: 1rem; font-weight: 500; line-height: 1.55; }
 @media (max-height: 360px) { .lindo-reader-pages { height: 94px; zoom: .8; } }
 
+/* Fixed slots keep the item under the pointer while its neighbours slide into place. */
 .lindo-sort-list { --sort-row: 2.5rem; position: relative; }
 .lindo-sort-list > li {
   position: absolute; inset: 0 0 auto; height: var(--sort-row);
@@ -1798,13 +1807,18 @@ html:not(.dark) .lindo-diff-body del {
 }
 .lindo-sort-list > li[data-dragging="true"] { z-index: 1; transition: none; }
 .lindo-sort-row {
-  display: flex; align-items: center; justify-content: space-between; width: 100%; height: 100%;
-  padding: 0 .65rem; border: 1px solid transparent; border-radius: 10px; text-align: start;
+  display: flex; align-items: center; gap: .65rem; width: 100%; height: 100%;
+  padding: 0 .9rem; border: 1px solid transparent; border-radius: 10px; text-align: start;
   font-size: .875rem; touch-action: none; user-select: none; cursor: grab;
   transition: box-shadow 150ms, background-color 150ms, scale 150ms;
 }
 .lindo-sort-row:hover { background-color: var(--hover-overlay); }
-.lindo-sort-grip { font-size: 1.25rem; color: var(--ink-secondary); }
+.lindo-sort-row > svg { color: var(--ink-secondary); flex: none; }
+.lindo-sort-grip {
+  margin-inline-start: auto; width: 10px; height: 15px; color: var(--ink-secondary);
+  background: radial-gradient(circle, currentColor 1.3px, transparent 1.5px) 0 0 / 5px 5px;
+}
+@media (pointer: coarse) { .lindo-sort-list { --sort-row: max(44px, 2.5rem); } }
 [data-dragging="true"] > .lindo-sort-row {
   cursor: grabbing; scale: 1.006 1.025; background: var(--card-surface);
   border-color: color-mix(in srgb, var(--brand-gold) 54%, var(--hairline));

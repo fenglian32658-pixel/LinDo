@@ -3,6 +3,7 @@ package do_.linux.lindo.ui
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.border
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -19,16 +20,20 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -78,31 +83,32 @@ internal object CommunityCustomization {
 internal fun CustomizationSetting() {
     val prefs = CommunityCustomization.preferences
     val palette = LocalPalette.current
-    val shape = RoundedCornerShape(14.dp)
-    val group = Modifier.fillMaxWidth().clip(shape).background(palette.subtleSurface).border(1.dp, palette.hairline, shape)
     ExpandableSetting(LinDoIcons.Sliders, "佬友定制", "", fullWidth = true) {
-        Column(group) {
-            SettingsToggleRow(LinDoIcons.Home, "显示首页标语", prefs.showHomeMotto) {
+        Column(Modifier.fillMaxWidth().padding(start = 34.dp)) {
+            SettingsToggleRow(null, "显示首页标语", prefs.showHomeMotto) {
                 CommunityCustomization.update(prefs.copy(showHomeMotto = it))
             }
-            SettingsToggleRow(LinDoIcons.BookOpen, "自动打开首页第一帖", prefs.autoOpenFirstTopic) {
+            SettingsToggleRow(null, "自动打开首页第一帖", prefs.autoOpenFirstTopic) {
                 CommunityCustomization.update(prefs.copy(autoOpenFirstTopic = it))
             }
-            SettingsToggleRow(LinDoIcons.Layers, "保留多个打开的帖子", prefs.keepOpenTopics) {
+            SettingsToggleRow(null, "保留多个打开的帖子", prefs.keepOpenTopics) {
                 CommunityCustomization.update(prefs.copy(keepOpenTopics = it))
             }
-        }
-        Spacer(Modifier.height(8.dp))
-        var editingOrder by remember { mutableStateOf(false) }
-        Column(group) {
-            Row(Modifier.fillMaxWidth().clickable { editingOrder = !editingOrder }
-                .heightIn(min = 48.dp).padding(horizontal = LinDoTokens.PageHorizontalPadding),
-                verticalAlignment = Alignment.CenterVertically) {
-                Icon(LinDoIcons.ListBullet, null, Modifier.size(20.dp), tint = palette.inkSecondary)
-                Spacer(Modifier.width(14.dp))
-                Text("导航顺序", Modifier.weight(1f), fontSize = 15.sp, color = palette.inkPrimary)
-                Text(if (editingOrder) "收起" else "调整", fontSize = 12.sp, color = palette.inkSecondary)
-                Spacer(Modifier.width(8.dp))
+            var editingOrder by remember { mutableStateOf(false) }
+            Row(
+                Modifier.fillMaxWidth()
+                    .semantics { stateDescription = if (editingOrder) "已展开" else "已收起" }
+                    .clickable(role = Role.Button) { editingOrder = !editingOrder }
+                    .heightIn(min = 48.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("导航顺序", fontSize = 15.sp, color = palette.inkPrimary)
+                Text(
+                    if (editingOrder) "拖动排序" else prefs.navOrder.joinToString(" · ") { it.label },
+                    Modifier.weight(1f), fontSize = 13.sp, maxLines = 1, textAlign = TextAlign.End,
+                    overflow = TextOverflow.Ellipsis, color = palette.inkTertiary
+                )
                 Icon(if (editingOrder) LinDoIcons.ChevronUp else LinDoIcons.ChevronDown,
                     null, Modifier.size(14.dp), tint = palette.inkSecondary)
             }
@@ -121,7 +127,7 @@ private fun NavigationOrderEditor(prefs: CustomizationPreferences) {
         CommunityCustomization.update(prefs.copy(navOrder = next))
         return true
     }
-    val rowHeight = 44.dp
+    val rowHeight = 48.dp
     val heightPx = with(LocalDensity.current) { rowHeight.toPx() }
     val animations = LocalLinDoAnimations.current
     var held by remember(order) { mutableStateOf<NavigationItem?>(null) }
@@ -130,7 +136,7 @@ private fun NavigationOrderEditor(prefs: CustomizationPreferences) {
     val dest = (from + (dy / heightPx).roundToInt()).coerceIn(order.indices)
     val slots = if (from < 0) order else order.toMutableList().apply { add(dest, removeAt(from)) }
 
-    Box(Modifier.fillMaxWidth().padding(start = 10.dp, end = 10.dp, bottom = 8.dp).height(rowHeight * order.size)) {
+    Box(Modifier.fillMaxWidth().background(palette.subtleSurface, RoundedCornerShape(10.dp)).height(rowHeight * order.size)) {
         order.forEachIndexed { index, item -> key(item) {
             val dragging = held == item
             val target = if (dragging) index * heightPx + dy else slots.indexOf(item) * heightPx
@@ -152,9 +158,11 @@ private fun NavigationOrderEditor(prefs: CustomizationPreferences) {
                             if (index > 0) add(CustomAccessibilityAction("上移") { move(index, index - 1) })
                             if (index < order.lastIndex) add(CustomAccessibilityAction("下移") { move(index, index + 1) })
                         }
-                    }.padding(start = 8.dp),
+                    }.padding(start = 14.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                Icon(item.tab?.unselectedIcon ?: LinDoIcons.Plus, null, Modifier.size(16.dp), tint = palette.inkSecondary)
+                Spacer(Modifier.width(10.dp))
                 Text(item.label, Modifier.weight(1f), color = palette.inkPrimary, fontSize = 14.sp)
                 Box(Modifier.size(rowHeight).semantics { contentDescription = "拖动排序：" + item.label }.pointerInput(order) {
                     detectVerticalDragGestures(
@@ -170,7 +178,15 @@ private fun NavigationOrderEditor(prefs: CustomizationPreferences) {
                         change.consume()
                         dy = (dy + distance).coerceIn(-index * heightPx, (order.lastIndex - index) * heightPx)
                     }
-                }, contentAlignment = Alignment.Center) { Text("⠿", color = if (dragging) palette.brandGold else palette.inkSecondary) }
+                }, contentAlignment = Alignment.Center) {
+                    val gripColor = if (dragging) palette.brandGold else palette.inkSecondary
+                    Canvas(Modifier.size(10.dp, 15.dp)) {
+                        val step = 5.dp.toPx()
+                        for (x in 0..1) for (y in 0..2) {
+                            drawCircle(gripColor, 1.3.dp.toPx(), Offset((x + .5f) * step, (y + .5f) * step))
+                        }
+                    }
+                }
             }
         } }
     }

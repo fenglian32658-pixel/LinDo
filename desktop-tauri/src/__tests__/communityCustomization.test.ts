@@ -59,7 +59,10 @@ it("applies customization immediately, drops background tabs on disable, and rel
     await click(button("显示首页标语"));
     await click(button("保留多个打开的帖子"));
     expect(el.querySelector("[data-nav-item]")).toBeNull();
-    await click(button("导航顺序调整"));
+    const editOrder = el.querySelector<HTMLButtonElement>('button[aria-label="导航顺序"]')!;
+    expect(editOrder.getAttribute("aria-expanded")).toBe("false");
+    expect(editOrder.textContent).toContain("首页 · 发现 · 发布");
+    await click(editOrder);
     const publish = el.querySelector('[data-nav-item="PUBLISH"] button')!;
     const discover = el.querySelector('[data-nav-item="DISCOVER"]')!;
     const list = publish.closest("ul")!;
@@ -83,6 +86,8 @@ it("applies customization immediately, drops background tabs on disable, and rel
     await pointer("pointermove", list, 66);
     await pointer("pointerup", list, 66);
     expect(saved?.navOrder).toEqual(["HOME", "PUBLISH", "DISCOVER", "MESSAGES", "SEARCH", "PROFILE"]);
+    await click(editOrder);
+    expect(editOrder.textContent).toContain("首页 · 发布 · 发现");
     await click(button("首页"));
     expect(el.textContent).not.toContain("真诚 · 友善 · 团结 · 专业");
     expect(bar()?.textContent).toContain("话题甲");

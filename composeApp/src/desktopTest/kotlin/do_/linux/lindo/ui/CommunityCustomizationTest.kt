@@ -70,6 +70,8 @@ class CommunityCustomizationTest {
                 val expected = listOf(NavigationItem.HOME, NavigationItem.PUBLISH, NavigationItem.DISCOVER,
                     NavigationItem.MESSAGES, NavigationItem.PROFILE)
                 assertEquals(expected, writes.last().navOrder)
+                edt { onNodeWithText("导航顺序").performClick() }
+                onNodeWithText(expected.joinToString(" · ") { it.label }).assertExists()
                 val dock = hasAnyAncestor(hasTestTag("main_navigation_bar"))
                 edt {
                     val publish = onNode(hasText("发布") and dock)

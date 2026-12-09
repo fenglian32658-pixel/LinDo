@@ -1,6 +1,11 @@
-import { useState, type PointerEvent } from "react";
+import { useId, useState, type PointerEvent } from "react";
 import { LinDoIcons } from "./LinDoIcons";
 import { moveNavItem, navigationOrder, navLabels, type NavItem } from "../lib/customization";
+
+const navIcons = {
+  HOME: LinDoIcons.Home, DISCOVER: LinDoIcons.Compass, PUBLISH: LinDoIcons.Plus,
+  MESSAGES: LinDoIcons.Bell, SEARCH: LinDoIcons.Search, PROFILE: LinDoIcons.User,
+};
 
 interface SortDrag {
   from: number;
@@ -14,6 +19,7 @@ export function NavigationOrderSettings({ saved, onChange }: {
   saved?: string[];
   onChange: (order: NavItem[]) => void;
 }) {
+  const summaryId = useId();
   const [expanded, setExpanded] = useState(false);
   const [drag, setDrag] = useState<SortDrag | null>(null);
   const order = navigationOrder(saved);
@@ -27,10 +33,12 @@ export function NavigationOrderSettings({ saved, onChange }: {
   }
 
   return <div className="lindo-custom-nav">
-    <button type="button" className="lindo-custom-disclosure" aria-expanded={expanded}
+    <button type="button" className="lindo-custom-row lindo-custom-disclosure" aria-label="导航顺序" aria-describedby={summaryId} aria-expanded={expanded}
       onClick={() => { setDrag(null); setExpanded(!expanded); }}>
-      <LinDoIcons.ListBullet size={17} /><span>导航顺序</span>
-      <span className="lindo-custom-action">{expanded ? "收起" : "调整"}</span>
+      <span>导航顺序</span>
+      <span id={summaryId} className="lindo-custom-order-preview">
+        {expanded ? "拖动排序" : order.map(id => navLabels[id]).join(" · ")}
+      </span>
       {expanded ? <LinDoIcons.ChevronUp size={14} /> : <LinDoIcons.ChevronDown size={14} />}
     </button>
     {expanded && <ul aria-label="拖动调整导航顺序" className="lindo-sort-list" style={{ height: `calc(${order.length} * var(--sort-row))` }}
@@ -46,6 +54,7 @@ export function NavigationOrderSettings({ saved, onChange }: {
       onPointerCancel={e => { if (drag?.pointer === e.pointerId) setDrag(null); }}
       onLostPointerCapture={e => { if (drag?.pointer === e.pointerId) setDrag(null); }}>
       {order.map((id, index) => {
+        const Icon = navIcons[id];
         const held = drag?.from === index;
         const position = held ? slot : preview.indexOf(id);
         return <li key={id} data-nav-item={id} data-dragging={held}
@@ -65,7 +74,7 @@ export function NavigationOrderSettings({ saved, onChange }: {
               const to = index + (e.key === "ArrowDown" ? 1 : -1);
               if (to >= 0 && to < order.length) onChange(moveNavItem(order, index, to));
             }}>
-            {navLabels[id]}<span aria-hidden="true" className="lindo-sort-grip">⠿</span>
+            <Icon size={16} /><span>{navLabels[id]}</span><span aria-hidden="true" className="lindo-sort-grip" />
           </button>
         </li>;
       })}

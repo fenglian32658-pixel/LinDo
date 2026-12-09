@@ -4646,19 +4646,19 @@ export const ProfileSettingsView: React.FC<{
             <GroupHeader title="通用" />
             <ExpandableSetting icon={<LinDoIcons.Sliders size={19} />} title="佬友定制" value="" fullWidth
               expanded={expandedRow === "custom"} onToggle={() => setExpandedRow(expandedRow === "custom" ? null : "custom")}>
-              <div className="lindo-custom-options" role="group" aria-label="首页与阅读">
-                <ToggleSettingRow icon={<LinDoIcons.Home size={17} />} title="显示首页标语"
+              <div className="lindo-custom-settings" role="group" aria-label="佬友定制选项">
+                <ToggleSettingRow title="显示首页标语"
                   checked={preferences.showHomeMotto !== false}
                   onChange={(showHomeMotto) => onUpdatePreferences({ ...preferences, showHomeMotto })} />
-                <ToggleSettingRow icon={<LinDoIcons.BookOpen size={17} />} title="自动打开首页第一帖"
+                <ToggleSettingRow title="自动打开首页第一帖"
                   checked={preferences.autoOpenFirstTopic === true}
                   onChange={(autoOpenFirstTopic) => onUpdatePreferences({ ...preferences, autoOpenFirstTopic })} />
-                <ToggleSettingRow icon={<LinDoIcons.Layers size={17} />} title="保留多个打开的帖子" hideDivider
+                <ToggleSettingRow title="保留多个打开的帖子"
                   checked={Boolean(preferences.keepOpenTopics)}
                   onChange={(keepOpenTopics) => onUpdatePreferences({ ...preferences, keepOpenTopics })} />
+                <NavigationOrderSettings saved={preferences.navOrder}
+                  onChange={(navOrder) => onUpdatePreferences({ ...preferences, navOrder })} />
               </div>
-              <NavigationOrderSettings saved={preferences.navOrder}
-                onChange={(navOrder) => onUpdatePreferences({ ...preferences, navOrder })} />
             </ExpandableSetting>
             <ToggleSettingRow
               icon={<LinDoIcons.Sparkles size={19} />}
@@ -7607,7 +7607,7 @@ const SettingRow: React.FC<{
 );
 
 const ToggleSettingRow: React.FC<{
-  icon: React.ReactNode;
+  icon?: React.ReactNode;
   title: string;
   checked: boolean;
   hideDivider?: boolean;
@@ -7619,19 +7619,17 @@ const ToggleSettingRow: React.FC<{
       role="switch"
       aria-checked={checked}
       onClick={() => onChange(!checked)}
-      className="lindo-interactive flex h-[46px] w-full items-center justify-between px-5 text-left"
+      className={icon ? "lindo-interactive flex h-[46px] w-full items-center justify-between px-5 text-left" : "lindo-custom-row"}
     >
       <span
         className="flex items-center gap-3.5 text-[14.5px]"
         style={{ color: "var(--ink-primary)" }}
       >
-        <span className="inline-flex shrink-0" style={{ color: "var(--ink-secondary)" }}>
-          {icon}
-        </span>
+        {icon && <span className="inline-flex shrink-0" style={{ color: "var(--ink-secondary)" }}>{icon}</span>}
         <span>{title}</span>
       </span>
       <span
-        className="inline-flex h-6 w-11 items-center rounded-full p-0.5 transition-colors"
+        className="inline-flex h-6 w-11 shrink-0 items-center rounded-full p-0.5 transition-colors"
         style={{
           backgroundColor: checked ? "var(--brand-gold)" : "var(--tonal-pill)",
         }}
@@ -7644,7 +7642,7 @@ const ToggleSettingRow: React.FC<{
         />
       </span>
     </button>
-    {!hideDivider && <div className="ml-[52px] mr-5 h-[0.5px]" style={{ backgroundColor: "var(--hairline)" }} />}
+    {!hideDivider && <div className={icon ? "ml-[52px] mr-5 h-[0.5px]" : "h-[0.5px]"} style={{ backgroundColor: "var(--hairline)" }} />}
   </div>
 );
 

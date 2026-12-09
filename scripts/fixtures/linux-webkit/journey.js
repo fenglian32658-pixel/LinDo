@@ -43,8 +43,8 @@
       if (cmd === "bootstrap_state") return { platform: "linux", isAuthorized: true,
         state: { currentUser: { userId: 42, username: "reader" }, preferences } };
       if (cmd === "save_preferences") {
+        if (preferences.appearance !== args.preferences.appearance) themeSaves++;
         Object.assign(preferences, args.preferences);
-        themeSaves++;
       }
       if (cmd === "site_request") return { status: 200, body: JSON.stringify(response(new URL(args.url))) };
       return {};
@@ -106,8 +106,21 @@
     await until("reader interactive after switching", () => !document.documentElement.classList.contains("lindo-theme-switching") && childReply());
   }
 
-  async function checkSearch() {
+  async function checkCustomization() {
     button("我的", document.querySelector("aside")).click();
+    (await until("custom settings", () => button("佬友定制"))).click();
+    const edit = await until("navigation order", () => document.querySelector('button[aria-label="导航顺序"]'));
+    check(edit.textContent.includes("首页 · 发现 · 发布"), "missing navigation preview");
+    edit.click();
+    const publish = await until("publish sort row", () => document.querySelector('[data-nav-item="PUBLISH"] button'));
+    publish.focus();
+    publish.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true, cancelable: true }));
+    await until("saved navigation order", () => preferences.navOrder?.[1] === "PUBLISH");
+    edit.click();
+    await until("updated navigation preview", () => edit.textContent.includes("首页 · 发布 · 发现"));
+  }
+
+  async function checkSearch() {
     const openSearch = () => button("搜索", document.querySelector("aside")).click();
     openSearch();
     const dialog = await until("search dialog", () => document.querySelector('[role="dialog"][aria-label="全站搜索"]'));
@@ -143,6 +156,7 @@
     try {
       await until("Linux bootstrap", () => document.documentElement.dataset.platform === "linux");
       await checkThemeAndFonts();
+      await checkCustomization();
       await checkSearch();
       report({ ok: true, themeSaves, searchPages });
     } catch (error) {
