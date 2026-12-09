@@ -1,7 +1,10 @@
+import { MascotIllustration } from "./MascotIllustration";
+import { NavigationOrderSettings } from "./NavigationOrderSettings";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { isImeComposingEvent } from "../lib/imeGuard";
+import { readRecentSearches, saveRecentSearches, withRecentSearch } from "../lib/recentSearches";
 import { SearchResultLruCache, useImeSearchInput } from "../lib/imeSearch";
 import {
   LinDoCategoryBadge,
@@ -320,28 +323,6 @@ export const SmoothRefreshIcon: React.FC<{
   }
   return <LinDoIcons.Refresh size={px} className={`block shrink-0 ${className}`} />;
 };
-
-export const MascotExpression: React.FC<{
-  expression: "surprised" | "wink" | "sleepy" | "happy";
-  sizePx?: number;
-  className?: string;
-}> = ({ expression, sizePx = 52, className = "" }) => (
-  <span
-    className={`relative inline-block shrink-0 select-none pointer-events-none ${className}`}
-    style={{ width: sizePx, height: sizePx }}
-  >
-    <img
-      src="/brand/lindo-mark.svg"
-      alt=""
-      className="h-full w-full object-contain"
-    />
-    <img
-      src={`/brand/expressions/${expression}.svg`}
-      alt=""
-      className="absolute inset-0 h-full w-full object-contain"
-    />
-  </span>
-);
 
 export const StatusEmojiIcon: React.FC<{
   emoji?: string | null;
@@ -969,11 +950,7 @@ export const WelcomeLoginScreen: React.FC<{
 
       <div className="flex w-full max-w-[440px] flex-1 flex-col justify-between px-6 py-5">
         <div className="flex flex-1 flex-col items-center justify-center py-4 text-center">
-          <img
-            src="/brand/lingdu-welcome.svg"
-            alt="零度娘向你挥手"
-            className="h-36 w-36 object-contain"
-          />
+          <MascotIllustration pose="greeting" sizePx={144} alt="零度娘向你挥手" />
           <h1
             className="mt-4 text-[24px] font-semibold tracking-tight"
             style={{ color: "var(--ink-primary)" }}
@@ -1651,6 +1628,7 @@ export const MessagesView: React.FC<{
   onInspectUser?: (username: string) => void;
   onInspectBadge?: (badge: GrantedBadge) => void;
   onOpenAuth: () => void;
+  chatUnread?: boolean;
   onOpenChat: () => void;
   onTriggerVerify?: () => void;
   cfAttentionNeeded?: boolean;
@@ -1670,9 +1648,9 @@ export const MessagesView: React.FC<{
   onInspectUser,
   onInspectBadge,
   onOpenAuth,
+  chatUnread,
   onOpenChat,
   onTriggerVerify,
-  cfAttentionNeeded = false,
   lastVerifiedAtMs = null,
 }) => {
   const [subTab, setSubTab] = useState<"NOTIFICATIONS" | "PM" | "COMPOSE_PM">("NOTIFICATIONS");
@@ -2048,7 +2026,6 @@ export const MessagesView: React.FC<{
     shouldOfferManualVerifyEscape({
       message: loadError,
       isChallenge429: loadErrorChallenge429,
-      cfAttentionNeeded,
       retrySecs: msgRetrySecs,
       retryAt,
     });
@@ -2227,6 +2204,7 @@ export const MessagesView: React.FC<{
                   <span className="lindo-tab-label" data-label={t.label}>
                     <span>{t.label}</span>
                   </span>
+                  {t.key === "CHAT" && chatUnread && <span role="img" aria-label="有未读聊天" className="absolute -right-2 top-0 h-1.5 w-1.5 rounded-full bg-red-500" />}
                   {active && (
                     <span
                       className="absolute inset-x-0.5 bottom-0 h-[2.5px] rounded-full"
@@ -2836,7 +2814,7 @@ export const MessagesView: React.FC<{
             </div>
           ) : loadError ? (
             <div className="flex flex-col items-center justify-center px-6 py-16 text-center">
-              <MascotExpression expression="surprised" sizePx={54} className="mb-3" />
+              <MascotIllustration pose="retry" sizePx={54} className="mb-3" />
               <p className="text-[13px]" style={{ color: "var(--ink-secondary)" }}>
                 {msgRetrySecs > 0
                   ? `请求较频繁，${msgRetrySecs} 秒后自动恢复…`
@@ -3865,7 +3843,7 @@ export const ProfileSettingsView: React.FC<{
   onTriggerVerify,
 }) => {
   const [expandedRow, setExpandedRow] = useState<
-    "appearance" | "theme" | "density" | "font" | null
+    "appearance" | "theme" | "density" | "font" | "custom" | null
   >(null);
   const [subSheet, setSubSheet] = useState<
     | "bookmarks"
@@ -4666,6 +4644,22 @@ export const ProfileSettingsView: React.FC<{
           {/* 5. 通用 */}
           <div className="lindo-hairline-b">
             <GroupHeader title="通用" />
+            <ExpandableSetting icon={<LinDoIcons.Sliders size={19} />} title="佬友定制" value="" fullWidth
+              expanded={expandedRow === "custom"} onToggle={() => setExpandedRow(expandedRow === "custom" ? null : "custom")}>
+              <div className="lindo-custom-options" role="group" aria-label="首页与阅读">
+                <ToggleSettingRow icon={<LinDoIcons.Home size={17} />} title="显示首页标语"
+                  checked={preferences.showHomeMotto !== false}
+                  onChange={(showHomeMotto) => onUpdatePreferences({ ...preferences, showHomeMotto })} />
+                <ToggleSettingRow icon={<LinDoIcons.BookOpen size={17} />} title="自动打开首页第一帖"
+                  checked={preferences.autoOpenFirstTopic === true}
+                  onChange={(autoOpenFirstTopic) => onUpdatePreferences({ ...preferences, autoOpenFirstTopic })} />
+                <ToggleSettingRow icon={<LinDoIcons.Layers size={17} />} title="保留多个打开的帖子" hideDivider
+                  checked={Boolean(preferences.keepOpenTopics)}
+                  onChange={(keepOpenTopics) => onUpdatePreferences({ ...preferences, keepOpenTopics })} />
+              </div>
+              <NavigationOrderSettings saved={preferences.navOrder}
+                onChange={(navOrder) => onUpdatePreferences({ ...preferences, navOrder })} />
+            </ExpandableSetting>
             <ToggleSettingRow
               icon={<LinDoIcons.Sparkles size={19} />}
               title="界面与头像动效"
@@ -5598,8 +5592,8 @@ export const ProfileSettingsView: React.FC<{
                         className="flex h-full flex-col items-center justify-center gap-2 p-10 text-center text-[13px]"
                         style={{ color: "var(--ink-tertiary)" }}
                       >
-                        <MascotExpression
-                          expression={historyCloudSearching ? "happy" : "sleepy"}
+                        <MascotIllustration
+                          pose={historyCloudSearching ? "waiting" : "rest"}
                           sizePx={28}
                           className="opacity-80"
                         />
@@ -7256,9 +7250,10 @@ const ExpandableSetting: React.FC<{
   valueVisual?: React.ReactNode;
   expanded: boolean;
   hideDivider?: boolean;
+  fullWidth?: boolean;
   onToggle: () => void;
   children: React.ReactNode;
-}> = ({ icon, title, value, valueVisual, expanded, hideDivider, onToggle, children }) => (
+}> = ({ icon, title, value, valueVisual, expanded, hideDivider, fullWidth, onToggle, children }) => (
   <div>
     <button
       type="button"
@@ -7291,7 +7286,7 @@ const ExpandableSetting: React.FC<{
       </span>
     </button>
 
-    {expanded && <div className="max-w-[560px] px-5 pt-1 pb-3.5">{children}</div>}
+    {expanded && <div className={`px-5 pt-1 pb-3.5 ${fullWidth ? "" : "max-w-[560px]"}`}>{children}</div>}
 
     {!hideDivider && (
       <div className="ml-[52px] mr-5 h-[0.5px]" style={{ backgroundColor: "var(--hairline)" }} />
@@ -7615,8 +7610,9 @@ const ToggleSettingRow: React.FC<{
   icon: React.ReactNode;
   title: string;
   checked: boolean;
+  hideDivider?: boolean;
   onChange: (next: boolean) => void;
-}> = ({ icon, title, checked, onChange }) => (
+}> = ({ icon, title, checked, hideDivider, onChange }) => (
   <div>
     <button
       type="button"
@@ -7648,7 +7644,7 @@ const ToggleSettingRow: React.FC<{
         />
       </span>
     </button>
-    <div className="ml-[52px] mr-5 h-[0.5px]" style={{ backgroundColor: "var(--hairline)" }} />
+    {!hideDivider && <div className="ml-[52px] mr-5 h-[0.5px]" style={{ backgroundColor: "var(--hairline)" }} />}
   </div>
 );
 
@@ -8732,7 +8728,7 @@ export const GuestLoginGuideModal: React.FC<{
       }}
       onClick={(e) => e.stopPropagation()}
     >
-      <img src="/brand/lindo-mark.svg" alt="Lindo" className="mx-auto h-[52px] w-[52px]" />
+      <MascotIllustration pose="greeting" sizePx={64} className="mx-auto block" />
       <h3
         className="mt-3.5 text-[18.5px] font-bold tracking-tight"
         style={{ color: "var(--ink-primary)" }}
@@ -8894,13 +8890,6 @@ export const ConfirmDialog: React.FC<{
 );
 
 /* ==================== 7. 全站搜索（支持高级筛选、用户/标签直达、相关性/最新/获赞/浏览排序与分页） ==================== */
-const globalSearchCache = new SearchResultLruCache<{
-  posts: CommunitySearchHit[];
-  users: CommunitySearchUserHit[];
-  tags: CommunitySearchTagHit[];
-  hasMore: boolean;
-}>(32, 60_000);
-
 const historyCloudSearchCache = new SearchResultLruCache<SearchableHistoryItem[]>(24, 60_000);
 
 const CJK_CHAR_RE = /[\u4e00-\u9fff\u3400-\u4dbf\u3040-\u30ff\uac00-\ud7af]/;
@@ -8924,6 +8913,9 @@ export const HOT_SEARCH_KEYWORDS = [
 ] as const;
 
 export const GlobalSearchModal: React.FC<{
+  visible?: boolean;
+  historyOwner?: string;
+  readFloors?: Record<string, number>;
   categories?: CategoryMeta[];
   lastVerifiedAtMs?: number | null;
   onTriggerVerify?: () => void;
@@ -8932,6 +8924,9 @@ export const GlobalSearchModal: React.FC<{
   onSelectTag?: (tag: string) => void;
   onClose: () => void;
 }> = ({
+  visible = true,
+  historyOwner = "guest",
+  readFloors = {},
   categories = [],
   lastVerifiedAtMs,
   onTriggerVerify,
@@ -8940,9 +8935,12 @@ export const GlobalSearchModal: React.FC<{
   onSelectTag,
   onClose,
 }) => {
+  const globalSearchCache = useMemo(() => new SearchResultLruCache<Awaited<ReturnType<typeof searchCommunity>>>(32, 60_000), [historyOwner]);
+  const [recent, setRecent] = useState(() => readRecentSearches(historyOwner));
+  const inputRef = useRef<HTMLInputElement>(null);
   const queryInput = useImeSearchInput("");
   const query = queryInput.inputValue;
-  const committedQuery = queryInput.committedValue;
+  const [submitted, setSubmitted] = useState<{ query: string; order: string; filters: CommunitySearchFilters } | null>(null);
   const [immediateNonce, setImmediateNonce] = useState(0);
   const [order, setOrder] = useState<"" | "latest" | "likes" | "views">("");
   const [showFilters, setShowFilters] = useState(false);
@@ -8956,6 +8954,8 @@ export const GlobalSearchModal: React.FC<{
   const [afterDays, setAfterDays] = useState<number>(0);
 
   const [hits, setHits] = useState<CommunitySearchHit[]>([]);
+  const displayedSearch = useRef("");
+  const [openedResults, setOpenedResults] = useState<ReadonlySet<string>>(() => new Set());
   const [userHits, setUserHits] = useState<CommunitySearchUserHit[]>([]);
   const [tagHits, setTagHits] = useState<CommunitySearchTagHit[]>([]);
   const [page, setPage] = useState(1);
@@ -8967,6 +8967,32 @@ export const GlobalSearchModal: React.FC<{
   const searchSeqRef = useRef(0);
   const lastImmediateNonceRef = useRef(0);
   const lastHandledVerifyAtRef = useRef<number | null>(lastVerifiedAtMs ?? null);
+
+  function updateRecent(next: string[]) {
+    if (recent === next) return;
+    setRecent(next);
+    saveRecentSearches(historyOwner, next);
+  }
+
+  function recordTerm(raw: string) {
+    if (isValidSearchQuery(raw)) updateRecent(withRecentSearch(recent, raw));
+  }
+
+  function submitTerm(raw: string) {
+    if ((!isValidSearchQuery(raw) && !activeFilterCount) || queryInput.isComposing) return;
+    const next = { query: raw.trim(), order, filters: activeFilters };
+    recordTerm(raw);
+    queryInput.setDirect(raw);
+    if (JSON.stringify(submitted) === JSON.stringify(next)) {
+      if (!searching) setImmediateNonce(n => n + 1);
+    } else {
+      setSubmitted(next);
+    }
+  }
+
+  useEffect(() => {
+    if (visible) inputRef.current?.focus({ preventScroll: true });
+  }, [visible]);
 
   const activeFilters: CommunitySearchFilters = useMemo(
     () => ({
@@ -8993,81 +9019,66 @@ export const GlobalSearchModal: React.FC<{
     [categories]
   );
 
+  const draftChanged = !!submitted && (submitted.query !== query.trim() || submitted.order !== order ||
+    JSON.stringify(submitted.filters) !== JSON.stringify(activeFilters));
+
   useEffect(() => {
-    const q = committedQuery.trim();
-    if (!isValidSearchQuery(q) && activeFilterCount === 0) {
-      searchSeqRef.current += 1;
-      setHits([]);
-      setUserHits([]);
-      setTagHits([]);
-      setHasMore(false);
-      setLoadMoreError(null);
-      setError(null);
-      setSearching(false);
-      return;
-    }
-
-    const cacheKey = JSON.stringify({ q, order: order || "", activeFilters });
-    const cached = globalSearchCache.get(cacheKey);
-    if (cached && immediateNonce === lastImmediateNonceRef.current) {
-      searchSeqRef.current += 1;
-      setHits(cached.posts);
-      setUserHits(cached.users);
-      setTagHits(cached.tags);
-      setHasMore(cached.hasMore);
-      setPage(1);
-      setLoadMoreError(null);
-      setError(null);
-      setSearching(false);
-      return;
-    }
-
-    const isImmediate = immediateNonce !== lastImmediateNonceRef.current;
-    lastImmediateNonceRef.current = immediateNonce;
     const seq = ++searchSeqRef.current;
-    let cancelled = false;
-    const timer = setTimeout(
-      () => {
-        if (cancelled || seq !== searchSeqRef.current) return;
-        setSearching(true);
-        setError(null);
-        setLoadMoreError(null);
-        setPage(1);
-        searchCommunity(q, 1, order || null, activeFilters)
-          .then((res) => {
-            if (cancelled || seq !== searchSeqRef.current) return;
-            globalSearchCache.set(cacheKey, res);
-            setHits(res.posts);
-            setUserHits(res.users);
-            setTagHits(res.tags);
-            setHasMore(res.hasMore);
-          })
-          .catch((err: any) => {
-            if (cancelled || seq !== searchSeqRef.current) return;
-            setError(classifyVerifyRecoveryError(err, "搜索失败，请稍后重试"));
-          })
-          .finally(() => {
-            if (!cancelled && seq === searchSeqRef.current) {
-              setSearching(false);
-            }
-          });
-      },
-      isImmediate ? 0 : 320
-    );
-    return () => {
-      cancelled = true;
-      clearTimeout(timer);
+    setLoadingMore(false);
+    setLoadMoreError(null);
+    setError(null);
+    setPage(1);
+    setHasMore(false);
+    const scope = JSON.stringify([submitted?.query, submitted?.filters]);
+    if (displayedSearch.current !== scope) {
+      displayedSearch.current = scope;
+      setOpenedResults(new Set());
+    }
+    setHits([]);
+    setUserHits([]);
+    setTagHits([]);
+    if (!submitted) {
+      setSearching(false);
+      return;
+    }
+    const cacheKey = JSON.stringify(submitted);
+    const forceRefresh = lastImmediateNonceRef.current !== immediateNonce;
+    lastImmediateNonceRef.current = immediateNonce;
+    const cached = !forceRefresh && globalSearchCache.get(cacheKey);
+    const show = (res: Awaited<ReturnType<typeof searchCommunity>>) => {
+      setHits(res.posts);
+      setUserHits(res.users);
+      setTagHits(res.tags);
+      setHasMore(res.hasMore);
     };
-  }, [committedQuery, order, activeFilters, activeFilterCount, immediateNonce]);
+    if (cached) {
+      show(cached);
+      setSearching(false);
+      return;
+    }
+    let cancelled = false;
+    setSearching(true);
+    searchCommunity(submitted.query, 1, submitted.order || null, submitted.filters)
+      .then(res => {
+        if (cancelled || searchSeqRef.current !== seq) return;
+        globalSearchCache.set(cacheKey, res);
+        show(res);
+      })
+      .catch(err => {
+        if (!cancelled) setError(classifyVerifyRecoveryError(err, "搜索失败，请稍后重试"));
+      })
+      .finally(() => { if (!cancelled) setSearching(false); });
+    return () => { cancelled = true; };
+  }, [submitted, immediateNonce, globalSearchCache]);
 
   const handleLoadMore = async () => {
-    if (loadingMore || !hasMore) return;
+    if (!submitted || draftChanged || searching || loadingMore || !hasMore) return;
     const nextPage = page + 1;
     const seq = searchSeqRef.current;
     setLoadingMore(true);
     setLoadMoreError(null);
     try {
-      const res = await searchCommunity(committedQuery.trim(), nextPage, order || null, activeFilters);
+      const res = await searchCommunity(submitted.query, nextPage, submitted.order || null, submitted.filters);
       if (seq !== searchSeqRef.current) return;
       setHits((prev) => [...prev, ...res.posts]);
       setPage(nextPage);
@@ -9082,7 +9093,7 @@ export const GlobalSearchModal: React.FC<{
   };
 
   useEffect(() => {
-    if (!lastVerifiedAtMs || lastVerifiedAtMs === lastHandledVerifyAtRef.current) return;
+    if (!visible || !lastVerifiedAtMs || lastVerifiedAtMs === lastHandledVerifyAtRef.current) return;
     lastHandledVerifyAtRef.current = lastVerifiedAtMs;
     if (error) {
       setImmediateNonce((n) => n + 1);
@@ -9090,7 +9101,7 @@ export const GlobalSearchModal: React.FC<{
       void handleLoadMore();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [lastVerifiedAtMs, error, loadMoreError, hasMore]);
+  }, [visible, lastVerifiedAtMs, error, loadMoreError, hasMore]);
 
   const resetFilters = () => {
     setCategorySlug("");
@@ -9103,6 +9114,8 @@ export const GlobalSearchModal: React.FC<{
 
   return (
     <div
+      role="dialog" aria-label="全站搜索" aria-modal="true"
+      style={visible ? undefined : { display: "none" }}
       className="fixed inset-0 z-50 flex items-start justify-center bg-black/62 pt-12 px-4"
       onClick={onClose}
     >
@@ -9118,13 +9131,13 @@ export const GlobalSearchModal: React.FC<{
           <LinDoIcons.Search size={17} style={{ color: "var(--brand-gold)" }} />
           <input
             type="text"
-            autoFocus
+            ref={inputRef}
             {...queryInput.inputProps}
             onKeyDown={(e) => {
               if (isImeComposingEvent(e)) return;
               if (e.key === "Enter") {
                 e.preventDefault();
-                setImmediateNonce((n) => n + 1);
+                submitTerm(query);
               }
             }}
             placeholder="搜索话题、#标签 或 @用户..."
@@ -9134,15 +9147,19 @@ export const GlobalSearchModal: React.FC<{
           {query && (
             <button
               type="button"
-              onClick={() => queryInput.setDirect("")}
+              aria-label="清空搜索词"
+              onClick={() => { setSubmitted(null); queryInput.setDirect(""); inputRef.current?.focus(); }}
               className="lindo-interactive rounded-full p-1"
             >
               <LinDoIcons.Close size={13.5} style={{ color: "var(--ink-tertiary)" }} />
             </button>
           )}
+          <button type="button" disabled={queryInput.isComposing || (!isValidSearchQuery(query) && !activeFilterCount)}
+            onClick={() => submitTerm(query)} className="lindo-interactive rounded-lg px-2 py-1 text-sm font-semibold disabled:opacity-40"
+            style={{ color: "var(--active-chip-text)" }}>搜索</button>
           <button
             type="button"
-            onClick={onClose}
+            aria-label="关闭搜索" onClick={onClose}
             className="lindo-interactive rounded-full p-1"
           >
             <LinDoIcons.Close size={15} />
@@ -9308,7 +9325,27 @@ export const GlobalSearchModal: React.FC<{
         )}
 
         <div className="lindo-scroll flex-1 divide-y">
-          {searching ? (
+          {!query.trim() && recent.length > 0 && (
+            <section aria-label="搜索记录" className="space-y-2 px-6 pt-4 pb-3">
+              <div className="flex items-center justify-between text-[12px]" style={{ color: "var(--ink-secondary)" }}>
+                <span>搜索记录</span>
+                <button type="button" onClick={() => updateRecent([])} className="lindo-interactive rounded px-2 py-1">清空记录</button>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {recent.map(term => (
+                  <div key={term} className="inline-flex max-w-full items-center rounded-full text-[12px]" style={{ backgroundColor: "var(--subtle-surface)" }}>
+                    <button type="button" className="min-w-0 truncate rounded-full pl-3 pr-1 py-1" onClick={() => submitTerm(term)}>{term}</button>
+                    <button type="button" className="lindo-interactive shrink-0 rounded-full p-1.5" aria-label={`删除搜索记录：${term}`} onClick={() => updateRecent(recent.filter(t => t !== term))}>
+                      <LinDoIcons.Close size={13} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
+          {draftChanged ? (
+            <p className="p-6 text-center text-[12.5px]" style={{ color: "var(--ink-secondary)" }}>点击搜索或按回车查看结果</p>
+          ) : searching ? (
             <div>
               {Array.from({ length: 6 }).map((_, i) => (
                 <div key={i} className="flex items-start gap-3 px-4 py-3.5">
@@ -9362,10 +9399,10 @@ export const GlobalSearchModal: React.FC<{
               </div>
             </div>
           ) : hits.length === 0 && userHits.length === 0 && tagHits.length === 0 ? (
-            !isValidSearchQuery(query) && activeFilterCount === 0 ? (
+            !submitted ? (
               <div className="space-y-4 p-6">
                 <div className="text-center text-[12.5px]" style={{ color: "var(--ink-tertiary)" }}>
-                  输入关键词（支持单字中文或 2+ 英文字符）或选择高级筛选条件开始检索
+                  输入关键词或选择版块后，点击搜索或按回车
                 </div>
                 <div className="space-y-2">
                   <div className="text-[11.5px] font-medium" style={{ color: "var(--ink-tertiary)" }}>
@@ -9376,10 +9413,7 @@ export const GlobalSearchModal: React.FC<{
                       <button
                         key={kw}
                         type="button"
-                        onClick={() => {
-                          queryInput.setDirect(kw);
-                          setImmediateNonce((n) => n + 1);
-                        }}
+                        onClick={() => submitTerm(kw)}
                         className="lindo-interactive rounded-full px-3 py-1 text-[12px] font-medium"
                         style={{
                           backgroundColor: "var(--subtle-surface)",
@@ -9469,11 +9503,14 @@ export const GlobalSearchModal: React.FC<{
 
               {hits.map((h) => {
                 const cv = resolveCategoryVisual(h.categoryName || "", h.categoryColorHex);
+                const resultKey = `${h.topicId}:${h.postNumber}`;
+                const opened = openedResults.has(resultKey) || (readFloors[String(h.topicId)] ?? 0) > 0 || h.visited === true;
                 return (
                   <button
                     key={h.id}
                     type="button"
                     onClick={() => {
+                      setOpenedResults(previous => previous.has(resultKey) ? previous : new Set(previous).add(resultKey));
                       onSelectHit(h.topicId, h.title, h.postNumber);
                       onClose();
                     }}
@@ -9486,19 +9523,19 @@ export const GlobalSearchModal: React.FC<{
                       className="mt-0.5"
                     />
                     <div className="min-w-0 flex-1">
-                      <div
-                        className="text-[13.8px] font-semibold"
-                        style={{ color: "var(--ink-primary)" }}
-                      >
-                        {h.title}
-                        {h.postNumber > 1 && (
-                          <span
-                            className="ml-1.5 text-[11.5px]"
-                            style={{ color: "var(--brand-gold)" }}
-                          >
-                            #{h.postNumber} 楼
-                          </span>
-                        )}
+                      <div className="min-w-0">
+                        <div title={opened ? "已浏览" : undefined} className="text-[13.8px] font-semibold"
+                          style={{ color: opened ? "var(--ink-secondary)" : "var(--ink-primary)" }}>
+                          {h.title}
+                          {h.postNumber > 1 && (
+                            <span
+                              className="ml-1.5 text-[11.5px]"
+                              style={{ color: "var(--brand-gold)" }}
+                            >
+                              #{h.postNumber} 楼
+                            </span>
+                          )}
+                        </div>
                       </div>
                       {h.blurb && (
                         <p
@@ -10054,7 +10091,7 @@ export const PublicUserCardModal: React.FC<{
           </div>
         ) : loadError && !profile ? (
           <div className="flex flex-col items-center justify-center px-6 py-14 text-center">
-            <MascotExpression expression="surprised" sizePx={48} className="mb-3" />
+            <MascotIllustration pose="retry" sizePx={48} className="mb-3" />
             <p className="text-[13px]" style={{ color: "var(--ink-secondary)" }}>
               {loadError.message}
             </p>

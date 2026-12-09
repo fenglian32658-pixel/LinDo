@@ -936,7 +936,6 @@ static NSDictionary *lindoReadLocalMediaFile(NSString *path, NSUInteger maxBytes
         return;
     }
     if (owner && owner != _panel && !owner.attachedSheet) {
-        owner.appearance = _panel.appearance;
         [owner beginSheet:_panel completionHandler:nil];
         [_panel makeFirstResponder:_web];
     } else {

@@ -337,6 +337,8 @@ class LoginQrAndFoldableSplitRegressionTest {
             setContent { LinDoApp(systemAnimationsEnabled = false) }
             waitForText("先逛逛")
             edt { onNodeWithText("先逛逛").performClick() }
+            waitForText("折叠屏沉浸阅读测试主帖")
+            edt { onNodeWithText("折叠屏沉浸阅读测试主帖").performClick() }
             waitForContentDescription("登录后参与回复")
             edt {
                 onAllNodesWithContentDescription("收起侧边话题列表").assertCountEquals(0)

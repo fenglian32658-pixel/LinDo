@@ -4444,6 +4444,7 @@ impl BridgeEngine {
         window: SiteWindow<'_>,
         is_dark: bool,
     ) -> Result<SiteWindowResult, String> {
+        let started = Instant::now();
         native_call("init", json!({}), 10).await?;
         self.inner.lock().unwrap().initialized = true;
         let needs_user = !matches!(window, SiteWindow::Verification);
@@ -4474,6 +4475,7 @@ impl BridgeEngine {
         self.stamp_leaving_nonce(&leaving).await;
         native_call("navigate", json!({ "url": target }), 10).await?;
         native_call("show", json!({ "dark": is_dark, "login": needs_user, "forumConnection": !needs_user }), 8).await?;
+        let opened = Instant::now();
         let probe = if needs_user {
             let login_probe = include_str!("../../../composeApp/src/androidMain/assets/visible-login-session.js");
             format!("JSON.parse(({})({}, {FORUM_DOCUMENT}))", login_probe.trim(), json!(leaving))
@@ -4496,10 +4498,11 @@ impl BridgeEngine {
             if last_observation != Some(observation) {
                 last_observation = Some(observation);
                 emit_diag(app, "INFO", "AUTH", "SiteWindow", "安全确认窗口页面状态",
-                    Some(&json!({"state": reason, "http": observation.1}).to_string()));
+                    Some(&json!({"state": reason, "http": observation.1, "sinceOpenMs": opened.elapsed().as_millis()}).to_string()));
             }
         };
-        emit_diag(app, "INFO", "AUTH", "SiteWindow", "已打开站点页面，等待用户完成操作", None);
+        emit_diag(app, "INFO", "AUTH", "SiteWindow", "已打开站点页面，等待用户完成操作",
+            Some(&format!("openMs={}", opened.duration_since(started).as_millis())));
         let deadline = Instant::now() + Duration::from_secs(300);
         while Instant::now() < deadline {
             tokio::select! {
@@ -4607,7 +4610,8 @@ impl BridgeEngine {
                 if connection_result == Some(true) {
                     // The manual interaction is finished. A separate account check can take seconds.
                     native_call("hide", json!({}), 5).await?;
-                    emit_diag(app, "INFO", "AUTH", "SiteWindow", "已进入论坛页面并收起安全确认窗口", None);
+                    emit_diag(app, "INFO", "AUTH", "SiteWindow", "已进入论坛页面并收起安全确认窗口",
+                        Some(&format!("visibleMs={}", opened.elapsed().as_millis())));
                 }
                 if !guest_checked && page["guest"] == true {
                     guest_checked = true;

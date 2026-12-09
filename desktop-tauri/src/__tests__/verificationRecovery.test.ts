@@ -134,16 +134,25 @@ it.each([
   { outcome: "still challenged", closed: true, status: 403, expectReads: 2 },
   { outcome: "server rate limit", closed: true, status: 429, expectReads: 2 },
   { outcome: "also receives a native ready event", closed: true, status: 200, expectReads: 2 },
+  { outcome: "confirmed in Messages", fromMessages: true, closed: true, status: 200, expectReads: 2 },
+  { outcome: "cancelled in Messages", fromMessages: true, closed: false, status: 200, expectReads: 1 },
+  { outcome: "confirmed in Messages but Home is challenged again", fromMessages: true, closed: true, status: 403, expectReads: 2 },
 ])("restores the blocked Mac home feed after the site window is $outcome", async scenario => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal("IntersectionObserver", class { observe() {} unobserve() {} disconnect() {} });
   clearTopicDetailCache();
   let reads = 0;
+  let confirmed = false;
   let finish!: (value: boolean) => void;
   const confirmation = new Promise<boolean>(resolve => { finish = resolve; });
   invoke.mockReset().mockImplementation(async (cmd: string, args) => {
     if (cmd === "bootstrap_state") return { platform: "macos", isAuthorized: true, state: { currentUser: { id: 1, username: "reader" } } };
     if (cmd === "site_verify") return confirmation;
+    if (cmd === "site_request" && new URL(args.url).pathname === "/notifications.json") {
+      return scenario.fromMessages && !confirmed
+        ? { status: 403, isChallenge: true, body: "" }
+        : { status: 200, body: '{"notifications":[]}' };
+    }
     if (cmd === "site_request" && new URL(args.url).pathname === "/latest.json") {
       const status = ++reads === 1 ? 403 : scenario.status;
       return { status, isChallenge: status === 403, body: status === 200
@@ -155,15 +164,29 @@ it.each([
   });
   const node = document.body.appendChild(document.createElement("div"));
   const root = createRoot(node);
+  const switchTab = async (label: string) => {
+    const tab = [...node.querySelectorAll("aside button")].find(el => el.textContent === label);
+    expect(tab).toBeDefined();
+    await act(async () => (tab as HTMLButtonElement).click());
+  };
   try {
     await act(async () => root.render(React.createElement(App)));
+    if (scenario.fromMessages) await switchTab("消息");
     const verify = [...node.querySelectorAll("button")].find(el => el.textContent === "去验证");
     expect(verify).toBeDefined();
     await act(async () => verify!.click());
-    if (scenario.outcome.startsWith("also")) {
+    if (scenario.outcome.startsWith("also") || (scenario.fromMessages && scenario.closed)) {
       await act(async () => listeners.get("lindo://verified")!({payload:{refreshBlocked:true}}));
     }
-    await act(async () => finish(scenario.closed));
+    confirmed = scenario.closed;
+    await act(async () => finish(confirmed));
+    if (scenario.fromMessages) {
+      expect(reads).toBe(1);
+      await switchTab("首页");
+      expect(reads).toBe(scenario.expectReads);
+      await switchTab("消息");
+      await switchTab("首页");
+    }
     expect(reads).toBe(scenario.expectReads);
     expect(invoke.mock.calls.filter(([cmd]) => cmd === "site_verify")).toHaveLength(1);
     if (scenario.closed && scenario.status === 200) {

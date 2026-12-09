@@ -6383,6 +6383,17 @@ object LinuxDoRepository {
         }
     }
 
+    internal suspend fun fetchDirectChatSnapshot(userId: Int, username: String): DirectChatSnapshot? = withContext(Dispatchers.IO) {
+        fun sameAccount() = UserApiKeyAuthManager.isAuthorized() && UserApiKeyAuthManager.currentUser?.username == username
+        if (!sameAccount() || isRateLimitedNow() || shouldDeferBackgroundNotificationDrain()) return@withContext null
+        val generation = UserApiKeyAuthManager.sessionGeneration
+        val res = executeHttp("https://linux.do/chat/api/me/channels",
+            extraHeaders = mapOf("Discourse-Background" to "true"), preserveFailure = true) ?: return@withContext null
+        if (res.first !in 200..299 || !sameAccount() || UserApiKeyAuthManager.sessionGeneration != generation) return@withContext null
+        val data = runCatching { json.parseToJsonElement(res.second) as? JsonObject }.getOrNull() ?: return@withContext null
+        parseDirectChatSnapshot(data, userId)
+    }
+
     suspend fun refreshUnreadNotifications(background: Boolean = true): Int? = withContext(Dispatchers.IO) {
         if (!UserApiKeyAuthManager.isAuthorized()) {
             UserApiKeyAuthManager.updateCachedUnreadNotifications(0)
@@ -6787,6 +6798,7 @@ object LinuxDoRepository {
             results.add(
                 CommunitySearchResult(
                     topicId = tid,
+                    visited = (tObj?.get("last_read_post_number")?.jsonPrimitive?.intOrNull ?: 0) > 0,
                     postNumber = postNum,
                     title = title,
                     blurb = blurb,
@@ -6820,6 +6832,7 @@ object LinuxDoRepository {
                 results.add(
                     CommunitySearchResult(
                         topicId = tid,
+                        visited = (tObj["last_read_post_number"]?.jsonPrimitive?.intOrNull ?: 0) > 0,
                         postNumber = 1,
                         title = title,
                         blurb = excerpt,

@@ -217,7 +217,6 @@ describe("HTTP 429 Cloudflare challenge escape hatch and serialized inline reply
       shouldOfferManualVerifyEscape({
         message: "您执行此操作的次数过多。请等待 29 秒后再试。",
         isChallenge429: false,
-        cfAttentionNeeded: false,
         retrySecs: 0,
       })
     ).toBe(false);
@@ -277,9 +276,10 @@ describe("HTTP 429 Cloudflare challenge escape hatch and serialized inline reply
         summary: makeSummary(3303299),
         detail: null,
         isLoading: false,
-        errorMessage: "您执行此操作的次数过多。请等待 29 秒后再试。",
+        errorMessage: "请求过于频繁，请稍后重试",
         errorIsChallenge429: false,
-        retryAt: Date.now() + 29_000,
+        cfAttentionNeeded: true,
+        retryAt: 0,
         targetFloor: null,
         targetJumpNonce: 0,
         onlyOpFilter: false,
@@ -896,14 +896,12 @@ describe("HTTP 429 Cloudflare challenge escape hatch and serialized inline reply
       shouldOfferManualVerifyEscape({
         message: "站点安全检查返回 HTTP 429，请在 60 秒后再试",
         isChallenge429: false,
-        cfAttentionNeeded: true,
         retrySecs: 0,
       })
     ).toBe(false);
     expect(
       shouldOfferManualVerifyEscape({
         message: "站点安全检查返回 HTTP 429，请在 60 秒后再试",
-        cfAttentionNeeded: true,
         retrySecs: 0,
       })
     ).toBe(false);
@@ -911,7 +909,6 @@ describe("HTTP 429 Cloudflare challenge escape hatch and serialized inline reply
       shouldOfferManualVerifyEscape({
         message: "请求过于频繁，请稍后再试",
         isChallenge429: false,
-        cfAttentionNeeded: true,
         retrySecs: 0,
         retryAt: futureRetryAt,
       })

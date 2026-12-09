@@ -1,3 +1,6 @@
+import { MascotIllustration } from "./components/MascotIllustration";
+import { useDirectChatUnread } from "./lib/chatUnread";
+import { OpenTopicBar } from "./components/OpenTopicBar";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { emit, listen } from "@tauri-apps/api/event";
@@ -109,6 +112,7 @@ const DEFAULT_PREFS: UserPreferences = {
   compactFeed: true,
   defaultSearchExpanded: true,
   enableAnimations: true,
+  autoOpenFirstTopic: false,
   echRoutingMode: "smart_auto",
 };
 
@@ -175,6 +179,15 @@ function mergeTopicDetailInPlace(
   return merged;
 }
 
+interface OpenTopicView {
+  detail: TopicDetailModel;
+  onlyOp: boolean;
+  summaryFilter: boolean;
+  scrollTop?: number;
+}
+
+type FeedReadRecovery = "idle" | "blocked" | "ready";
+
 export const App: React.FC = () => {
   const [bootstrapped, setBootstrapped] = useState(false);
   const [platform, setPlatform] = useState<"macos" | "windows" | "linux">("macos");
@@ -216,7 +229,9 @@ export const App: React.FC = () => {
   const [feedLoading, setFeedLoading] = useState(false);
   const [loadingMoreTopics, setLoadingMoreTopics] = useState(false);
   const manualVerifyInFlight = useRef(false);
-  const verificationBlocked = useRef({ feed: false, more: false, reader: false, message: false });
+  const verificationBlocked = useRef<{
+    feed: FeedReadRecovery; more: FeedReadRecovery; reader: boolean; message: boolean;
+  }>({ feed: "idle", more: "idle", reader: false, message: false });
   const [feedError, setFeedError] = useState<string | null>(null);
   const [feedErrorIsChallenge429, setFeedErrorIsChallenge429] = useState(false);
   const [feedRetryAt, setFeedRetryAt] = useState(0);
@@ -236,6 +251,31 @@ export const App: React.FC = () => {
 
   // Home topic reader state
   const [activeSummary, setActiveSummary] = useState<TopicSummary | null>(null);
+  const [openTopics, setOpenTopics] = useState<TopicSummary[]>([]);
+  const openFloors = useRef(new Map<number, number>());
+  const tabViews = useMemo(() => new Map<number, OpenTopicView>(), [
+    preferences.keepOpenTopics, currentUser?.username, isAuthorized,
+  ]);
+  const [homeResumeTop, setHomeResumeTop] = useState<number>();
+  const [messageResumeTop, setMessageResumeTop] = useState<number>();
+  const rememberTabScroll = useCallback((id: number, top: number) => {
+    const view = tabViews.get(id);
+    if (view) view.scrollTop = top;
+  }, [tabViews]);
+  const lastOpenTopic = useRef<TopicSummary | null>(null);
+  const homeReaderClosed = useRef(false);
+  const rememberOpenTopic = useCallback((topic: TopicSummary) => {
+    setOpenTopics(previous => {
+      const existing = previous.find(t => t.id === topic.id);
+      if (!existing) return [...previous, topic];
+      return existing.title === topic.title ? previous
+        : previous.map(t => t.id === topic.id ? topic : t);
+    });
+  }, []);
+
+  const rememberOpenFloor = useCallback((id: number, floor: number) => {
+    openFloors.current.set(id, floor);
+  }, []);
   const [activeDetail, setActiveDetail] = useState<TopicDetailModel | null>(null);
   const activeDetailRef = useRef<TopicDetailModel | null>(null);
   activeDetailRef.current = activeDetail;
@@ -288,7 +328,7 @@ export const App: React.FC = () => {
   const [switchingBusy, setSwitchingBusy] = useState(false);
   const [showLogoutConfirm, setShowLogoutConfirm] = useState(false);
   const [guestPrompt, setGuestPrompt] = useState<{ title: string; subtitle: string } | null>(null);
-  const [showGlobalSearch, setShowGlobalSearch] = useState(false);
+  const [showGlobalSearch, setShowGlobalSearch] = useState<boolean | null>(null);
   const [composerReq, setComposerReq] = useState<ComposerLaunchRequest | null>(null);
   const [composerAppendQuote, setComposerAppendQuote] = useState<{
     text: string;
@@ -338,6 +378,7 @@ export const App: React.FC = () => {
     if (pauseTimings) pauseAndDropPendingTimings();
     else resumeTimingsAfterVerify();
   }, [pauseTimings]);
+  const chatUnread = useDirectChatUnread(isAuthorized ? currentUser?.userId : undefined, currentUser?.username, pauseTimings || switchingBusy);
   const [cfAttentionDismissed, setCfAttentionDismissed] = useState(false);
   const [lastVerifiedAtMs, setLastVerifiedAtMs] = useState<number | null>(null);
   const lastFeedSyncedAtRef = useRef<number>(Date.now());
@@ -368,6 +409,40 @@ export const App: React.FC = () => {
   }, [preferences.appearance, systemPrefersDark]);
 
   const isWideLayout = windowWidth >= 860;
+  const visibleTopic = isWideLayout
+    ? (currentTab === "HOME" ? activeSummary : currentTab === "MESSAGES" ? msgSummary : null)
+    : (narrowShowingReader ? activeSummary : null);
+  const viewingMessage = isWideLayout && currentTab === "MESSAGES";
+  const visibleDetail = viewingMessage ? msgDetail : activeDetail;
+  const visibleOnlyOp = viewingMessage ? msgOnlyOp : onlyOpFilter;
+  const visibleFilteredSummary = viewingMessage ? msgSummaryFilter : summaryFilter;
+  const visibleBusy = viewingMessage ? msgFilterLoading : readerFilterLoading;
+  const visibleError = viewingMessage ? msgReaderError : readerError;
+  useLayoutEffect(() => {
+    if (!preferences.keepOpenTopics || !visibleTopic) return;
+    if (visibleError) {
+      tabViews.delete(visibleTopic.id);
+    } else if (visibleDetail?.id === visibleTopic.id && !visibleBusy && visibleDetail.posts.length) {
+      const scrollTop = tabViews.get(visibleDetail.id)?.scrollTop;
+      tabViews.set(visibleDetail.id, { detail: visibleDetail, onlyOp: visibleOnlyOp, summaryFilter: visibleFilteredSummary, scrollTop });
+    }
+  }, [preferences.keepOpenTopics, tabViews, visibleTopic?.id, visibleDetail, visibleError, visibleBusy, visibleOnlyOp, visibleFilteredSummary]);
+  useEffect(() => {
+    if (visibleTopic) {
+      lastOpenTopic.current = visibleTopic;
+      if (preferences.keepOpenTopics) rememberOpenTopic(visibleTopic);
+    }
+  }, [visibleTopic, preferences.keepOpenTopics, rememberOpenTopic]);
+
+  useEffect(() => {
+    if (!preferences.keepOpenTopics) {
+      openFloors.current.clear();
+      setOpenTopics(previous => previous.length ? [] : previous);
+    } else if (lastOpenTopic.current) {
+      rememberOpenTopic(lastOpenTopic.current);
+    }
+  }, [preferences.keepOpenTopics, rememberOpenTopic]);
+
   const inMainApp = isAuthorized || isGuestMode;
 
   // Resizing from narrow overlay reader into wide split-pane keeps the open topic visible in the right pane.
@@ -415,7 +490,7 @@ export const App: React.FC = () => {
     const username = boot.state.currentUser?.username ?? null;
     if (accountOwner.current !== undefined && accountOwner.current !== username) {
       setLoginHint("none");
-      verificationBlocked.current = { feed: false, more: false, reader: false, message: false };
+      verificationBlocked.current = { feed: "idle", more: "idle", reader: false, message: false };
       ++feedGenerationRef.current;
       ++topicReqSeqRef.current;
       ++msgReqSeqRef.current;
@@ -425,6 +500,10 @@ export const App: React.FC = () => {
       setLoadMoreError(null);
       setLoadMoreErrorIsChallenge429(false);
       setLoadMoreRetryAt(0);
+      lastOpenTopic.current = null;
+      homeReaderClosed.current = false;
+      setOpenTopics([]);
+      openFloors.current.clear();
       setActiveSummary(null);
       setActiveDetail(null);
       setReaderError(null);
@@ -471,8 +550,8 @@ export const App: React.FC = () => {
       reason?: "verification" | "manual";
     }) => {
       const reqGen = ++feedGenerationRef.current;
-      verificationBlocked.current.feed = false;
-      verificationBlocked.current.more = false;
+      verificationBlocked.current.feed = "idle";
+      verificationBlocked.current.more = "idle";
       setLoadingMoreTopics(false);
       const sort = opts?.sort ?? currentSort;
       const period = opts?.period ?? topPeriod;
@@ -490,6 +569,7 @@ export const App: React.FC = () => {
       setLoadMoreRetryAt(0);
       setPendingFeed(createEmptyPendingFeedSnapshot());
 
+      const started = performance.now();
       const trace = `request=${reqGen} sort=${sort} source=${opts?.reason ?? "view"}`;
       if (opts?.reason) diagLog("INFO", "NETWORK", "HomeFeed", "开始刷新话题列表", trace);
       try {
@@ -502,17 +582,18 @@ export const App: React.FC = () => {
           username: currentUser?.username,
         });
         if (reqGen !== feedGenerationRef.current) return;
-        if (opts?.reason) diagLog("INFO", "NETWORK", "HomeFeed", "话题列表刷新成功", `${trace} topics=${res.topics.length}`);
+        if (opts?.reason) diagLog("INFO", "NETWORK", "HomeFeed", "话题列表刷新成功", `${trace} topics=${res.topics.length} loadMs=${Math.round(performance.now() - started)}`);
         setTopics(res.topics);
         setFeedPage(0);
         setHasMoreTopics(res.hasMore);
         lastFeedSyncedAtRef.current = Date.now();
       } catch (err: any) {
         if (reqGen !== feedGenerationRef.current) return;
-        verificationBlocked.current.feed = err instanceof SiteError && err.retryReadAfterVerification;
-        if (opts?.reason || verificationBlocked.current.feed) {
+        const waitingForVerification = err instanceof SiteError && err.retryReadAfterVerification;
+        verificationBlocked.current.feed = waitingForVerification ? "blocked" : "idle";
+        if (opts?.reason || waitingForVerification) {
           diagLog("WARN", "NETWORK", "HomeFeed", "话题列表加载未完成",
-            `${trace} status=${err instanceof SiteError ? err.status : "unknown"} waitingForVerification=${verificationBlocked.current.feed}`);
+            `${trace} status=${err instanceof SiteError ? err.status : "unknown"} waitingForVerification=${waitingForVerification}`);
         }
         setFeedRetryAt(serverRetryDeadline(err));
         setFeedErrorIsChallenge429(err instanceof SiteError && err.isChallenge429);
@@ -624,6 +705,7 @@ export const App: React.FC = () => {
         filterSwitch?: boolean;
         trackVisit?: boolean;
         bypassGuard?: boolean;
+        resumeTab?: boolean;
       }
     ): Promise<{ addedReplies?: number; error?: string } | void> => {
       if (
@@ -660,11 +742,15 @@ export const App: React.FC = () => {
           ? null
           : prev
       );
+      homeReaderClosed.current = false;
       verificationBlocked.current.reader = false;
       const seq = ++topicReqSeqRef.current;
-      const nextOnlyOp = opts?.onlyOp ?? false;
-      const nextSummary = !nextOnlyOp && Boolean(opts?.summary);
-      const desiredFloor = opts?.floor ?? null;
+      const savedView = opts?.resumeTab ? tabViews.get(topic.id) : undefined;
+      const nextOnlyOp = savedView?.onlyOp ?? opts?.onlyOp ?? false;
+      const nextSummary = savedView?.summaryFilter ?? (!nextOnlyOp && Boolean(opts?.summary));
+      const resumeFloor = preferences.keepOpenTopics && !opts?.inPlace && !opts?.filterSwitch && !opts?.forceRefresh
+        ? openFloors.current.get(topic.id) : undefined;
+      const desiredFloor = opts?.floor ?? (resumeFloor && resumeFloor > 1 ? resumeFloor : null);
       const curDetail = activeDetailRef.current;
       const isInPlace = Boolean(
         opts?.inPlace &&
@@ -704,6 +790,7 @@ export const App: React.FC = () => {
         }
         setReaderFilterLoading(true);
       } else if (!isInPlace) {
+        setHomeResumeTop(savedView?.scrollTop);
         setActiveSummary(topic);
         setOnlyOpFilter(nextOnlyOp);
         setSummaryFilter(nextSummary);
@@ -728,6 +815,13 @@ export const App: React.FC = () => {
             views: topic.views,
           });
         }
+      }
+
+      if (savedView) {
+        setReaderLoading(false);
+        setActiveDetail(savedView.detail);
+        setTargetJumpNonce(n => n + 1);
+        return;
       }
 
       if (!isFilterSwitch && instantCached) {
@@ -891,6 +985,7 @@ export const App: React.FC = () => {
       }
     },
     [
+      preferences.keepOpenTopics, tabViews,
       activeDetail?.id,
       activeSummary?.id,
       currentTab,
@@ -915,6 +1010,7 @@ export const App: React.FC = () => {
         inPlace?: boolean;
         filterSwitch?: boolean;
         bypassGuard?: boolean;
+        resumeTab?: boolean;
       }
     ): Promise<{ addedReplies?: number; error?: string } | void> => {
       if (
@@ -953,9 +1049,12 @@ export const App: React.FC = () => {
       );
       verificationBlocked.current.message = false;
       const seq = ++msgReqSeqRef.current;
-      const nextOnlyOp = opts?.onlyOp ?? false;
-      const nextSummary = !nextOnlyOp && Boolean(opts?.summary);
-      const desiredFloor = opts?.floor ?? null;
+      const savedView = opts?.resumeTab ? tabViews.get(topic.id) : undefined;
+      const nextOnlyOp = savedView?.onlyOp ?? opts?.onlyOp ?? false;
+      const nextSummary = savedView?.summaryFilter ?? (!nextOnlyOp && Boolean(opts?.summary));
+      const resumeFloor = preferences.keepOpenTopics && !opts?.inPlace && !opts?.filterSwitch && !opts?.forceRefresh
+        ? openFloors.current.get(topic.id) : undefined;
+      const desiredFloor = opts?.floor ?? (resumeFloor && resumeFloor > 1 ? resumeFloor : null);
       const curMsgDetail = msgDetailRef.current;
       const isInPlace = Boolean(
         opts?.inPlace &&
@@ -989,6 +1088,7 @@ export const App: React.FC = () => {
         }
         setMsgFilterLoading(true);
       } else if (!isInPlace) {
+        setMessageResumeTop(savedView?.scrollTop);
         setMsgSummary(topic);
         setMsgOnlyOp(nextOnlyOp);
         setMsgSummaryFilter(nextSummary);
@@ -1011,6 +1111,13 @@ export const App: React.FC = () => {
           replyCount: topic.replyCount,
           views: topic.views,
         });
+      }
+
+      if (savedView) {
+        setMsgReaderLoading(false);
+        setMsgDetail(savedView.detail);
+        setMsgJumpNonce(n => n + 1);
+        return;
       }
 
       if (!isInPlace && !isFilterSwitch && (opts?.forceRefresh || msgDetail?.id !== topic.id)) {
@@ -1093,7 +1200,7 @@ export const App: React.FC = () => {
         }
       }
     },
-    [msgDetail?.id, msgSummary?.id, currentTab, isWideLayout, msgReaderError, msgOnlyOp, msgSummaryFilter]
+    [preferences.keepOpenTopics, tabViews, msgDetail?.id, msgSummary?.id, currentTab, isWideLayout, msgReaderError, msgOnlyOp, msgSummaryFilter]
   );
 
   const makeSummaryById = useCallback(
@@ -1331,11 +1438,19 @@ export const App: React.FC = () => {
   syncFromRustStateRef.current = syncFromRustState;
   const loadFeedRef = useRef(loadFeed);
   loadFeedRef.current = loadFeed;
+  const homeFeedVisible = inMainApp && currentTab === "HOME" && (isWideLayout ? !feedCollapsed : !narrowShowingReader);
   const recoverVerifiedView = useRef<() => Promise<void>>(async () => {});
   recoverVerifiedView.current = async () => {
     if (!isAuthorized && !isGuestMode) return;
     const readerVisible = isWideLayout || narrowShowingReader;
     const blocked = verificationBlocked.current;
+    if (blocked.feed === "blocked" || blocked.more === "blocked") {
+      if (!homeFeedVisible) {
+        diagLog("INFO", "NETWORK", "HomeFeed", "站点验证已通过，列表显示时重试", `tab=${currentTab} read=${blocked.feed === "blocked" ? "feed" : "more"}`);
+      }
+      if (blocked.feed === "blocked") blocked.feed = "ready";
+      if (blocked.more === "blocked") blocked.more = "ready";
+    }
     if (isWideLayout && currentTab === "MESSAGES" && blocked.message && msgSummary && msgReaderError && !msgReaderLoading) {
       await openMessageTopic(msgSummary, { floor: msgTargetFloor, inPlace: true, onlyOp: msgOnlyOp, summary: msgSummaryFilter, forceRefresh: true });
       return;
@@ -1346,13 +1461,7 @@ export const App: React.FC = () => {
     if (readerVisible && blocked.reader && activeSummary && readerError && !readerLoading) {
       reads.push(openTopic(activeSummary, { floor: targetFloor, inPlace: true, onlyOp: onlyOpFilter, summary: summaryFilter, forceRefresh: true, trackVisit: false }));
     }
-    if (currentTab === "HOME" && (isWideLayout || !narrowShowingReader)) {
-      if (blocked.feed && feedError && !feedLoading) {
-        reads.push(loadFeed({ silent: topics.length > 0, reason: "verification" }));
-      } else if (blocked.more && loadMoreError) {
-        reads.push(handleLoadMoreTopics());
-      }
-    }
+    reads.push(retryVerifiedHomeFeed());
     await Promise.all(reads);
   };
   const bootRanRef = useRef(false);
@@ -1580,15 +1689,15 @@ export const App: React.FC = () => {
 
   // Calmly auto-open first regular topic on wide screen HOME without firing cold-start visit-tracking burst
   useEffect(() => {
-    if (inMainApp && isWideLayout && !activeSummary && topics.length > 0 && currentTab === "HOME") {
+    if (inMainApp && isWideLayout && preferences.autoOpenFirstTopic === true && !homeReaderClosed.current && !activeSummary && topics.length > 0 && currentTab === "HOME") {
       const first = topics.find((t) => !t.pinned) ?? topics[0];
       if (!first) return;
       const timer = setTimeout(() => {
-        openTopic(first, { trackVisit: false });
+        if (!homeReaderClosed.current) void openTopic(first, { trackVisit: false });
       }, 150);
       return () => clearTimeout(timer);
     }
-  }, [inMainApp, isWideLayout, activeSummary, topics, currentTab, openTopic]);
+  }, [inMainApp, isWideLayout, preferences.autoOpenFirstTopic, activeSummary, topics, currentTab, openTopic]);
 
   const feedPollCtxRef = useRef({
     currentTab,
@@ -1756,7 +1865,10 @@ export const App: React.FC = () => {
     };
   }, []);
 
+  const canToggleFeed = isWideLayout && (currentTab === "HOME" || currentTab === "MESSAGES") &&
+    (feedCollapsed || Boolean(visibleTopic));
   const toggleFeedCollapse = useCallback(() => {
+    if (!canToggleFeed) return;
     if (paneAnimTimerRef.current) clearTimeout(paneAnimTimerRef.current);
     document.documentElement.classList.add("lindo-pane-animating");
     paneAnimTimerRef.current = setTimeout(() => {
@@ -1764,15 +1876,8 @@ export const App: React.FC = () => {
       document.documentElement.classList.remove("lindo-pane-animating");
     }, 225);
 
-    setFeedCollapsed((prev) => {
-      const next = !prev;
-      if (next && currentTab === "HOME" && !activeSummary && topics.length > 0) {
-        const first = topics.find((t) => !t.pinned) ?? topics[0];
-        if (first) void openTopic(first, { trackVisit: false });
-      }
-      return next;
-    });
-  }, [currentTab, activeSummary, topics, openTopic]);
+    setFeedCollapsed(prev => !prev);
+  }, [canToggleFeed]);
 
   // Global keyboard shortcuts
   useEffect(() => {
@@ -2027,7 +2132,7 @@ export const App: React.FC = () => {
 
   const handleLoadMoreTopics = useCallback(async () => {
     if (loadingMoreTopics || !hasMoreTopics || feedLoading) return;
-    verificationBlocked.current.more = false;
+    verificationBlocked.current.more = "idle";
     setLoadingMoreTopics(true);
     setLoadMoreError(null);
     setLoadMoreErrorIsChallenge429(false);
@@ -2053,7 +2158,7 @@ export const App: React.FC = () => {
       setHasMoreTopics(res.hasMore);
     } catch (err: any) {
       if (generation !== feedGenerationRef.current) return;
-      verificationBlocked.current.more = err instanceof SiteError && err.retryReadAfterVerification;
+      verificationBlocked.current.more = err instanceof SiteError && err.retryReadAfterVerification ? "blocked" : "idle";
       setLoadMoreRetryAt(serverRetryDeadline(err));
       setLoadMoreErrorIsChallenge429(err instanceof SiteError && err.isChallenge429);
       setLoadMoreError(err?.message || "加载更多失败");
@@ -2072,8 +2177,22 @@ export const App: React.FC = () => {
     currentUser?.username,
   ]);
 
+  const retryVerifiedHomeFeed = useCallback(async () => {
+    if (!homeFeedVisible || feedLoading) return;
+    const blocked = verificationBlocked.current;
+    // Each read consumes its ready state before sending the request. Another challenge needs a new confirmation.
+    if (blocked.feed === "ready") {
+      await loadFeed({ silent: topics.length > 0, reason: "verification" });
+    } else if (blocked.more === "ready") {
+      await handleLoadMoreTopics();
+    }
+  }, [homeFeedVisible, feedLoading, loadFeed, topics.length, handleLoadMoreTopics]);
+
+  useEffect(() => { void retryVerifiedHomeFeed(); }, [retryVerifiedHomeFeed]);
+
   const updatePreferences = useCallback(
     (next: UserPreferences) => {
+      if (!preferences.autoOpenFirstTopic && next.autoOpenFirstTopic) homeReaderClosed.current = false;
       const themeChanged =
         next.appearance !== preferences.appearance ||
         next.themeOption !== preferences.themeOption;
@@ -2178,6 +2297,67 @@ export const App: React.FC = () => {
     return <div className="h-screen w-screen" style={{ backgroundColor: "var(--canvas)" }} />;
   }
 
+  const closeOpenTopic = (id: number, activeId?: number) => {
+    const index = openTopics.findIndex(t => t.id === id);
+    const multi = Boolean(preferences.keepOpenTopics);
+    if (multi ? index < 0 : activeId !== id) return;
+    const neighbour = multi ? openTopics[index + 1] ?? openTopics[index - 1] : undefined;
+    const close = () => {
+      if (lastOpenTopic.current?.id === id) lastOpenTopic.current = null;
+      openFloors.current.delete(id);
+      tabViews.delete(id);
+      setOpenTopics(previous => previous.filter(t => t.id !== id));
+      if (multi) {
+        setHomeReaderHistory(history => history.filter(entry => entry.summary.id !== id));
+        setMsgReaderHistory(history => history.filter(entry => entry.summary.id !== id));
+      } else if (viewingMessage) setMsgReaderHistory([]);
+      else setHomeReaderHistory([]);
+
+      // Both wide panes remember their own selection. Clear even a hidden pane
+      // pointing at this tab, so returning to it cannot resurrect the closed topic.
+      if ((multi || !viewingMessage) && activeSummaryRef.current?.id === id) {
+        homeReaderClosed.current = true;
+        ++topicReqSeqRef.current;
+        setActiveSummary(null);
+        setActiveDetail(null);
+        setReaderLoading(false);
+        setReaderFilterLoading(false);
+        setReaderError(null);
+        verificationBlocked.current.reader = false;
+      }
+      if ((multi || viewingMessage) && msgSummaryRef.current?.id === id) {
+        ++msgReqSeqRef.current;
+        setMsgSummary(null);
+        setMsgDetail(null);
+        setMsgReaderLoading(false);
+        setMsgFilterLoading(false);
+        setMsgReaderError(null);
+        verificationBlocked.current.message = false;
+      }
+      setComposerReq(req => req?.topicId === id ? null : req);
+      if (activeId !== id) return;
+      if (neighbour) {
+        if (currentTab === "MESSAGES" && isWideLayout) void openMessageTopic(neighbour, { bypassGuard: true, resumeTab: true });
+        else void openTopic(neighbour, { bypassGuard: true, resumeTab: true });
+      } else {
+        setNarrowShowingReader(false);
+        setFeedCollapsed(false);
+      }
+    };
+    const editor = composerReqRef.current;
+    if (editor?.topicId && (editor.topicId === id || activeId === id) && composerExitGuardRef.current) {
+      composerExitGuardRef.current(close);
+    } else close();
+  };
+
+  const renderOpenTopics = (activeId?: number) => preferences.keepOpenTopics && (
+    <OpenTopicBar topics={openTopics} activeId={activeId}
+      onSelect={(topic) => {
+        if (currentTab === "MESSAGES" && isWideLayout) void openMessageTopic(topic, { resumeTab: true });
+        else void openTopic(topic, { resumeTab: true });
+      }}
+      onRemove={(id) => closeOpenTopic(id, activeId)} />
+  );
   const activeRightSummary = currentTab === "MESSAGES" ? msgSummary : activeSummary;
   const activeRightDetail = currentTab === "MESSAGES" ? msgDetail : activeDetail;
   const activeRightLoading = currentTab === "MESSAGES" ? msgReaderLoading : readerLoading;
@@ -2193,7 +2373,7 @@ export const App: React.FC = () => {
     position: "before" | "after" | "replace"
   ) => {
     const updater = (prev: TopicDetailModel | null) => {
-      if (!prev) return prev;
+      if (!prev || prev.id !== activeRightSummary?.id) return prev;
       if (position === "replace") return { ...prev, posts: incoming };
       const map = new Map(prev.posts.map((p) => [p.id, p]));
       for (const item of incoming) {
@@ -2212,9 +2392,9 @@ export const App: React.FC = () => {
     updater: (prev: TopicDetailModel) => TopicDetailModel
   ) => {
     if (currentTab === "MESSAGES") {
-      setMsgDetail((prev) => (prev ? updater(prev) : prev));
+      setMsgDetail((prev) => (prev && prev.id === msgSummary?.id ? updater(prev) : prev));
     } else {
-      setActiveDetail((prev) => (prev ? updater(prev) : prev));
+      setActiveDetail((prev) => (prev && prev.id === activeSummary?.id ? updater(prev) : prev));
     }
   };
 
@@ -2293,10 +2473,12 @@ export const App: React.FC = () => {
             };
             if (isWideLayout && currentTab === "MESSAGES" && msgDetail?.id === topicId) {
               setMsgDetail(update);
+              setMessageResumeTop(undefined);
               setMsgTargetFloor(post.postNumber);
               setMsgJumpNonce((n) => n + 1);
             } else if (activeDetail?.id === topicId) {
               setActiveDetail(update);
+              setHomeResumeTop(undefined);
               setTargetFloor(post.postNumber);
               setTargetJumpNonce((n) => n + 1);
             }
@@ -2338,12 +2520,15 @@ export const App: React.FC = () => {
         <>
           {/* 左侧导航栏 */}
           <SideRail
+            onOpenSearch={() => setShowGlobalSearch(true)}
+            navOrder={preferences.navOrder}
             currentTab={currentTab}
             isDark={isDark}
+            chatUnread={chatUnread}
             unreadCount={unreadCount}
             hasUpdate={Boolean(updateInfo?.hasUpdate)}
             isMacos={platform === "macos"}
-            showFeedToggle={isWideLayout && (currentTab === "HOME" || currentTab === "MESSAGES")}
+            showFeedToggle={canToggleFeed}
             feedCollapsed={feedCollapsed}
             cfAttentionNeeded={cfAttentionNeeded && !cfAttentionDismissed}
             connectionPending={connectionPending}
@@ -2355,6 +2540,20 @@ export const App: React.FC = () => {
                 setNarrowShowingReader(false);
                 if (feedCollapsed) setFeedCollapsed(false);
                 return;
+              }
+              if (preferences.keepOpenTopics && visibleTopic) {
+                const floor = openFloors.current.get(visibleTopic.id);
+                if (floor) {
+                  if (currentTab === "MESSAGES" && isWideLayout) {
+                    setMessageResumeTop(tabViews.get(visibleTopic.id)?.scrollTop);
+                    setMsgTargetFloor(floor);
+                    setMsgTargetFloorHighlight(false);
+                  } else {
+                    setHomeResumeTop(tabViews.get(visibleTopic.id)?.scrollTop);
+                    setTargetFloor(floor);
+                    setTargetFloorHighlight(false);
+                  }
+                }
               }
               setCurrentTab(tab);
               setNarrowShowingReader(false);
@@ -2512,6 +2711,7 @@ export const App: React.FC = () => {
                       isDark={isDark}
                       currentUser={currentUser}
                       selectedTopicId={msgSummary?.id ?? null}
+                      chatUnread={chatUnread}
                       pmRefreshNonce={pmRefreshNonce}
                       initialComposeRecipient={pendingPmRecipient}
                       onConsumeInitialRecipient={() => setPendingPmRecipient(null)}
@@ -2544,6 +2744,7 @@ export const App: React.FC = () => {
                     />
                   ) : (
                     <HomeFeedPane
+                      showHomeMotto={preferences.showHomeMotto}
                       topics={topics}
                       categories={categories}
                       currentSort={currentSort}
@@ -2574,7 +2775,7 @@ export const App: React.FC = () => {
                       onSelectTag={setSelectedTag}
                       onSelectTopic={(t, resumeFloor) => {
                         setHomeReaderHistory([]);
-                        openTopic(t, { floor: resumeFloor ?? null });
+                        openTopic(t, { floor: resumeFloor ?? null, resumeTab: true });
                       }}
                       onRefresh={() => {
                         markManualRetryIntent();
@@ -2664,7 +2865,11 @@ export const App: React.FC = () => {
                 {/* 宽屏右栏：上方可滚动阅读器 + 下方可拖拽半屏回复抽屉（上下同步联动、零遮挡） */}
                 <div className="relative flex flex-1 min-w-0 h-full flex-col">
                   <div className="relative flex flex-1 min-h-0 flex-col">
+                    {renderOpenTopics(activeRightSummary?.id)}
                     <TopicReaderPane
+                      onViewportFloor={preferences.keepOpenTopics ? rememberOpenFloor : undefined}
+                      onViewportScroll={preferences.keepOpenTopics ? rememberTabScroll : undefined}
+                      resumeScrollTop={viewingMessage ? messageResumeTop : homeResumeTop}
                       pauseLiveUpdates={pauseTimings || Boolean(composerReq || guestPrompt) || showAuthModal || showQrLoginModal || authCompleting || switchingBusy}
                       summary={activeRightSummary}
                       detail={activeRightDetail}
@@ -2707,10 +2912,11 @@ export const App: React.FC = () => {
                           : homeReaderHistory[homeReaderHistory.length - 1]?.summary.title ?? null
                       }
                       onGoBackHistory={goBackInReaderHistory}
+                      onCloseTopic={!preferences.keepOpenTopics && activeRightSummary ? () => closeOpenTopic(activeRightSummary.id, activeRightSummary.id) : undefined}
                       emptyPlaceholderText={
                         currentTab === "MESSAGES"
                           ? "选择左侧消息开始阅读"
-                          : "选择左侧话题开始阅读"
+                          : undefined
                       }
                       onBack={() => {}}
                       onRefresh={(opts) => {
@@ -2798,6 +3004,7 @@ export const App: React.FC = () => {
                 isDark={isDark}
                 currentUser={currentUser}
                 selectedTopicId={null}
+                chatUnread={chatUnread}
                 pmRefreshNonce={pmRefreshNonce}
                 initialComposeRecipient={pendingPmRecipient}
                 onConsumeInitialRecipient={() => setPendingPmRecipient(null)}
@@ -2830,6 +3037,8 @@ export const App: React.FC = () => {
               />
             ) : (
               <HomeFeedPane
+                openTopicBar={renderOpenTopics()}
+                showHomeMotto={preferences.showHomeMotto}
                 topics={topics}
                 categories={categories}
                 currentSort={currentSort}
@@ -2858,7 +3067,7 @@ export const App: React.FC = () => {
                 onSelectTopPeriod={setTopPeriod}
                 onSelectCategory={handleSelectHomeCategory}
                 onSelectTag={setSelectedTag}
-                onSelectTopic={(t, resumeFloor) => openTopic(t, { floor: resumeFloor ?? null })}
+                onSelectTopic={(t, resumeFloor) => openTopic(t, { floor: resumeFloor ?? null, resumeTab: true })}
                 onRefresh={() => { markManualRetryIntent(); void loadFeed({ reason: "manual" }); }}
                 onApplyPendingNew={applyPendingNewTopicsNow}
                 onLoadMore={handleLoadMoreTopics}
@@ -2876,10 +3085,14 @@ export const App: React.FC = () => {
             )}
             {!isWideLayout && narrowShowingReader && activeSummary && (
               <div
-                className="absolute inset-0 z-20 flex min-w-0 h-full"
+                className="absolute inset-0 z-20 flex flex-col min-w-0 h-full"
                 style={{ backgroundColor: "var(--canvas)" }}
               >
+                {renderOpenTopics(activeSummary.id)}
                 <TopicReaderPane
+                  onViewportFloor={preferences.keepOpenTopics ? rememberOpenFloor : undefined}
+                  onViewportScroll={preferences.keepOpenTopics ? rememberTabScroll : undefined}
+                  resumeScrollTop={homeResumeTop}
                   pauseLiveUpdates={pauseTimings || Boolean(composerReq || guestPrompt) || showAuthModal || showQrLoginModal || authCompleting || switchingBusy}
                   summary={activeSummary}
                   detail={activeDetail}
@@ -2907,6 +3120,7 @@ export const App: React.FC = () => {
                   }
                   onGoBackHistory={goBackInReaderHistory}
                   onBack={() => setNarrowShowingReader(false)}
+                  onCloseTopic={!preferences.keepOpenTopics ? () => closeOpenTopic(activeSummary.id, activeSummary.id) : undefined}
                   onRefresh={(opts) => {
                     markManualRetryIntent();
                     return openTopic(activeSummary, {
@@ -2933,7 +3147,7 @@ export const App: React.FC = () => {
                   }
                   onAppendPosts={(incoming, position) => {
                     setActiveDetail((prev) => {
-                      if (!prev) return prev;
+                      if (!prev || prev.id !== activeSummary.id) return prev;
                       if (position === "replace") return { ...prev, posts: incoming };
                       const map = new Map(prev.posts.map((p) => [p.id, p]));
                       for (const item of incoming) {
@@ -2948,7 +3162,7 @@ export const App: React.FC = () => {
                     });
                   }}
                   onUpdateDetail={(updater) => {
-                    setActiveDetail((prev) => (prev ? updater(prev) : prev));
+                    setActiveDetail((prev) => (prev && prev.id === activeSummary?.id ? updater(prev) : prev));
                   }}
                   onRemovePost={(postId) => {
                     setActiveDetail((prev) =>
@@ -3143,8 +3357,12 @@ export const App: React.FC = () => {
       )}
 
       {/* 全局搜索弹窗 */}
-      {showGlobalSearch && (
+      {inMainApp && showGlobalSearch !== null && (
         <GlobalSearchModal
+          key={isAuthorized ? "user:" + (currentUser?.username ?? "").toLowerCase() : "guest"}
+          historyOwner={isAuthorized ? "user:" + (currentUser?.username ?? "").toLowerCase() : "guest"}
+          readFloors={readFloors}
+          visible={showGlobalSearch}
           categories={categories}
           lastVerifiedAtMs={lastVerifiedAtMs}
           onTriggerVerify={handleReactiveVerify}
@@ -3268,7 +3486,7 @@ export const App: React.FC = () => {
           className="fixed inset-0 z-50 flex flex-col items-center justify-center"
           style={{ backgroundColor: "color-mix(in srgb, var(--canvas) 92%, transparent)" }}
         >
-          <img src="/brand/lingdu-connecting.svg" alt="" className="mb-3 h-16 w-16 animate-pulse" />
+          <MascotIllustration pose="waiting" sizePx={64} className="mb-3" />
           <span className="text-[13.5px] font-medium" style={{ color: "var(--ink-primary)" }}>
             {switchingBusy ? "切换中" : "登录中"}
           </span>

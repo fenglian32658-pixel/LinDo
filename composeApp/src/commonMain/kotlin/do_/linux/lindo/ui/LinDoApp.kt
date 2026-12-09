@@ -19,6 +19,7 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.saveable.rememberSaveable
 import coil3.disk.directory
@@ -137,6 +138,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.key
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
@@ -911,7 +913,6 @@ private fun LinearPulseLoadingFooter(
         shouldOfferChallenge429ManualVerifyAction(
             message = errorText,
             isChallenge429 = errorIsChallenge429,
-            verifyAttentionNeeded = do_.linux.lindo.core.network.NetworkPolicyEngine.verifyAttentionNeeded,
             hasActiveRateLimitCountdown = hasActiveCountdown
         )
     val currentOnLoadMore by androidx.compose.runtime.rememberUpdatedState(onLoadMore)
@@ -2057,7 +2058,6 @@ internal fun LinDoApp(
     }
     var primaryLoginRunning by remember { mutableStateOf(false) }
     var showGlobalSearchSheet by remember { mutableStateOf(false) }
-    var savedGlobalSearchState by remember { mutableStateOf<GlobalSearchSessionState?>(null) }
     var returnToGlobalSearchAfterInspect by remember { mutableStateOf(false) }
     var showCreateTopicSheet by remember { mutableStateOf(false) }
     var showNotificationsSheet by remember { mutableStateOf(false) }
@@ -2106,6 +2106,18 @@ internal fun LinDoApp(
     val isAuthorized = remember(authVersion, globalAuthTick) { UserApiKeyAuthManager.isAuthorized() }
     val currentUser = remember(authVersion, globalAuthTick, fullUserProfile) { UserApiKeyAuthManager.currentUser }
 
+    val searchOwner = if (isAuthorized) "user:" + currentUser?.username.orEmpty().lowercase() else "guest"
+    var savedGlobalSearchState by remember(searchOwner) { mutableStateOf<GlobalSearchSessionState?>(null) }
+    val keepOpenTopics = CommunityCustomization.preferences.keepOpenTopics
+    val autoOpenFirstTopic = CommunityCustomization.preferences.autoOpenFirstTopic
+    var readerClosed by remember(currentUser?.username, isAuthorized, autoOpenFirstTopic) { mutableStateOf(false) }
+    val openTabs = remember(keepOpenTopics, currentUser?.username, isAuthorized) {
+        if (keepOpenTopics) OpenTopicTabs() else null
+    }
+    var resumedTabView by remember(openTabs) { mutableStateOf<OpenTopicView?>(null) }
+    LaunchedEffect(keepOpenTopics) {
+        activeTopicSummary?.let { openTabs?.open(it) }
+    }
     val feedListState = rememberLazyListState()
     val scope = rememberCoroutineScope()
     val rootKeyboardController = LocalSoftwareKeyboardController.current
@@ -2141,6 +2153,9 @@ internal fun LinDoApp(
         windowOtp = null
         networkOpenedPageGeneration = null
         embeddedPageGeneration++
+        if (url.endsWith("#lindo-verify", ignoreCase = true)) {
+            LinDoDiagnosticLogger.info(DiagnosticCategory.NETWORK, "SiteVerify", "请求打开站点确认窗口")
+        }
         activeWebLoginUrl = url
     }
     fun finishVerifyWaiters(result: VerificationDialogResult) {
@@ -2161,8 +2176,10 @@ internal fun LinDoApp(
         scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
             var result = VerificationDialogResult.Expired
             try {
+                val started = kotlin.time.TimeSource.Monotonic.markNow()
                 val ready = check(explicitRetry)
                 if (generation != UserApiKeyAuthManager.sessionGeneration) return@launch
+                LinDoDiagnosticLogger.info(DiagnosticCategory.NETWORK, "ForumRecovery", "论坛连接检查完成 (ready=$ready, checkMs=${started.elapsedNow().inWholeMilliseconds})")
                 result = if (ready) VerificationDialogResult.Passed else VerificationDialogResult.Unavailable
                 if (ready) {
                     do_.linux.lindo.core.network.NetworkPolicyEngine.clearVerifyAttentionAndSnooze()
@@ -2346,15 +2363,13 @@ internal fun LinDoApp(
         }
     }
 
-    fun openFreshGlobalSearch() {
-        savedGlobalSearchState = null
+    fun openGlobalSearch() {
         returnToGlobalSearchAfterInspect = false
         showGlobalSearchSheet = true
     }
 
     fun dismissCoveringSheets() {
         showGlobalSearchSheet = false
-        savedGlobalSearchState = null
         returnToGlobalSearchAfterInspect = false
         showNotificationsSheet = false
         showActivitiesSheet = false
@@ -2757,7 +2772,8 @@ internal fun LinDoApp(
         isManualRetry: Boolean = false,
         bypassCache: Boolean = false,
         bypassComposerGuard: Boolean = false,
-        returnSheet: MobileDetailReturnSheet? = null
+        returnSheet: MobileDetailReturnSheet? = null,
+        resumeTab: Boolean = false
     ) {
         if (topic.id <= 0) return
         if (!isAuthorized && topic.categoryId > 0) {
@@ -2792,11 +2808,15 @@ internal fun LinDoApp(
                     isManualRetry = isManualRetry,
                     bypassCache = bypassCache,
                     bypassComposerGuard = true,
-                    returnSheet = returnSheet
+                    returnSheet = returnSheet,
+                    resumeTab = resumeTab
                 )
             }
             return
         }
+        val destinationFloor = targetPostNumber ?: if (!isManualRetry && !bypassCache) openTabs?.floor(topic.id)?.takeIf { it > 1 } else null
+        readerClosed = false
+        openTabs?.open(topic)
         val hadDetailError = activeTopicSummary?.id == topic.id && activeTopicDetail?.loadError != null
         val wasMobileShowingDetail = mobileShowingDetail
         detailLoadJob?.cancel()
@@ -2809,8 +2829,20 @@ internal fun LinDoApp(
         } else if (!wasMobileShowingDetail) {
             mobileDetailReturnSheet = null
         }
+        val savedView = if (resumeTab) openTabs?.view(topic.id) else null
+        resumedTabView = savedView
+        if (savedView != null) {
+            targetFloorJumpNonce++
+            activeTopicSummary = topic
+            activeTargetPostNumber = null
+            activeTopicDetail = savedView.detail
+            isLoadingDetail = false
+            if (isWideLayout) currentTab = MainTab.HOME
+            mobileShowingDetail = true
+            return
+        }
         val nowOpenMs = System.currentTimeMillis()
-        if (!isManualRetry && !bypassCache && !hadDetailError && targetPostNumber == null) {
+        if (!isManualRetry && !bypassCache && !hadDetailError && destinationFloor == null) {
             val cachedEntry = topicDetailUiCache[topic.id]
             if (cachedEntry != null &&
                 nowOpenMs - cachedEntry.first <= 90_000L &&
@@ -2839,7 +2871,7 @@ internal fun LinDoApp(
             activeTopicDetail = null
         }
         activeTopicSummary = topic
-        activeTargetPostNumber = targetPostNumber
+        activeTargetPostNumber = destinationFloor
         if (isWideLayout) currentTab = MainTab.HOME
         mobileShowingDetail = true
         val prevOpenMs = lastTopicOpenDispatchedAtMs
@@ -2862,12 +2894,12 @@ internal fun LinDoApp(
                     topicId = topic.id,
                     summaryFallback = topic,
                     trackVisit = shouldTrackVisit,
-                    targetPostNumber = targetPostNumber
+                    targetPostNumber = destinationFloor
                 )
                 val loaded = if (result.unavailable && targetPostNumber != null && targetPostNumber > 1) {
                     LinuxDoRepository.fetchTopicDetail(topic.id, topic, trackVisit = false)
                 } else result
-                if (!loaded.unavailable && loaded.loadError == null && loaded.posts.isNotEmpty() && targetPostNumber == null) {
+                if (!loaded.unavailable && loaded.loadError == null && loaded.posts.isNotEmpty() && destinationFloor == null) {
                     topicDetailUiCache[topic.id] = System.currentTimeMillis() to loaded
                     while (topicDetailUiCache.size > 28) {
                         val eldestKey = topicDetailUiCache.keys.firstOrNull() ?: break
@@ -2904,6 +2936,39 @@ internal fun LinDoApp(
                 }
             }
         }
+    }
+
+    fun closeTopic(id: Int) {
+        if (activeTopicSummary?.id != id) {
+            openTabs?.remove(id)
+            return
+        }
+        readerComposerExitInterceptor.guardNavigation {
+            val topics = openTabs?.topics
+            val index = topics?.indexOfFirst { it.id == id } ?: -1
+            val neighbour = if (topics != null && index >= 0) topics.getOrNull(index + 1) ?: topics.getOrNull(index - 1) else null
+            openTabs?.remove(id)
+            if (neighbour != null) {
+                openTopic(neighbour, bypassComposerGuard = true, resumeTab = true)
+            } else {
+                readerClosed = true
+                detailLoadJob?.cancel()
+                resumedTabView = null
+                activeTopicSummary = null
+                activeTopicDetail = null
+                activeTargetPostNumber = null
+                isLoadingDetail = false
+                isFeedPaneCollapsed = false
+                if (mobileShowingDetail) closeMobileTopicDetail()
+            }
+        }
+    }
+
+    val closeSingleTopic: (() -> Unit)? = activeTopicSummary?.takeUnless { keepOpenTopics }?.let { topic ->
+        { closeTopic(topic.id) }
+    }
+    val topicBar: (@Composable (Int?) -> Unit)? = openTabs?.let { tabs ->
+        { activeId -> OpenTopicBar(tabs, activeId, select = { openTopic(it, resumeTab = true) }, close = ::closeTopic) }
     }
 
     fun switchMainTabSafely(targetTab: MainTab) {
@@ -3385,6 +3450,18 @@ internal fun LinDoApp(
     // P1-13: 前台克制 Discourse MessageBus 实时同步（未读通知计数 + 当前正在阅读的话题新回复推送）
     val msgBusUserId = fullUserProfile?.id?.takeIf { it > 0 } ?: currentUser?.userId?.takeIf { it > 0 }
     val msgBusForeground = UserPresenceService.isForegroundState
+    val chatUser = currentUser?.username?.takeIf { isAuthorized }
+    val chatUserId = currentUser?.userId?.takeIf { it > 0 }
+        ?: fullUserProfile?.takeIf { it.username == chatUser }?.id?.takeIf { it > 0 }
+    var chatUnread by remember(chatUser, chatUserId) { mutableStateOf(false) }
+    val chatVisible = msgBusForeground && activeWebLoginUrl == null && !showSiteVerifySheet && !authCompleting && !SavedAccounts.busy
+    LaunchedEffect(chatUser, chatUserId, chatVisible) {
+        if (chatUser != null && chatUserId != null && chatVisible) {
+            do_.linux.lindo.core.network.directChatUnreadUpdates(fetch = {
+                LinuxDoRepository.fetchDirectChatSnapshot(chatUserId, chatUser)
+            }).collect { chatUnread = it }
+        }
+    }
     LaunchedEffect(msgBusForeground) {
         if (msgBusForeground) {
             do_.linux.lindo.core.network.discourseMessageBus.onForegroundResumed()
@@ -3974,7 +4051,6 @@ internal fun LinDoApp(
                 }
                 showGlobalSearchSheet -> {
                     showGlobalSearchSheet = false
-                    savedGlobalSearchState = null
                     true
                 }
                 showCreateTopicSheet -> {
@@ -4420,10 +4496,12 @@ internal fun LinDoApp(
                     LaunchedEffect(useWideLayout) {
                         if (!useWideLayout) isFeedPaneCollapsed = false
                     }
-                    LaunchedEffect(useWideLayout, isAuthorized, isGuestMode, topics.isNotEmpty()) {
-                        if (!useWideLayout || (!isAuthorized && !isGuestMode) || activeTopicSummary != null) return@LaunchedEffect
+                    LaunchedEffect(useWideLayout, autoOpenFirstTopic, currentTab, isAuthorized, isGuestMode, topics.isNotEmpty()) {
+                        if (!useWideLayout || !autoOpenFirstTopic || readerClosed || currentTab != MainTab.HOME ||
+                            (!isAuthorized && !isGuestMode) || activeTopicSummary != null) return@LaunchedEffect
                         val first = topics.firstOrNull { !it.pinned } ?: topics.firstOrNull() ?: return@LaunchedEffect
                         activeTopicSummary = first
+                        openTabs?.open(first)
                         detailLoadJob = scope.launch {
                             isLoadingDetail = true
                             try {
@@ -4478,11 +4556,12 @@ internal fun LinDoApp(
                             if (!mobileWideNav) DesktopSideRail(
                                 currentTab = currentTab,
                                 isDarkTheme = isDarkTheme,
+                                chatUnread = chatUnread,
                                 unreadCount = effectiveUnreadCount,
                                 hasUpdate = AppUpdateManager.latestInfo?.hasUpdate == true,
                                 compactWidth = isCompactWideRail,
                                 topWindowInset = macTitleBarInset,
-                                showFeedToggle = currentTab == MainTab.HOME,
+                                showFeedToggle = currentTab == MainTab.HOME && (isFeedPaneCollapsed || activeTopicSummary != null),
                                 isFeedCollapsed = isFeedPaneCollapsed,
                                 onToggleFeedCollapse = {
                                     isFeedPaneCollapsed = !isFeedPaneCollapsed
@@ -4553,6 +4632,7 @@ internal fun LinDoApp(
                                                             .fillMaxHeight()
                                                     ) {
                                                         CommunityHomeFeedPane(
+                                                            openTopicsBar = if (isWideLayout) null else topicBar,
                                                             topics = displayedTopics,
                                                             listState = feedListState,
                                                             selectedTopicId = activeTopicSummary?.id,
@@ -4582,7 +4662,7 @@ internal fun LinDoApp(
                                                             unreadNotificationCount = effectiveUnreadCount,
                                                             onRequestLogin = ::showLoginOptions,
                                                             onSearchChange = { searchQuery = it },
-                                                            onOpenGlobalSearch = ::openFreshGlobalSearch,
+                                                            onOpenGlobalSearch = ::openGlobalSearch,
                                                             onOpenCreateTopic = {
                                                                 if (isAuthorized) {
                                                                     pendingNewTopicDraft = null
@@ -4617,7 +4697,7 @@ internal fun LinDoApp(
                                                             onLoadMore = { loadNextPageTopics() },
                                                             onClearLoadMoreError = { loadMoreError = false },
                                                             onOpenWebUrl = { openWebPage(it) },
-                                                            onSelectTopic = { openTopic(it) },
+                                                            onSelectTopic = { openTopic(it, resumeTab = true) },
                                                             onAvatarClick = { switchMainTabSafely(MainTab.PROFILE) }
                                                         )
                                                     }
@@ -4640,6 +4720,9 @@ internal fun LinDoApp(
                                                     .fillMaxHeight()
                                             ) {
                                                 CommunityTopicReaderPane(
+                                                    openTopicsBar = topicBar,
+                                                    openTabs = openTabs, resumedTabView = resumedTabView,
+                                                    onCloseTopic = closeSingleTopic,
                                                     pauseLiveUpdates = pauseLiveReplies,
                                                     onLivePosts = ::appendLiveReplies,
                                                     onTopicEdited = if (isAuthorized) ::refreshEditedTopic else null,
@@ -4657,7 +4740,7 @@ internal fun LinDoApp(
                                                     navigationDockHeight = navigationDockHeight,
                                                     onFloatingActionsWidth = if (mobileWideNav) ({ readerActionsWidth = it }) else null,
                                                     isFeedPaneCollapsed = isFeedPaneCollapsed,
-                                                    onToggleFeedPaneCollapse = if (mobileWideNav) ({
+                                                    onToggleFeedPaneCollapse = if (mobileWideNav && (isFeedPaneCollapsed || activeTopicSummary != null)) ({
                                                         isFeedPaneCollapsed = !isFeedPaneCollapsed
                                                     }) else null,
                                                     onBack = {},
@@ -4716,13 +4799,14 @@ internal fun LinDoApp(
                                             currentTab = MainTab.HOME
                                             openTopic(topic)
                                         },
-                                        onOpenGlobalSearch = ::openFreshGlobalSearch,
+                                        onOpenGlobalSearch = ::openGlobalSearch,
                                         onOpenWebUrl = { openSmartUrl(it) }
                                     )
                                 }
 
                                 MainTab.MESSAGES -> {
                                     CommunityMessagesScreen(
+                                        chatUnread = chatUnread,
                                         isAuthorized = isAuthorized,
                                         username = fullUserProfile?.username ?: currentUser?.username.orEmpty(),
                                         globalUnreadCount = effectiveUnreadCount,
@@ -4830,6 +4914,7 @@ internal fun LinDoApp(
                             GoogleM3NavigationBar(
                                 currentTab = currentTab,
                                 trailingActionsWidth = readerActionsWidth,
+                                chatUnread = chatUnread,
                                 unreadCount = effectiveUnreadCount,
                                 hasUpdate = AppUpdateManager.latestInfo?.hasUpdate == true,
                                 onSelectTab = ::switchMainTabSafely,
@@ -4862,6 +4947,9 @@ internal fun LinDoApp(
                         ) {
                         if (mobileShowingDetail && activeTopicSummary != null) {
                             CommunityTopicReaderPane(
+                                openTopicsBar = topicBar,
+                                openTabs = openTabs, resumedTabView = resumedTabView,
+                                onCloseTopic = closeSingleTopic,
                                 pauseLiveUpdates = pauseLiveReplies,
                                 onLivePosts = ::appendLiveReplies,
                                 onTopicEdited = if (isAuthorized) ::refreshEditedTopic else null,
@@ -4894,6 +4982,7 @@ internal fun LinDoApp(
                                     when (currentTab) {
                                         MainTab.HOME -> {
                                             CommunityHomeFeedPane(
+                                                openTopicsBar = if (isWideLayout) null else topicBar,
                                                 topics = displayedTopics,
                                                 navigationDockHeight = navigationDockHeight,
                                                 listState = feedListState,
@@ -4922,7 +5011,7 @@ internal fun LinDoApp(
                                                 unreadNotificationCount = effectiveUnreadCount,
                                                 onRequestLogin = ::showLoginOptions,
                                                 onSearchChange = { searchQuery = it },
-                                                onOpenGlobalSearch = ::openFreshGlobalSearch,
+                                                onOpenGlobalSearch = ::openGlobalSearch,
                                                 onOpenCreateTopic = {
                                                     if (isAuthorized) {
                                                         pendingNewTopicDraft = null
@@ -4957,7 +5046,7 @@ internal fun LinDoApp(
                                                 onLoadMore = { loadNextPageTopics() },
                                                 onClearLoadMoreError = { loadMoreError = false },
                                                 onOpenWebUrl = { openWebPage(it) },
-                                                onSelectTopic = { openTopic(it) },
+                                                onSelectTopic = { openTopic(it, resumeTab = true) },
                                                 onAvatarClick = { currentTab = MainTab.PROFILE }
                                             )
                                         }
@@ -4973,13 +5062,14 @@ internal fun LinDoApp(
                                                 onSelectTopic = { topic ->
                                                     openTopic(topic)
                                                 },
-                                                onOpenGlobalSearch = ::openFreshGlobalSearch,
+                                                onOpenGlobalSearch = ::openGlobalSearch,
                                                 onOpenWebUrl = { openSmartUrl(it) }
                                             )
                                         }
 
                                         MainTab.MESSAGES -> {
                                             CommunityMessagesScreen(
+                                                chatUnread = chatUnread,
                                                 isAuthorized = isAuthorized,
                                                 username = fullUserProfile?.username ?: currentUser?.username.orEmpty(),
                                                 globalUnreadCount = effectiveUnreadCount,
@@ -5079,6 +5169,7 @@ internal fun LinDoApp(
 
                                 GoogleM3NavigationBar(
                                     currentTab = currentTab,
+                                    chatUnread = chatUnread,
                                     unreadCount = effectiveUnreadCount,
                                     hasUpdate = AppUpdateManager.latestInfo?.hasUpdate == true,
                                     onSelectTab = {
@@ -5130,14 +5221,14 @@ internal fun LinDoApp(
                     )
                 }
 
-                if (showGlobalSearchSheet) {
+                if (showGlobalSearchSheet) key(searchOwner) {
                     GlobalSearchModalSheet(
+                        historyOwner = searchOwner,
                         initialQuery = searchQuery,
                         savedState = savedGlobalSearchState,
                         onSaveState = { savedGlobalSearchState = it },
                         onDismiss = {
                             showGlobalSearchSheet = false
-                            savedGlobalSearchState = null
                         },
                         onSelectResult = { tid, title, postNum ->
                             showGlobalSearchSheet = false
@@ -5150,7 +5241,6 @@ internal fun LinDoApp(
                         },
                         onSelectTag = { tag ->
                             showGlobalSearchSheet = false
-                            savedGlobalSearchState = null
                             returnToGlobalSearchAfterInspect = false
                             selectTagExternally(tag)
                         }
@@ -5988,6 +6078,7 @@ private fun DesktopSideRail(
     currentTab: MainTab,
     isDarkTheme: Boolean,
     unreadCount: Int = 0,
+    chatUnread: Boolean = false,
     hasUpdate: Boolean = false,
     compactWidth: Boolean = false,
     topWindowInset: Dp = 0.dp,
@@ -5999,8 +6090,7 @@ private fun DesktopSideRail(
     onToggleTheme: () -> Unit
 ) {
     val palette = LocalPalette.current
-    val leftTabs = listOf(MainTab.HOME, MainTab.DISCOVER)
-    val rightTabs = listOf(MainTab.MESSAGES, MainTab.PROFILE)
+    val navOrder = CommunityCustomization.preferences.navOrder
     // macOS 一体化无边框窗口下（topWindowInset > 0），左侧红黄绿交通灯占 ~66dp 宽，侧栏保持 76dp 以确保舒适留白不压分割线
     val railWidth = when {
         topWindowInset > 0.dp -> 76.dp
@@ -6110,6 +6200,9 @@ private fun DesktopSideRail(
                                     )
                                 }
                             }
+                            if (tab == MainTab.MESSAGES && chatUnread) {
+                                ChatUnreadDot(Modifier.align(if (unreadCount > 0) Alignment.TopStart else Alignment.TopEnd))
+                            }
                             if (tab == MainTab.PROFILE && hasUpdate) {
                                 Box(
                                     modifier = Modifier
@@ -6146,45 +6239,47 @@ private fun DesktopSideRail(
                 verticalArrangement = if (isCompactHeight) Arrangement.SpaceBetween else Arrangement.Top
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    leftTabs.forEach { tab -> RailTabItem(tab) }
-
-                    // 中间「+ 发布」入口（38dp 正圆微描边，与上下 56×52 圆角方块导航形成清晰语义区分）
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null
-                            ) { onPublishClick() }
-                            .padding(vertical = if (isCompactHeight) 4.dp else 6.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(if (isCompactHeight) 34.dp else 38.dp)
-                                .clip(CircleShape)
-                                .background(palette.tonalPill)
-                                .border(0.5.dp, palette.brandGold.copy(alpha = 0.32f), CircleShape),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = LinDoIcons.Plus,
-                                contentDescription = LinDoFeedCopy.PUBLISH_NEW_TOPIC_DESC.text,
-                                modifier = Modifier.size(18.5.dp),
-                                tint = palette.brandGold
-                            )
+                    navOrder.forEach { item ->
+                        val tab = item.tab
+                        if (tab != null) {
+                            RailTabItem(tab)
+                        } else {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable(
+                                        interactionSource = remember { MutableInteractionSource() },
+                                        indication = null
+                                    ) { onPublishClick() }
+                                    .padding(vertical = if (isCompactHeight) 4.dp else 6.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(if (isCompactHeight) 34.dp else 38.dp)
+                                        .clip(CircleShape)
+                                        .background(palette.tonalPill)
+                                        .border(0.5.dp, palette.brandGold.copy(alpha = 0.32f), CircleShape),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = LinDoIcons.Plus,
+                                        contentDescription = LinDoFeedCopy.PUBLISH_NEW_TOPIC_DESC.text,
+                                        modifier = Modifier.size(18.5.dp),
+                                        tint = palette.brandGold
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = LinDoCommonCopy.PUBLISH.text,
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = palette.inkSecondary,
+                                    maxLines = 1
+                                )
+                            }
                         }
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = LinDoCommonCopy.PUBLISH.text,
-                            fontSize = 10.5.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = palette.inkSecondary,
-                            maxLines = 1
-                        )
                     }
-
-                    rightTabs.forEach { tab -> RailTabItem(tab) }
 
                     Spacer(modifier = Modifier.height(6.dp))
                     Box(
@@ -6489,7 +6584,7 @@ private fun Modifier.outerGlassShadow(
     }
 }
 
-private fun Modifier.floatingGlass(
+internal fun Modifier.floatingGlass(
     palette: LinDoThemePalette,
     shape: androidx.compose.ui.graphics.Shape = CircleShape,
     elevation: Dp = 4.dp
@@ -6539,6 +6634,7 @@ private fun androidx.compose.foundation.layout.BoxScope.AndroidTopStatusScrim(pa
 internal fun GoogleM3NavigationBar(
     currentTab: MainTab,
     unreadCount: Int = 0,
+    chatUnread: Boolean = false,
     hasUpdate: Boolean = false,
     onSelectTab: (MainTab) -> Unit,
     onPublishClick: () -> Unit = {},
@@ -6546,16 +6642,10 @@ internal fun GoogleM3NavigationBar(
     modifier: Modifier = Modifier
 ) {
     val palette = LocalPalette.current
-    val leftTabs = listOf(MainTab.HOME, MainTab.DISCOVER)
-    val rightTabs = listOf(MainTab.MESSAGES, MainTab.PROFILE)
+    val navOrder = CommunityCustomization.preferences.navOrder
 
     val innerPillShape = RoundedCornerShape(99.dp)
-    val activeSlot = when (currentTab) {
-        MainTab.HOME -> 0
-        MainTab.DISCOVER -> 1
-        MainTab.MESSAGES -> 3
-        MainTab.PROFILE -> 4
-    }
+    val activeSlot = navOrder.indexOfFirst { it.tab == currentTab }
 
     BoxWithConstraints(
         modifier = modifier
@@ -6648,165 +6738,134 @@ internal fun GoogleM3NavigationBar(
                     .padding(horizontal = horizontalPad, vertical = verticalPad),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                leftTabs.forEach { tab ->
-                    val selected = currentTab == tab
-                    Column(
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(innerPillShape)
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null
-                            ) { onSelectTab(tab) }
-                            .padding(vertical = 4.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center
-                    ) {
-                        Box(
-                            modifier = Modifier.size(width = 34.dp, height = 26.dp),
-                            contentAlignment = Alignment.Center
+                navOrder.forEach { item ->
+                    val tab = item.tab
+                    if (tab == null) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(innerPillShape)
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null
+                                ) { onPublishClick() }
+                                .padding(vertical = 4.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center
                         ) {
-                            if (tab == MainTab.HOME) {
-                                Image(
-                                    painter = painterResource(Res.drawable.lindo_brand_mark),
-                                    contentDescription = tab.title,
-                                    modifier = Modifier.size(26.dp),
-                                    alpha = if (selected) 1f else 0.84f,
-                                    contentScale = ContentScale.Fit
-                                )
-                            } else {
+                            Box(
+                                modifier = Modifier.size(width = 34.dp, height = 26.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
                                 Icon(
-                                    imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
-                                    contentDescription = tab.title,
-                                    modifier = Modifier.size(20.dp),
-                                    tint = if (selected) palette.brandGold else palette.inkSecondary
+                                    imageVector = LinDoIcons.Plus,
+                                    contentDescription = LinDoCommonCopy.PUBLISH.text,
+                                    modifier = Modifier.size(22.dp),
+                                    tint = palette.tabIndicatorColor
                                 )
                             }
-                        }
-                        Spacer(modifier = Modifier.height(3.dp))
-                        Text(
-                            text = tab.title,
-                            fontSize = 10.5.sp,
-                            lineHeight = 12.sp,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                            color = if (selected) palette.brandGold else palette.inkSecondary,
-                            maxLines = 1
-                        )
-                    }
-                }
-
-                // 中央「+ 发布」：不带任何背景色块，直接使用主题色（官方金/所选主题色）纯加号图标 + 文字
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .clip(innerPillShape)
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null
-                        ) { onPublishClick() }
-                        .padding(vertical = 4.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center
-                ) {
-                    Box(
-                        modifier = Modifier.size(width = 34.dp, height = 26.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = LinDoIcons.Plus,
-                            contentDescription = LinDoCommonCopy.PUBLISH.text,
-                            modifier = Modifier.size(22.dp),
-                            tint = palette.tabIndicatorColor
-                        )
-                    }
-                    Spacer(modifier = Modifier.height(3.dp))
-                    Text(
-                        text = LinDoCommonCopy.PUBLISH.text,
-                        fontSize = 10.5.sp,
-                        lineHeight = 12.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = palette.tabIndicatorColor,
-                        maxLines = 1
-                    )
-                }
-
-                rightTabs.forEach { tab ->
-                    val selected = currentTab == tab
-                    Column(
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(innerPillShape)
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null
-                            ) { onSelectTab(tab) }
-                            .padding(vertical = 4.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center
-                    ) {
-                        Box(
-                            modifier = Modifier.size(width = 34.dp, height = 26.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
-                                contentDescription = tab.title,
-                                modifier = Modifier.size(20.dp),
-                                tint = if (selected) palette.brandGold else palette.inkSecondary
+                            Spacer(modifier = Modifier.height(3.dp))
+                            Text(
+                                text = LinDoCommonCopy.PUBLISH.text,
+                                fontSize = 10.5.sp,
+                                lineHeight = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = palette.tabIndicatorColor,
+                                maxLines = 1
                             )
-                            if (tab == MainTab.MESSAGES && unreadCount > 0) {
-                                val badgeText = if (unreadCount > 99) LinDoCommonCopy.BADGE_OVERFLOW_99.text else unreadCount.toString()
-                                val isSingleDigit = badgeText.length == 1
-                                Box(
-                                    modifier = Modifier
-                                        .align(Alignment.TopEnd)
-                                        .offset(x = if (isSingleDigit) (-1).dp else 2.dp, y = (-2).dp)
-                                        .then(
-                                            if (isSingleDigit) {
-                                                Modifier.size(15.dp)
-                                            } else {
-                                                Modifier
-                                                    .height(15.dp)
-                                                    .widthIn(min = 19.dp)
-                                            }
+                        }
+                    } else {
+                        val selected = currentTab == tab
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(innerPillShape)
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null
+                                ) { onSelectTab(tab) }
+                                .padding(vertical = 4.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center
+                        ) {
+                            Box(
+                                modifier = Modifier.size(width = 34.dp, height = 26.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                if (tab == MainTab.HOME) {
+                                    Image(
+                                        painter = painterResource(Res.drawable.lindo_brand_mark),
+                                        contentDescription = tab.title,
+                                        modifier = Modifier.size(26.dp),
+                                        alpha = if (selected) 1f else 0.84f,
+                                        contentScale = ContentScale.Fit
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
+                                        contentDescription = tab.title,
+                                        modifier = Modifier.size(20.dp),
+                                        tint = if (selected) palette.brandGold else palette.inkSecondary
+                                    )
+                                }
+
+                                if (tab == MainTab.MESSAGES && unreadCount > 0) {
+                                    val badgeText = if (unreadCount > 99) LinDoCommonCopy.BADGE_OVERFLOW_99.text else unreadCount.toString()
+                                    val isSingleDigit = badgeText.length == 1
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .offset(x = if (isSingleDigit) (-1).dp else 2.dp, y = (-2).dp)
+                                            .then(
+                                                if (isSingleDigit) {
+                                                    Modifier.size(15.dp)
+                                                } else {
+                                                    Modifier
+                                                        .height(15.dp)
+                                                        .widthIn(min = 19.dp)
+                                                }
+                                            )
+                                            .clip(CircleShape)
+                                            .background(palette.brandGold)
+                                            .padding(horizontal = if (isSingleDigit) 0.dp else 4.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = badgeText,
+                                            fontSize = 9.sp,
+                                            lineHeight = 9.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = palette.onAccent,
+                                            maxLines = 1,
+                                            softWrap = false
                                         )
-                                        .clip(CircleShape)
-                                        .background(palette.brandGold)
-                                        .padding(horizontal = if (isSingleDigit) 0.dp else 4.dp),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text(
-                                        text = badgeText,
-                                        fontSize = 9.sp,
-                                        lineHeight = 9.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = palette.onAccent,
-                                        maxLines = 1,
-                                        softWrap = false
+                                    }
+                                }
+                                if (tab == MainTab.MESSAGES && chatUnread) {
+                                    ChatUnreadDot(Modifier.align(if (unreadCount > 0) Alignment.TopStart else Alignment.TopEnd))
+                                }
+                                if (tab == MainTab.PROFILE && hasUpdate) {
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .offset(x = (-2).dp, y = 0.dp)
+                                            .size(7.dp)
+                                            .clip(CircleShape)
+                                            .background(palette.brandGold)
+                                            .testTag("nav_profile_update_dot")
                                     )
                                 }
                             }
-                            if (tab == MainTab.PROFILE && hasUpdate) {
-                                Box(
-                                    modifier = Modifier
-                                        .align(Alignment.TopEnd)
-                                        .offset(x = (-2).dp, y = 0.dp)
-                                        .size(7.dp)
-                                        .clip(CircleShape)
-                                        .background(palette.brandGold)
-                                        .testTag("nav_profile_update_dot")
-                                )
-                            }
+                            Spacer(modifier = Modifier.height(3.dp))
+                            Text(
+                                text = tab.title,
+                                fontSize = 10.5.sp,
+                                lineHeight = 12.sp,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                color = if (selected) palette.brandGold else palette.inkSecondary,
+                                maxLines = 1
+                            )
                         }
-                        Spacer(modifier = Modifier.height(3.dp))
-                        Text(
-                            text = tab.title,
-                            fontSize = 10.5.sp,
-                            lineHeight = 12.sp,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                            color = if (selected) palette.brandGold else palette.inkSecondary,
-                            maxLines = 1
-                        )
                     }
                 }
             }
@@ -6866,6 +6925,7 @@ internal fun CommunityHomeFeedPane(
     onClearLoadMoreError: () -> Unit = {},
     onOpenWebUrl: (String) -> Unit = {},
     onSelectTopic: (TopicSummary) -> Unit,
+    openTopicsBar: (@Composable (Int?) -> Unit)? = null,
     onAvatarClick: () -> Unit
 ) {
     val palette = LocalPalette.current
@@ -7021,7 +7081,7 @@ internal fun CommunityHomeFeedPane(
                         isDark = palette.isDark,
                         fontSizeSp = 24.5f,
                         iconSize = 35.dp,
-                        showMotto = true,
+                        showMotto = CommunityCustomization.preferences.showHomeMotto,
                         modifier = Modifier.weight(1f)
                     )
                 }
@@ -7649,6 +7709,7 @@ internal fun CommunityHomeFeedPane(
         Column(modifier = Modifier.fillMaxSize()) {
             if (!floatingGlassHeader) {
                 renderHomeTopHeader(inGlassBar = false)
+                openTopicsBar?.invoke(null)
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -8134,6 +8195,7 @@ internal fun CommunityHomeFeedPane(
                     .windowInsetsPadding(WindowInsets.statusBars)
             ) {
                 renderHomeTopHeader(inGlassBar = true)
+                openTopicsBar?.invoke(null)
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -8146,10 +8208,17 @@ internal fun CommunityHomeFeedPane(
 }
 
 @Composable
+private fun ChatUnreadDot(modifier: Modifier = Modifier) {
+    Box(modifier.size(8.dp).background(Color(0xFFEF4444), CircleShape)
+        .semantics { contentDescription = "有未读聊天" })
+}
+
+@Composable
 private fun LinDoSectionTabs(
     labels: List<String>,
     selectedIndex: Int,
     fontSize: TextUnit = 15.sp,
+    unreadIndex: Int? = null,
     onSelect: (Int) -> Unit
 ) {
     val palette = LocalPalette.current
@@ -8187,6 +8256,9 @@ private fun LinDoSectionTabs(
                     maxLines = 1,
                     softWrap = false
                 )
+                if (index == unreadIndex) {
+                    ChatUnreadDot(Modifier.align(Alignment.TopEnd).offset(x = 5.dp, y = 8.dp))
+                }
                 if (selected) {
                     Box(Modifier.align(Alignment.BottomCenter).width(14.dp).height(3.dp)
                         .background(palette.tabIndicatorColor, CircleShape))
@@ -9137,6 +9209,10 @@ internal fun CommunityTopicReaderPane(
     onRequestLogin: () -> Unit,
     pauseLiveUpdates: Boolean = false,
     onLivePosts: ((Int, List<PostItemModel>) -> Unit)? = null,
+    openTopicsBar: (@Composable (Int?) -> Unit)? = null,
+    openTabs: OpenTopicTabs? = null,
+    onCloseTopic: (() -> Unit)? = null,
+    resumedTabView: OpenTopicView? = null,
     onTopicEdited: (suspend (Int) -> Unit)? = null
 ) {
     val palette = LocalPalette.current
@@ -9150,6 +9226,7 @@ internal fun CommunityTopicReaderPane(
                 .fillMaxSize()
                 .background(palette.canvas)
         ) {
+            ReaderEmptyState()
             if (!showBackButton && onToggleFeedPaneCollapse != null) {
                 Box(
                     modifier = Modifier
@@ -9168,18 +9245,7 @@ internal fun CommunityTopicReaderPane(
                     )
                 }
             }
-            Column(
-                modifier = Modifier.align(Alignment.Center),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                GeminiSparkleIcon(size = 28.dp)
-                Spacer(modifier = Modifier.height(10.dp))
-                Text(
-                    text = LinDoReaderCopy.EMPTY_READER_PLACEHOLDER.text,
-                    fontSize = 14.5.sp,
-                    color = palette.inkSecondary
-                )
-            }
+
         }
         return
     }
@@ -9207,7 +9273,10 @@ internal fun CommunityTopicReaderPane(
             finally { bookmarkBusy = false }
         }
     }
-    var filterMode by remember(summary.id) { mutableStateOf(TopicRepliesFilterMode.ALL) }
+    val restoredView = resumedTabView?.takeIf { it.detail.id == summary.id }
+    var filterMode by remember(summary.id) {
+        mutableStateOf(restoredView?.filter ?: TopicRepliesFilterMode.ALL)
+    }
     val onlyOpFilter = filterMode == TopicRepliesFilterMode.ONLY_OP
     val summaryFilter = filterMode == TopicRepliesFilterMode.SUMMARY
     var cachedAllDetail by remember(summary.id) { mutableStateOf<TopicDetailModel?>(null) }
@@ -9519,8 +9588,8 @@ internal fun CommunityTopicReaderPane(
     }
     val readerListState = remember(summary.id, targetFloorJumpNonce, posts.isEmpty()) {
         androidx.compose.foundation.lazy.LazyListState(
-            firstVisibleItemIndex = initialFirstVisibleIndex,
-            firstVisibleItemScrollOffset = 0
+            firstVisibleItemIndex = restoredView?.firstIndex ?: initialFirstVisibleIndex,
+            firstVisibleItemScrollOffset = restoredView?.offset ?: 0
         )
     }
     val currentReaderListState by rememberUpdatedState(readerListState)
@@ -9533,6 +9602,23 @@ internal fun CommunityTopicReaderPane(
                 readerListState.layoutInfo.visibleItemsInfo.asReversed().firstNotNullOfOrNull {
                     floorByPostId[it.key as? Int]
                 } ?: 1
+            }
+        }
+    }
+    if (openTabs != null && detail?.id == summary.id && !changingReaderFilter) {
+        SideEffect { openTabs.rememberView(detail, filterMode) }
+        LaunchedEffect(openTabs, summary.id, readerListState, floorByPostId) {
+            androidx.compose.runtime.snapshotFlow {
+                val visible = readerListState.layoutInfo.visibleItemsInfo
+                if (visible.isEmpty()) null else Triple(
+                    readerListState.firstVisibleItemIndex, readerListState.firstVisibleItemScrollOffset,
+                    visible.firstNotNullOfOrNull { floorByPostId[it.key as? Int] }
+                )
+            }.collect { position ->
+                if (position != null) {
+                    openTabs.rememberPosition(summary.id, position.first, position.second)
+                    position.third?.let { openTabs.rememberFloor(summary.id, it) }
+                }
             }
         }
     }
@@ -10303,6 +10389,7 @@ internal fun CommunityTopicReaderPane(
 
     @Composable
     fun renderReaderSecondaryStrips(inFloatingGlass: Boolean) {
+        openTopicsBar?.invoke(summary.id)
         val stripGlassShape = RoundedCornerShape(18.dp)
         // 点击右上角 `⋯` 展开的二级操作条（采用纯矢量图标 + 文字，告别生硬 Emoji）
         AnimatedVisibility(visible = showTopMoreMenu) {
@@ -10731,6 +10818,10 @@ internal fun CommunityTopicReaderPane(
                     Spacer(modifier = Modifier.width(8.dp))
                 }
 
+                if (onCloseTopic != null) {
+                    ReaderCloseButton(size = 36.dp, onClick = onCloseTopic)
+                    Spacer(modifier = Modifier.width(6.dp))
+                }
                 if (showCollapsedTitleInTopBar) {
                     Box(
                         modifier = Modifier
@@ -11802,6 +11893,9 @@ internal fun CommunityTopicReaderPane(
                     )
                 }
 
+                if (onCloseTopic != null) {
+                    ReaderCloseButton(size = 42.dp, onClick = onCloseTopic)
+                }
                 val centerGlassShape = if (showCollapsedTitleInTopBar && expandTopBarTitle) {
                     RoundedCornerShape(20.dp)
                 } else {
@@ -12417,6 +12511,28 @@ private fun FeedPaneCollapseHeaderButton(
             modifier = Modifier.size(21.dp),
             tint = palette.inkPrimary
         )
+    }
+}
+
+@Composable
+private fun ReaderCloseButton(size: Dp, onClick: () -> Unit) {
+    val palette = LocalPalette.current
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val pressed by interaction.collectIsPressedAsState()
+    val focused by interaction.collectIsFocusedAsState()
+    val tint = when {
+        pressed || focused -> palette.inkPrimary
+        hovered -> androidx.compose.ui.graphics.lerp(palette.inkSecondary, palette.inkPrimary, 0.6f)
+        else -> palette.inkSecondary
+    }
+    Box(
+        modifier = Modifier.size(size)
+            .pointerHoverIcon(PointerIcon.Hand)
+            .clickable(interactionSource = interaction, indication = null, role = Role.Button, onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(LinDoIcons.Close, "关闭当前帖子", Modifier.size(19.dp), tint = tint)
     }
 }
 
@@ -14919,6 +15035,7 @@ private fun CategoryBentoCard(
 internal fun CommunityMessagesScreen(
     isAuthorized: Boolean,
     username: String,
+    chatUnread: Boolean = false,
     globalUnreadCount: Int = 0,
     selectedSubTab: MessagesSubTab? = null,
     onSelectSubTab: ((MessagesSubTab) -> Unit)? = null,
@@ -15289,7 +15406,8 @@ internal fun CommunityMessagesScreen(
                 }
                 if (isAuthorized) {
                     val subTabs = MessagesSubTab.entries
-                    LinDoSectionTabs(subTabs.map { it.labelCopy.text }, subTabs.indexOf(subTab)) { idx ->
+                    LinDoSectionTabs(subTabs.map { it.labelCopy.text }, subTabs.indexOf(subTab),
+                        unreadIndex = subTabs.indexOf(MessagesSubTab.CHAT).takeIf { chatUnread }) { idx ->
                         val target = subTabs.getOrElse(idx) { MessagesSubTab.NOTIFICATIONS }
                         if (target == MessagesSubTab.CHAT) {
                             onOpenWebUrl("https://linux.do/chat")
@@ -16175,6 +16293,7 @@ internal fun CommunityProfileScreen(
                     }
                     HorizontalDivider(thickness = 0.5.dp, color = palette.hairline)
                     LinDoGroupHeader(text = "通用")
+                    CustomizationSetting()
 
                     SettingsToggleRow(LinDoIcons.Sparkles, LinDoMessagesCopy.ROW_ANIMATIONS.text, enableAnimations) {
                         if (it != enableAnimations) onToggleAnimations()
@@ -19951,7 +20070,7 @@ internal fun resolveRetryFilterMode(
 
 internal data class GlobalSearchSessionState(
     val query: String,
-    val committedQuery: String,
+    val submittedOrder: SearchSortOrder,
     val submittedQuery: String,
     val sortOrder: SearchSortOrder,
     val advInTitle: Boolean,
@@ -19968,11 +20087,13 @@ internal data class GlobalSearchSessionState(
     val hasMoreResults: Boolean,
     val firstVisibleItemIndex: Int,
     val firstVisibleItemScrollOffset: Int,
-    val effectiveQuery: String
+    val effectiveQuery: String,
+    val completed: Boolean,
+    val openedResults: Set<Pair<Int, Int>> = emptySet()
 )
 
 /**
- * 官方功能 3：全站实时搜索抽屉（联动 `/search/query.json` + `/search.json` + 自动防抖与热门搜索词）
+ * 全站搜索。仅显式提交后查询，输入草稿和已提交查询分别保存。
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -19984,6 +20105,7 @@ internal fun GlobalSearchModalSheet(
     onInspectUser: ((String) -> Unit)? = null,
     onSelectTag: ((String) -> Unit)? = null,
     savedState: GlobalSearchSessionState? = null,
+    historyOwner: String = "guest",
     onSaveState: ((GlobalSearchSessionState) -> Unit)? = null
 ) {
     val palette = LocalPalette.current
@@ -19995,7 +20117,7 @@ internal fun GlobalSearchModalSheet(
     var lastHandledSiteVerifyVer by remember { mutableIntStateOf(siteVerifyVer) }
 
     var query by remember { mutableStateOf(savedState?.query ?: initialQuery) }
-    var committedQuery by remember { mutableStateOf(savedState?.committedQuery ?: initialQuery) }
+    var inputComposing by remember { mutableStateOf(false) }
     var sortOrder by remember { mutableStateOf(savedState?.sortOrder ?: SearchSortOrder.RELEVANCE) }
     var advInTitle by remember { mutableStateOf(savedState?.advInTitle ?: false) }
     var advSolved by remember { mutableStateOf(savedState?.advSolved ?: false) }
@@ -20016,22 +20138,15 @@ internal fun GlobalSearchModalSheet(
     var isLoadingMore by remember { mutableStateOf(false) }
     var loadMoreError by remember { mutableStateOf(false) }
     var loadMoreJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
-    var skipInitialRestoredFetch by remember {
-        mutableStateOf(
-            savedState != null && (
-                savedState.results.isNotEmpty() ||
-                    savedState.userHits.isNotEmpty() ||
-                    savedState.tagHits.isNotEmpty()
-                )
-        )
-    }
+    var completedQuery by remember { mutableStateOf(savedState?.takeIf { it.completed }?.effectiveQuery) }
+    var skipInitialRestoredFetch by remember { mutableStateOf(savedState?.completed == true) }
     val searchScope = rememberCoroutineScope()
     val listState = rememberLazyListState(
         initialFirstVisibleItemIndex = savedState?.firstVisibleItemIndex ?: 0,
         initialFirstVisibleItemScrollOffset = savedState?.firstVisibleItemScrollOffset ?: 0
     )
 
-    var submittedQuery by remember { mutableStateOf(savedState?.submittedQuery ?: initialQuery.trim()) }
+    var submittedQuery by remember { mutableStateOf(savedState?.submittedQuery ?: initialQuery.trim().takeIf { initialResults.isNotEmpty() }.orEmpty()) }
     fun effectiveSubmittedSearchQuery(rawBase: String = submittedQuery): String {
         val afterDate = if (advRecentDays > 0) {
             java.time.LocalDate.now().minusDays(advRecentDays.toLong()).toString()
@@ -20049,9 +20164,15 @@ internal fun GlobalSearchModalSheet(
         )
     }
 
+    var appliedQuery by remember { mutableStateOf(savedState?.effectiveQuery ?: submittedQuery) }
+    var submittedOrder by remember { mutableStateOf(savedState?.submittedOrder ?: SearchSortOrder.RELEVANCE) }
+    val draftChanged = appliedQuery.isNotBlank() && (effectiveSubmittedSearchQuery(query) != appliedQuery || sortOrder != submittedOrder)
+    var displayedSearch by remember { mutableStateOf(appliedQuery) }
+    var openedResults by remember { mutableStateOf(savedState?.openedResults.orEmpty()) }
+
     fun snapshotSessionState(): GlobalSearchSessionState = GlobalSearchSessionState(
         query = query,
-        committedQuery = committedQuery,
+        submittedOrder = submittedOrder,
         submittedQuery = submittedQuery,
         sortOrder = sortOrder,
         advInTitle = advInTitle,
@@ -20068,16 +20189,29 @@ internal fun GlobalSearchModalSheet(
         hasMoreResults = hasMoreResults,
         firstVisibleItemIndex = listState.firstVisibleItemIndex,
         firstVisibleItemScrollOffset = listState.firstVisibleItemScrollOffset,
-        effectiveQuery = effectiveSubmittedSearchQuery(submittedQuery)
+        effectiveQuery = appliedQuery,
+        completed = completedQuery != null && completedQuery == appliedQuery && !isSearching,
+        openedResults = if (displayedSearch == appliedQuery) openedResults else emptySet()
     )
 
+    val saveOnExit by rememberUpdatedState {
+        onSaveState?.invoke(snapshotSessionState())
+    }
+    DisposableEffect(Unit) { onDispose { saveOnExit() } }
+
+
     fun performSearch(targetQuery: String = query, isManualRetry: Boolean = false) {
+        if (!isManualRetry) {
+            if (inputComposing || effectiveSubmittedSearchQuery(targetQuery).isBlank()) return
+            RecentSearches.record(historyOwner, targetQuery)
+            submittedQuery = targetQuery.trim()
+            appliedQuery = effectiveSubmittedSearchQuery(submittedQuery)
+            submittedOrder = sortOrder
+        }
         keyboardController?.hide()
         loadMoreJob?.cancel()
         isLoadingMore = false
         skipInitialRestoredFetch = false
-        committedQuery = targetQuery
-        submittedQuery = targetQuery.trim()
         loadMoreError = false
         if (isManualRetry || loadError != null) {
             manualRecoveryRequested = true
@@ -20086,8 +20220,8 @@ internal fun GlobalSearchModalSheet(
     }
 
     fun loadMoreSearchResults() {
-        val effectiveQ = effectiveSubmittedSearchQuery(submittedQuery)
-        if (effectiveQ.isBlank() || isSearching || isLoadingMore || !hasMoreResults) return
+        val effectiveQ = appliedQuery
+        if (draftChanged || effectiveQ.isBlank() || isSearching || isLoadingMore || !hasMoreResults) return
         val retryingAfterError = loadMoreError
         val nextPage = currentPage + 1
         isLoadingMore = true
@@ -20097,7 +20231,7 @@ internal fun GlobalSearchModalSheet(
                 if (retryingAfterError) {
                     LinuxDoRepository.prepareForManualRecovery()
                 }
-                val pageResult = LinuxDoRepository.searchCommunityPage(effectiveQ, sortOrder.wireOrder, page = nextPage)
+                val pageResult = LinuxDoRepository.searchCommunityPage(effectiveQ, submittedOrder.wireOrder, page = nextPage)
                 val nextItems = pageResult.items
                 if (nextItems.isEmpty()) {
                     hasMoreResults = false
@@ -20122,37 +20256,15 @@ internal fun GlobalSearchModalSheet(
         }
     }
 
-    // 输入防抖自动搜索：仅在拼音选词上屏后（committedQuery 变化）停止 420ms 自动触发，绝不发半截拼音
-    LaunchedEffect(committedQuery) {
-        val trimmed = committedQuery.trim()
-        if (trimmed.isBlank()) {
-            if (effectiveSubmittedSearchQuery("").isBlank()) {
-                loadMoreJob?.cancel()
-                submittedQuery = ""
-                results = emptyList()
-                userHits = emptyList()
-                tagHits = emptyList()
-                loadError = null
-                isSearching = false
-                currentPage = 1
-                hasMoreResults = false
-                isLoadingMore = false
-            } else {
-                submittedQuery = ""
-            }
-            return@LaunchedEffect
-        }
-        if (trimmed != submittedQuery) {
-            delay(420L)
-            submittedQuery = trimmed
-        }
-    }
-
-    LaunchedEffect(submittedQuery, sortOrder, reloadToken, advInTitle, advSolved, advRecentDays, advCategorySlug, advTag, advAuthor) {
+    LaunchedEffect(appliedQuery, submittedOrder, reloadToken) {
         loadMoreJob?.cancel()
         isLoadingMore = false
         loadMoreError = false
-        val effectiveQuery = effectiveSubmittedSearchQuery(submittedQuery)
+        val effectiveQuery = appliedQuery
+        if (displayedSearch != effectiveQuery) {
+            displayedSearch = effectiveQuery
+            openedResults = emptySet()
+        }
         if (effectiveQuery.isBlank()) {
             skipInitialRestoredFetch = false
             manualRecoveryRequested = false
@@ -20168,7 +20280,7 @@ internal fun GlobalSearchModalSheet(
             reloadToken == 0 &&
             savedState != null &&
             effectiveQuery == savedState.effectiveQuery &&
-            sortOrder == savedState.sortOrder
+            submittedOrder == savedState.submittedOrder
         ) {
             skipInitialRestoredFetch = false
             manualRecoveryRequested = false
@@ -20183,6 +20295,7 @@ internal fun GlobalSearchModalSheet(
         }
         val shouldPrepareRecovery = manualRecoveryRequested || loadError != null
         manualRecoveryRequested = false
+        completedQuery = null
         isSearching = true
         currentPage = 1
         hasMoreResults = false
@@ -20194,7 +20307,8 @@ internal fun GlobalSearchModalSheet(
             if (shouldPrepareRecovery) {
                 LinuxDoRepository.prepareForManualRecovery()
             }
-            val firstPage = LinuxDoRepository.searchCommunityPage(effectiveQuery, sortOrder.wireOrder, page = 1)
+            val firstPage = LinuxDoRepository.searchCommunityPage(effectiveQuery, submittedOrder.wireOrder, page = 1)
+            completedQuery = effectiveQuery
             results = firstPage.items
             userHits = firstPage.users
             tagHits = firstPage.tags
@@ -20214,7 +20328,7 @@ internal fun GlobalSearchModalSheet(
         if (activeVerify || passiveRestore) {
             lastHandledSiteVerifyVer = siteVerifyVer
             lastHandledNetRestoreVer = netRestoreVer
-            if (effectiveSubmittedSearchQuery(submittedQuery).isNotBlank() && !isSearching && loadError != null && (activeVerify || isTransientRecoverableLoadError(loadError))) {
+            if (appliedQuery.isNotBlank() && !draftChanged && !isSearching && loadError != null && (activeVerify || isTransientRecoverableLoadError(loadError))) {
                 manualRecoveryRequested = true
                 reloadToken++
             } else if (loadMoreError && !isSearching && !isLoadingMore) {
@@ -20231,7 +20345,7 @@ internal fun GlobalSearchModalSheet(
         }
     }
 
-    LaunchedEffect(shouldTriggerLoadMore, hasMoreResults, isSearching, isLoadingMore, loadMoreError) {
+    LaunchedEffect(shouldTriggerLoadMore, hasMoreResults, isSearching, isLoadingMore, loadMoreError, draftChanged) {
         if (shouldTriggerLoadMore && hasMoreResults && !isSearching && !isLoadingMore && !loadMoreError) {
             loadMoreSearchResults()
         }
@@ -20307,7 +20421,7 @@ internal fun GlobalSearchModalSheet(
                                 val normalized = ImeInputGuard.normalizeSingleLine(next)
                                 searchFieldValue = normalized
                                 query = normalized.text
-                                committedQuery = ImeInputGuard.resolveCommittedQuery(committedQuery, normalized)
+                                inputComposing = normalized.composition != null
                             },
                             singleLine = true,
                             textStyle = searchInputStyle,
@@ -20315,7 +20429,6 @@ internal fun GlobalSearchModalSheet(
                             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                             keyboardActions = KeyboardActions(onSearch = {
                                 if (ImeInputGuard.canSubmitAction(syncedSearchFieldValue)) {
-                                    committedQuery = syncedSearchFieldValue.text
                                     performSearch(syncedSearchFieldValue.text)
                                 }
                             }),
@@ -20334,20 +20447,11 @@ internal fun GlobalSearchModalSheet(
                         if (query.isNotEmpty()) {
                             IconButton(onClick = {
                                 query = ""
-                                committedQuery = ""
+                                inputComposing = false
                                 searchFieldValue = TextFieldValue("")
-                                if (effectiveSubmittedSearchQuery("").isBlank()) {
-                                    submittedQuery = ""
-                                    results = emptyList()
-                                    userHits = emptyList()
-                                    tagHits = emptyList()
-                                    loadError = null
-                                    currentPage = 1
-                                    hasMoreResults = false
-                                    isLoadingMore = false
-                                } else {
-                                    submittedQuery = ""
-                                }
+                                submittedQuery = ""
+                                appliedQuery = ""
+                                loadMoreJob?.cancel()
                                 focusRequester.requestFocus()
                             }) {
                                 Icon(
@@ -20360,7 +20464,7 @@ internal fun GlobalSearchModalSheet(
                         }
                     }
 
-                    val canSubmitSearch = effectiveSubmittedSearchQuery(query).isNotBlank()
+                    val canSubmitSearch = !inputComposing && effectiveSubmittedSearchQuery(query).isNotBlank()
                     TextButton(
                         enabled = canSubmitSearch,
                         onClick = { performSearch() },
@@ -20526,7 +20630,6 @@ internal fun GlobalSearchModalSheet(
                     val nextOrd = sortOrders.getOrNull(idx) ?: SearchSortOrder.RELEVANCE
                     if (sortOrder != nextOrd) {
                         sortOrder = nextOrd
-                        if (effectiveSubmittedSearchQuery(query).isNotBlank()) performSearch()
                     }
                 }
             }
@@ -20541,6 +20644,28 @@ internal fun GlobalSearchModalSheet(
                 .background(palette.cardSurface),
             contentPadding = PaddingValues(top = 4.dp, bottom = 28.dp)
         ) {
+            val recentTerms = RecentSearches.entries(historyOwner)
+            if (query.isBlank() && recentTerms.isNotEmpty()) {
+                item(key = "search_history_header") {
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text("搜索记录", Modifier.weight(1f), color = palette.inkSecondary, fontSize = 13.sp)
+                        TextButton(onClick = { RecentSearches.clear(historyOwner) }) { Text("清空记录") }
+                    }
+                }
+                items(recentTerms, key = { "recent:$it" }) { term ->
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(term, Modifier.weight(1f).clickable { query = term; performSearch(term) }.padding(8.dp),
+                            color = palette.inkPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        IconButton(onClick = { RecentSearches.remove(historyOwner, term) }) {
+                            Icon(LinDoIcons.Close, contentDescription = "删除搜索记录：$term", modifier = Modifier.size(16.dp), tint = palette.inkSecondary)
+                        }
+                    }
+                }
+            }
+            if (draftChanged) {
+                item { Text("点击搜索或按回车查看结果", Modifier.padding(16.dp), color = palette.inkSecondary, fontSize = 13.sp) }
+                return@LazyColumn
+            }
             if (userHits.isNotEmpty() || tagHits.isNotEmpty()) {
                 item(key = "search_entities") {
                     Column(
@@ -20560,7 +20685,6 @@ internal fun GlobalSearchModalSheet(
                                             .background(palette.subtleSurface)
                                             .clickable {
                                                 if (onInspectUser != null) {
-                                                    onSaveState?.invoke(snapshotSessionState())
                                                     onInspectUser(u.username)
                                                 } else {
                                                     query = "@${u.username}"
@@ -20608,7 +20732,7 @@ internal fun GlobalSearchModalSheet(
                     }
                 }
             }
-            if (effectiveSubmittedSearchQuery(query).isBlank() && results.isEmpty() && !isSearching && loadError == null) {
+            if (appliedQuery.isBlank() && results.isEmpty() && !isSearching && loadError == null) {
                 item {
                     val hotKeywordRows = remember {
                         listOf(
@@ -20715,6 +20839,8 @@ internal fun GlobalSearchModalSheet(
                 }
             } else {
                 itemsIndexed(results, key = { idx, item -> "${item.topicId}_${item.postNumber}_$idx" }, contentType = { _, _ -> "search-result" }) { _, item ->
+                    val resultKey = item.topicId to item.postNumber
+                    val opened = resultKey in openedResults || item.visited || ScreenTrackEngine.isTopicVisitedLocally(item.topicId)
                     val catDotColor = remember(item.categoryName, item.categoryColorHex, palette.isDark) {
                         if (item.categoryName.isNotBlank()) {
                             resolveMorandiCategoryColors(item.categoryName, palette.isDark).second
@@ -20727,7 +20853,7 @@ internal fun GlobalSearchModalSheet(
                             .fillMaxWidth()
                             .background(palette.cardSurface)
                             .clickable {
-                                onSaveState?.invoke(snapshotSessionState())
+                                openedResults = openedResults + resultKey
                                 onSelectResult(item.topicId, item.title, item.postNumber)
                             }
                             .padding(horizontal = 16.dp, vertical = 13.dp)
@@ -20775,9 +20901,10 @@ internal fun GlobalSearchModalSheet(
                         Spacer(modifier = Modifier.height(7.dp))
                         Text(
                             text = item.title,
+                            modifier = Modifier.fillMaxWidth().semantics { if (opened) stateDescription = "已浏览" },
                             fontSize = 15.2.sp,
                             fontWeight = FontWeight.SemiBold,
-                            color = palette.inkPrimary,
+                            color = if (opened) palette.inkSecondary else palette.inkPrimary,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis
                         )

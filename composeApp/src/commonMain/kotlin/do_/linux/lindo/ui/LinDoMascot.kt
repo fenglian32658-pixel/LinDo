@@ -41,15 +41,15 @@ import do_.linux.lindo.core.copy.isAuthOrPermissionError
 import do_.linux.lindo.core.copy.isSiteVerificationError
 import do_.linux.lindo.core.copy.shouldOfferChallenge429ManualVerifyAction
 import do_.linux.lindo.core.network.LinuxDoRepository
-import do_.linux.lindo.core.network.NetworkPolicyEngine
 import do_.linux.lindo.core.network.UserApiKeyAuthManager
 import do_.linux.lindo.ui.components.LinDoIcons
 import do_.linux.lindo.ui.components.LocalOpenInAppWebUrl
 import do_.linux.lindo.ui.components.LocalRequestGuestLogin
 import lindo.composeapp.generated.resources.Res
-import lindo.composeapp.generated.resources.lindo_brand_mark
-import lindo.composeapp.generated.resources.lindo_mascot_welcome
-import lindo.composeapp.generated.resources.lindo_mascot_connecting
+import lindo.composeapp.generated.resources.lindo_mascot_rest
+import lindo.composeapp.generated.resources.lindo_mascot_retry
+import lindo.composeapp.generated.resources.lindo_mascot_success
+import lindo.composeapp.generated.resources.lindo_mascot_waiting
 import org.jetbrains.compose.resources.painterResource
 
 val LocalLinDoAnimations = staticCompositionLocalOf { true }
@@ -126,10 +126,11 @@ fun LinDoMascot(
         )
     } else rememberUpdatedState(0f)
 
-    val art = when {
-        compact -> Res.drawable.lindo_brand_mark
-        state == LinDoMascotState.Loading || state == LinDoMascotState.NetworkError -> Res.drawable.lindo_mascot_connecting
-        else -> Res.drawable.lindo_mascot_welcome
+    val art = when (state) {
+        LinDoMascotState.Loading, LinDoMascotState.Refreshing -> Res.drawable.lindo_mascot_waiting
+        LinDoMascotState.NetworkError -> Res.drawable.lindo_mascot_retry
+        LinDoMascotState.Empty, LinDoMascotState.End -> Res.drawable.lindo_mascot_rest
+        LinDoMascotState.Success -> Res.drawable.lindo_mascot_success
     }
 
     Box(
@@ -138,11 +139,11 @@ fun LinDoMascot(
     ) {
         val artworkModifier = Modifier.fillMaxSize().graphicsLayer {
             rotationZ = rotation.value
-            translationX = swayOffsetX.value * density
-            translationY = bobOffsetY.value * density
+            translationX = if (compact) 0f else swayOffsetX.value * density
+            translationY = if (compact) 0f else bobOffsetY.value * density
             transformOrigin = TransformOrigin(0.5f, 0.85f)
         }
-        val selected = LocalLinDoAppIcon.current?.artwork
+        val selected = LocalLinDoAppIcon.current?.takeUnless { it == LinDoAppIcon.Default }?.artwork
         if (useIconArtwork && selected != null) {
             LinDoIconArtworkImage(selected, artworkModifier)
         } else {
@@ -451,7 +452,6 @@ fun LinDoStatePanel(
     val isAuthorized = UserApiKeyAuthManager.isAuthorized()
     val errorKind = UiErrorKind.classify(displayMessage, isAuthorized)
     val hasActiveCountdown = rememberHasActiveRateLimitCountdown()
-    val verifyAttentionNeeded = NetworkPolicyEngine.verifyAttentionNeeded
     val verifyCallback: (() -> Unit)? = onVerify ?: openWeb?.let { open ->
         { open("https://linux.do/challenge#lindo-verify") }
     }
@@ -464,7 +464,6 @@ fun LinDoStatePanel(
         shouldOfferChallenge429ManualVerifyAction(
             message = displayMessage,
             isChallenge429 = isChallenge429,
-            verifyAttentionNeeded = verifyAttentionNeeded,
             hasActiveRateLimitCountdown = hasActiveCountdown
         )
     val isPermissionOrAuth = errorKind == UiErrorKind.GUEST_LOGIN_REQUIRED ||
@@ -562,7 +561,6 @@ fun LinDoFeedbackRow(message: String, state: LinDoMascotState, modifier: Modifie
         openWeb != null &&
         (message.isSiteVerificationError() || shouldOfferChallenge429ManualVerifyAction(
             message = message,
-            verifyAttentionNeeded = NetworkPolicyEngine.verifyAttentionNeeded,
             hasActiveRateLimitCountdown = hasActiveCountdown
         ))
     Row(
@@ -699,7 +697,6 @@ fun LinDoLoadFailure(
         shouldOfferChallenge429ManualVerifyAction(
             message = message,
             isChallenge429 = isChallenge429,
-            verifyAttentionNeeded = NetworkPolicyEngine.verifyAttentionNeeded,
             hasActiveRateLimitCountdown = hasActiveCountdown
         )
     val isGuestLogin = !isSiteVerify &&

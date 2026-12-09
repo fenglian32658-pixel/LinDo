@@ -16,7 +16,6 @@ export function isChallenge429ErrorMessage(message: string | null): boolean {
 export function shouldOfferManualVerifyEscape(params: {
   message: string | null;
   isChallenge429?: boolean;
-  cfAttentionNeeded?: boolean;
   retrySecs?: number;
   retryAt?: number;
 }): boolean {
@@ -25,12 +24,8 @@ export function shouldOfferManualVerifyEscape(params: {
     (params.retrySecs ?? 0) > 0 || Boolean(params.retryAt && params.retryAt > Date.now());
   if (hasActiveRetryCountdown) return false;
   if (forumRecoveryAction(params.message)) return false;
-  if (params.isChallenge429 === true) return true;
-  if (params.isChallenge429 === undefined && isChallenge429ErrorMessage(params.message)) {
-    return true;
-  }
   if (/请在\s*\d+\s*秒后再试|请等待\s*\d+\s*秒/.test(params.message)) return false;
-  return Boolean(params.cfAttentionNeeded && /429|频繁|限流/.test(params.message));
+  return params.isChallenge429 ?? isChallenge429ErrorMessage(params.message);
 }
 
 export type VerifyPillEvent = {

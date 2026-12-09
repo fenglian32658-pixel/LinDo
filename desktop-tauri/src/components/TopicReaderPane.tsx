@@ -1,4 +1,6 @@
+import { MascotIllustration } from "./MascotIllustration";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import readingMascot from "../assets/lindo_mascot_reading.png?url";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { usePaneHeader } from "../lib/usePaneHeader";
 import { isImeComposingEvent } from "../lib/imeGuard";
@@ -86,7 +88,6 @@ import {
   AvatarWithFlair,
   ConfirmDialog,
   ExternalLinkSafetyModal,
-  MascotExpression,
   OfficialBadgeIcon,
   SmoothRefreshIcon,
   StatusEmojiIcon,
@@ -96,6 +97,9 @@ import { SiteEmojiPicker } from "./SiteEmojiPicker";
 import { useLiveTopicReplies } from "../lib/useLiveTopicReplies";
 
 interface TopicReaderPaneProps {
+  onViewportScroll?: (topicId: number, scrollTop: number) => void;
+  resumeScrollTop?: number;
+  onViewportFloor?: (topicId: number, floor: number) => void;
   pauseLiveUpdates?: boolean;
   summary: TopicSummary | null;
   detail: TopicDetailModel | null;
@@ -122,6 +126,7 @@ interface TopicReaderPaneProps {
   hideQuickReplyBar?: boolean;
   emptyPlaceholderText?: string;
   onBack: () => void;
+  onCloseTopic?: () => void;
   onRefresh: (opts?: {
     currentFloor?: number;
     inPlace?: boolean;
@@ -499,6 +504,9 @@ function ToolbarTopicTitle({ title }: { title: string }) {
 }
 
 export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
+  onViewportFloor,
+  onViewportScroll,
+  resumeScrollTop,
   pauseLiveUpdates = false,
   summary,
   detail,
@@ -523,8 +531,9 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
   feedCollapsed = false,
   onToggleFeedCollapse,
   hideQuickReplyBar = false,
-  emptyPlaceholderText = "选择左侧话题开始阅读",
+  emptyPlaceholderText = "选一篇帖子，开始阅读",
   onBack,
+  onCloseTopic,
   onRefresh,
   onToggleOnlyOp,
   onToggleSummaryFilter,
@@ -631,7 +640,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
   ]);
   const [loadingMoreBottom, setLoadingMoreBottom] = useState(false);
   const [refreshingTail, setRefreshingTail] = useState(false);
-  const [tailFeedback, setTailFeedback] = useState<string | null>(null);
+  const [tailFeedback, setTailFeedback] = useState<{ text: string; pose: "success" | "retry" } | null>(null);
   const tailFeedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [loadingEarlier, setLoadingEarlier] = useState(false);
   const [unavailableGapPosts, setUnavailableGapPosts] = useState<Set<number>>(() => new Set());
@@ -884,6 +893,8 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
   }, [summary?.id]);
 
   const visibleFloorRef = useRef(1);
+  const viewportFloorCallback = useRef(onViewportFloor);
+  viewportFloorCallback.current = onViewportFloor;
   const floorBadgeTextRef = useRef<HTMLSpanElement | null>(null);
   const selectionQuoteRef = useRef(selectionQuote);
   selectionQuoteRef.current = selectionQuote;
@@ -926,9 +937,9 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
     };
   }, []);
 
-  const showTransientTailFeedback = useCallback((msg: string) => {
+  const showTransientTailFeedback = useCallback((text: string, pose: "success" | "retry") => {
     if (tailFeedbackTimerRef.current) clearTimeout(tailFeedbackTimerRef.current);
-    setTailFeedback(msg);
+    setTailFeedback({ text, pose });
     tailFeedbackTimerRef.current = setTimeout(() => {
       tailFeedbackTimerRef.current = null;
       setTailFeedback(null);
@@ -947,11 +958,11 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
           inPlace: true,
         });
         if (res && typeof res === "object" && typeof res.addedReplies === "number" && res.addedReplies > 0) {
-          showTransientTailFeedback(`已加载 ${res.addedReplies} 条新回复`);
+          showTransientTailFeedback(`已加载 ${res.addedReplies} 条新回复`, "success");
         } else if (res && typeof res === "object" && res.error) {
-          showTransientTailFeedback(res.error);
+          showTransientTailFeedback(res.error, "retry");
         } else {
-          showTransientTailFeedback("已是最新精选回复");
+          showTransientTailFeedback("已是最新精选回复", "success");
         }
         return;
       }
@@ -989,12 +1000,12 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
       }
 
       if (addedCount > 0) {
-        showTransientTailFeedback(`已加载 ${addedCount} 条新回复`);
+        showTransientTailFeedback(`已加载 ${addedCount} 条新回复`, "success");
       } else {
-        showTransientTailFeedback("已是最新回复");
+        showTransientTailFeedback("已是最新回复", "success");
       }
     } catch (err) {
-      showTransientTailFeedback(err instanceof Error ? err.message : "刷新失败，请重试");
+      showTransientTailFeedback(err instanceof Error ? err.message : "刷新失败，请重试", "retry");
     } finally {
       setRefreshingTail(false);
     }
@@ -1421,6 +1432,11 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
   useLayoutEffect(() => {
     const container = scrollContainerRef.current;
     if (!container || !detail || detail.posts.length === 0) return;
+    if (resumeScrollTop !== undefined) {
+      container.scrollTop = resumeScrollTop;
+      clearFloorFlash();
+      return;
+    }
     if (targetFloor && targetFloor > 1) {
       const el = container.querySelector<HTMLElement>(`[data-floor="${targetFloor}"]`);
       if (el) {
@@ -1440,7 +1456,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
       visibleFloorRef.current = initialFloor;
       setCurrentVisibleFloor(initialFloor);
     }
-  }, [detail?.id, targetFloor, highlightTargetFloor, targetJumpNonce, triggerFloorFlash, clearFloorFlash]);
+  }, [detail?.id, targetFloor, highlightTargetFloor, targetJumpNonce, resumeScrollTop, triggerFloorFlash, clearFloorFlash]);
 
   useLayoutEffect(() => {
     const root = scrollContainerRef.current;
@@ -1532,7 +1548,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
       if (dwellTimer) clearTimeout(dwellTimer);
       dwellTimer = setTimeout(() => {
         const curDetail = detailRef.current;
-        if (!curDetail || pendingDwell.size === 0) return;
+        if (curDetail?.id !== detail.id || pendingDwell.size === 0) return;
 
         let mutated = false;
         let maxFloor = visibleFloorRef.current;
@@ -1555,7 +1571,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
 
     const collectVisibleFloors = (commitReactState: boolean) => {
       const curDetail = detailRef.current;
-      if (!curDetail) return;
+      if (curDetail?.id !== detail.id) return;
 
       const inset = headerHeightRef.current;
       const viewTop = container.scrollTop + inset;
@@ -1588,6 +1604,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
         desktopScreenTrack.updateVisiblePosts(visibleNow, confirmedReadFloorRef.current);
       }
 
+      if (visibleNow.length && bestFloor > 0) viewportFloorCallback.current?.(curDetail.id, bestFloor);
       if (bestFloor !== visibleFloorRef.current) {
         visibleFloorRef.current = bestFloor;
         if (floorBadgeTextRef.current) {
@@ -1643,6 +1660,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
     };
 
     const handleScroll = () => {
+      onViewportScroll?.(detail.id, container.scrollTop);
       if (isAuthorized) {
         desktopScreenTrack.markUserActivity();
       }
@@ -1684,7 +1702,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
       if (rafId !== 0) cancelAnimationFrame(rafId);
       if (settleTimer) clearTimeout(settleTimer);
       if (dwellTimer) clearTimeout(dwellTimer);
-      if (pendingDwell.size > 0 && detailRef.current && performance.now() - topicEnteredAtMs >= 450) {
+      if (pendingDwell.size > 0 && detailRef.current?.id === detail.id && performance.now() - topicEnteredAtMs >= 450) {
         const curDetail = detailRef.current;
         let maxFloor = visibleFloorRef.current;
         pendingDwell.forEach((f) => {
@@ -1699,7 +1717,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
         seenServerBatch.clear();
       }
     };
-  }, [detail?.id, detail?.posts.length, isAuthorized, onlyOpFilter, summaryFilter, summary?.highestPostNumber, lastFloor, onAppendPosts, onFloorSeen]);
+  }, [detail?.id, detail?.posts.length, isAuthorized, onlyOpFilter, summaryFilter, summary?.highestPostNumber, lastFloor, onAppendPosts, onFloorSeen, onViewportScroll]);
 
   // Real 1s dwell-time ScreenTrack lifecycle (`P1-2`): pauses on idle (>3m) or hidden tab, flushes on leave/hide
   useEffect(() => {
@@ -1931,7 +1949,6 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
   const showReaderVerifyEscape = shouldOfferManualVerifyEscape({
     message: errorMessage,
     isChallenge429: errorIsChallenge429,
-    cfAttentionNeeded,
     retrySecs: readerRetrySecs,
     retryAt,
   });
@@ -1946,7 +1963,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
           onMouseDown={handleTitlebarMouseDown}
           className="h-[48px] w-full shrink-0"
         />
-        {cfAttentionNeeded && (
+        {cfAttentionNeeded && (readerRecoveryAction === "去验证" || showReaderVerifyEscape) && (
           <div
             className="lindo-no-drag flex h-[32px] shrink-0 items-center justify-between px-6"
             style={{
@@ -1984,15 +2001,14 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
             </div>
           </div>
         )}
-        <div className="flex flex-1 flex-col items-center justify-center">
-          <img
-            src="/brand/lingdu-welcome.svg"
-            alt="Lindo"
-            className="mb-3 h-20 w-20 opacity-80 pointer-events-none"
-          />
-          <p className="text-[13.5px]" style={{ color: "var(--ink-tertiary)" }}>
-            {emptyPlaceholderText}
-          </p>
+        <div className="lindo-reader-empty">
+          <div className="lindo-reader-still-life">
+            <div className="lindo-reader-pages" aria-hidden="true">
+              <span className="lindo-reader-sheet" /><span className="lindo-reader-sheet" />
+              <img src={readingMascot} alt="" draggable={false} />
+            </div>
+            <p>{emptyPlaceholderText}</p>
+          </div>
         </div>
       </main>
     );
@@ -2054,6 +2070,12 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
             </button>
           ) : null}
 
+          {onCloseTopic && (
+            <button type="button" aria-label="关闭当前帖子" title="关闭当前帖子" onClick={onCloseTopic}
+              className="lindo-no-drag lindo-reader-close -ml-1.5 flex h-8 w-8 shrink-0 items-center justify-center">
+              <LinDoIcons.Close size={16} />
+            </button>
+          )}
           {headlineAboveToolbar && topicTitle && topicTitle !== `话题 #${summary.id}` ? (
             <ToolbarTopicTitle key={summary.id} title={topicTitle} />
           ) : !onlyOpFilter && !(summaryFilter && onToggleSummaryFilter) && (
@@ -2243,7 +2265,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
       </header>
 
       {/* 极简后台安全确认细条（无背景色渲染、无多余解释文案、自然下推正文 32px） */}
-      {cfAttentionNeeded && (
+      {cfAttentionNeeded && (readerRecoveryAction === "去验证" || showReaderVerifyEscape) && (
         <div
           className="lindo-no-drag flex h-[32px] shrink-0 items-center justify-between px-6"
           style={{
@@ -2513,7 +2535,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
   );
 
   return (
-    <main className="relative flex h-full min-w-0 flex-1 flex-col" style={{ backgroundColor: "var(--canvas)" }}>
+    <main className="relative flex h-full min-h-0 min-w-0 flex-1 flex-col" style={{ backgroundColor: "var(--canvas)" }}>
       <div
         ref={scrollContainerRef}
         className="lindo-scroll lindo-reader-scroll relative flex-1 min-h-0"
@@ -2629,7 +2651,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
           </div>
         ) : errorMessage && (!detail || detail.posts.length === 0) ? (
           <div className="flex flex-col items-center justify-center py-20 text-center">
-            <MascotExpression expression="surprised" sizePx={58} className="mb-3" />
+            <MascotIllustration pose="retry" sizePx={58} className="mb-3" />
             <p className="text-[13.5px]" style={{ color: "var(--ink-secondary)" }}>
               {readerRetrySecs > 0
                 ? `请求较频繁，${readerRetrySecs} 秒后自动恢复…`
@@ -4695,8 +4717,8 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                 >
                   {onlyOpFilter ? (
                     <>
-                      <MascotExpression
-                        expression="sleepy"
+                      <MascotIllustration
+                        pose="rest"
                         sizePx={20}
                         className="opacity-80"
                       />
@@ -4713,8 +4735,8 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                     </>
                   ) : summaryFilter && onToggleSummaryFilter ? (
                     <>
-                      <MascotExpression
-                        expression="sleepy"
+                      <MascotIllustration
+                        pose="rest"
                         sizePx={20}
                         className="opacity-80"
                       />
@@ -4731,8 +4753,8 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                     </>
                   ) : detail.closed || detail.archived ? (
                     <>
-                      <MascotExpression
-                        expression="sleepy"
+                      <MascotIllustration
+                        pose="rest"
                         sizePx={20}
                         className="opacity-75"
                       />
@@ -4740,8 +4762,8 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                     </>
                   ) : (
                     <>
-                      <MascotExpression
-                        expression="happy"
+                      <MascotIllustration
+                        pose="greeting"
                         sizePx={20}
                         className="opacity-80"
                       />
@@ -4806,15 +4828,15 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                       className="h-[0.5px] w-7 shrink-0"
                       style={{ backgroundColor: "var(--hairline)" }}
                     />
-                    <MascotExpression
-                      expression={refreshingTail ? "happy" : "sleepy"}
+                    <MascotIllustration
+                      pose={refreshingTail ? "waiting" : (tailFeedback?.pose ?? "rest")}
                       sizePx={22}
                       className="shrink-0 opacity-85"
                     />
                     <span>
                       {refreshingTail
                         ? "正在检查新回复…"
-                        : tailFeedback || "没有更多了"}
+                        : tailFeedback?.text || "没有更多了"}
                     </span>
                     <button
                       type="button"

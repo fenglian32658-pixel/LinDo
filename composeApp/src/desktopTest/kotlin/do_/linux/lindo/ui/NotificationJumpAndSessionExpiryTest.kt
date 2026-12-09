@@ -60,6 +60,35 @@ class NotificationJumpAndSessionExpiryTest {
         return res!!.getOrThrow()
     }
 
+    @Test fun phoneShowsChatDotInNavigationAndMessagesEvenWithNoForumNotifications() =
+        runDesktopComposeUiTest(width = 390, height = 800) {
+            val originalPlatform = isAndroidRuntimeOverrideForTest
+            try {
+                isAndroidRuntimeOverrideForTest = true
+                UserApiKeyAuthManager.onSessionAuthenticated(
+                    AuthenticatedUserProfile(userId = 88, username = "jedilus", displayName = "Jedilus", trustLevel = 3),
+                    rawCookies = "_t=valid_test_session"
+                )
+                UserApiKeyAuthManager.webViewHttpExecutor = { url, _, _, _ ->
+                    when (URI(url).path) {
+                        "/chat/api/me/channels" -> 200 to """{"direct_message_channels":[{"id":7}],"tracking":{"channel_tracking":{"7":{"unread_count":1}}}}"""
+                        "/notifications.json" -> 200 to """{"notifications":[]}"""
+                        "/session/current.json" -> 200 to """{"current_user":{"id":88,"username":"jedilus","unread_notifications":0}}"""
+                        else -> handleHttp(url)
+                    }
+                }
+                setContent { LinDoApp(systemAnimationsEnabled = false) }
+                waitUntil(timeoutMillis = 10_000L) {
+                    edt { onAllNodesWithContentDescription("有未读聊天", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
+                }
+                edt { onNodeWithText("消息").performClick() }
+                waitForIdle()
+                onAllNodesWithContentDescription("有未读聊天", useUnmergedTree = true).assertCountEquals(2)
+            } finally {
+                isAndroidRuntimeOverrideForTest = originalPlatform
+            }
+        }
+
     @Test
     fun notificationClickRefreshesAlreadyOpenTopicAndShowsNewBoostAndSessionExpiryShowsBanner() =
         runDesktopComposeUiTest(width = 1100, height = 780) {
@@ -73,7 +102,7 @@ class NotificationJumpAndSessionExpiryTest {
             waitUntil(timeoutMillis = 5_000L) {
                 edt { onAllNodesWithText("喜提新车，在L站跟大家分享", substring = true).fetchSemanticsNodes().isNotEmpty() }
             }
-            // Wide layout auto-opens Topic 501 at Floor #1 (initial fetch #1 without boost)
+            edt { onNodeWithText("喜提新车，在L站跟大家分享").performClick() }
             waitUntil(timeoutMillis = 5_000L) {
                 edt { onAllNodesWithText("喜提新车发个大红包", substring = true).fetchSemanticsNodes().isNotEmpty() }
             }

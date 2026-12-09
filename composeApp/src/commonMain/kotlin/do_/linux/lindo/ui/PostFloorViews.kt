@@ -61,7 +61,6 @@ import do_.linux.lindo.core.model.BoostInputStats
 import do_.linux.lindo.core.model.PostItemModel
 import do_.linux.lindo.core.model.TopicDetailModel
 import do_.linux.lindo.core.network.ApiReadException
-import do_.linux.lindo.core.network.NetworkPolicyEngine
 import do_.linux.lindo.ui.components.LocalOpenInAppWebUrl
 import do_.linux.lindo.core.network.LinuxDoRepository
 import do_.linux.lindo.core.network.UserApiKeyAuthManager
@@ -756,7 +755,6 @@ internal fun PostInlineChildRepliesSection(
                     shouldOfferChallenge429ManualVerifyAction(
                         message = failure,
                         isChallenge429 = failureIsChallenge429,
-                        verifyAttentionNeeded = NetworkPolicyEngine.verifyAttentionNeeded,
                         hasActiveRateLimitCountdown = hasActiveCountdown
                     ))
                 Row(

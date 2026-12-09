@@ -1,9 +1,12 @@
+import { navigationOrder, type NavItem } from "../lib/customization";
 import React from "react";
 import type { MainTab } from "../lib/types";
 import { handleTitlebarMouseDown } from "../lib/api";
 import { LinDoIcons } from "./LinDoIcons";
 
 interface SideRailProps {
+  chatUnread?: boolean;
+  navOrder?: string[];
   currentTab: MainTab;
   isDark: boolean;
   unreadCount: number;
@@ -15,6 +18,7 @@ interface SideRailProps {
   connectionPending?: boolean;
   verifyActive?: boolean;
   onSelectTab: (tab: MainTab) => void;
+  onOpenSearch?: () => void;
   onPublishClick: () => void;
   onToggleTheme: () => void;
   onToggleFeedCollapse?: () => void;
@@ -22,6 +26,8 @@ interface SideRailProps {
 }
 
 export const SideRail: React.FC<SideRailProps> = ({
+  navOrder,
+  chatUnread,
   currentTab,
   isDark,
   unreadCount,
@@ -33,6 +39,7 @@ export const SideRail: React.FC<SideRailProps> = ({
   connectionPending = false,
   verifyActive = false,
   onSelectTab,
+  onOpenSearch,
   onPublishClick,
   onToggleTheme,
   onToggleFeedCollapse,
@@ -42,7 +49,7 @@ export const SideRail: React.FC<SideRailProps> = ({
   const hasOrganicEar = Boolean(showFeedToggle && onToggleFeedCollapse);
 
   const renderTab = (
-    tab: MainTab,
+    tab: MainTab | "SEARCH",
     label: string,
     iconNode: (selected: boolean) => React.ReactNode,
     badge?: number,
@@ -56,7 +63,7 @@ export const SideRail: React.FC<SideRailProps> = ({
       <button
         key={tab}
         type="button"
-        onClick={() => onSelectTab(tab)}
+        onClick={() => tab === "SEARCH" ? onOpenSearch?.() : onSelectTab(tab)}
         className={`lindo-no-drag group relative flex ${
           isHomeMascot ? "h-[56px]" : "h-[52px]"
         } w-full items-center justify-center cursor-pointer select-none`}
@@ -96,6 +103,9 @@ export const SideRail: React.FC<SideRailProps> = ({
             >
               {iconNode(selected)}
             </div>
+            {tab === "MESSAGES" && chatUnread && (
+              <span role="img" aria-label="有未读聊天" className={`absolute -top-1 ${badgeText ? "-left-1" : "-right-1"} h-2 w-2 rounded-full bg-red-500`} />
+            )}
             {badgeText ? (
               <span
                 className="absolute -top-[4px] -right-[8px] flex h-[15px] min-w-[15px] items-center justify-center rounded-full px-1 text-[9px] font-bold leading-none tabular-nums"
@@ -127,6 +137,65 @@ export const SideRail: React.FC<SideRailProps> = ({
     );
   };
 
+  const items: Record<NavItem, React.ReactNode> = {
+    HOME: renderTab("HOME", "首页", (selected) => (
+      <img
+        src="/brand/lindo-mark.svg"
+        alt="首页"
+        className="h-[29px] w-[29px] object-contain pointer-events-none"
+        style={{ opacity: selected ? 1 : 0.85 }}
+      />
+    )),
+
+    DISCOVER: renderTab("DISCOVER", "发现", (selected) =>
+      selected ? <LinDoIcons.CompassSelected size={19.5} /> : <LinDoIcons.Compass size={19.5} />
+    ),
+
+    PUBLISH: <button key="PUBLISH"
+      type="button"
+      onClick={onPublishClick}
+      title="发布新话题"
+      className="lindo-no-drag group flex w-full items-center justify-center py-[3px] cursor-pointer select-none"
+    >
+      <div className="lindo-interactive flex w-[54px] flex-col items-center rounded-[11px] py-[4px]">
+        <div
+          className="flex h-[36px] w-[36px] items-center justify-center rounded-full transition-colors duration-150"
+          style={{
+            backgroundColor: "var(--tonal-pill)",
+            color: "var(--brand-gold)",
+            border: "0.5px solid var(--hairline)",
+          }}
+        >
+          <LinDoIcons.Plus size={18} />
+        </div>
+        <span
+          className="mt-[4px] text-[10.5px] font-medium leading-tight transition-colors duration-150"
+          style={{ color: "var(--ink-secondary)" }}
+        >
+          发布
+        </span>
+      </div>
+    </button>,
+
+    MESSAGES: renderTab(
+      "MESSAGES",
+      "消息",
+      (selected) =>
+        selected ? <LinDoIcons.BellSelected size={19.5} /> : <LinDoIcons.Bell size={19.5} />,
+      unreadCount
+    ),
+
+    SEARCH: renderTab("SEARCH", "搜索", () => <LinDoIcons.Search size={19.5} />),
+    PROFILE: renderTab(
+      "PROFILE",
+      "我的",
+      (selected) =>
+        selected ? <LinDoIcons.UserSelected size={19.5} /> : <LinDoIcons.User size={19.5} />,
+      undefined,
+      hasUpdate
+    ),
+  };
+
   return (
     <aside
       data-fixed-scale="1"
@@ -147,62 +216,7 @@ export const SideRail: React.FC<SideRailProps> = ({
         />
 
         <div className="flex w-full flex-col items-center gap-[2px]">
-          {renderTab("HOME", "首页", (selected) => (
-            <img
-              src="/brand/lindo-mark.svg"
-              alt="首页"
-              className="h-[29px] w-[29px] object-contain pointer-events-none"
-              style={{ opacity: selected ? 1 : 0.85 }}
-            />
-          ))}
-
-          {renderTab("DISCOVER", "发现", (selected) =>
-            selected ? <LinDoIcons.CompassSelected size={19.5} /> : <LinDoIcons.Compass size={19.5} />
-          )}
-
-          {/* 发布新话题按钮（稳定 54px 圆角热区 + 38px 圆形徽章，原生 macOS 悬停色阶、零按压缩放晃动） */}
-          <button
-            type="button"
-            onClick={onPublishClick}
-            title="发布新话题"
-            className="lindo-no-drag group flex w-full items-center justify-center py-[3px] cursor-pointer select-none"
-          >
-            <div className="lindo-interactive flex w-[54px] flex-col items-center rounded-[11px] py-[4px]">
-              <div
-                className="flex h-[36px] w-[36px] items-center justify-center rounded-full transition-colors duration-150"
-                style={{
-                  backgroundColor: "var(--tonal-pill)",
-                  color: "var(--brand-gold)",
-                  border: "0.5px solid var(--hairline)",
-                }}
-              >
-                <LinDoIcons.Plus size={18} />
-              </div>
-              <span
-                className="mt-[4px] text-[10.5px] font-medium leading-tight transition-colors duration-150"
-                style={{ color: "var(--ink-secondary)" }}
-              >
-                发布
-              </span>
-            </div>
-          </button>
-
-          {renderTab(
-            "MESSAGES",
-            "消息",
-            (selected) =>
-              selected ? <LinDoIcons.BellSelected size={19.5} /> : <LinDoIcons.Bell size={19.5} />,
-            unreadCount
-          )}
-
-          {renderTab(
-            "PROFILE",
-            "我的",
-            (selected) =>
-              selected ? <LinDoIcons.UserSelected size={19.5} /> : <LinDoIcons.User size={19.5} />,
-            undefined,
-            hasUpdate
-          )}
+          {navigationOrder(navOrder).map((id) => items[id])}
 
           {/* 明暗外观快速切换（上移至「我的」正下方，为底部留出与评论框平行的收折耳扣区） */}
           <div

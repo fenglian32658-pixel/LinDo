@@ -85,25 +85,12 @@ fun String?.isChallenge429Error(): Boolean {
 fun String?.isVerificationRecoverableError(isChallenge429: Boolean = false): Boolean =
     isChallenge429 || this.isSiteVerificationError() || this.isChallenge429Error()
 
-/**
- * 判定当前失败面板是否应提供非阻塞双按钮「去验证」+「重试」逃生舱：
- * - Cloudflare 挑战型 HTTP 429（无服务端限流倒计时）；
- * - 或全局 `verifyAttentionNeeded == true` 且当前为无倒计时的限流错误；
- * - 真实 Discourse JSON 429（存在倒计时，或非挑战型限流且无 `verifyAttentionNeeded`）返回 `false`。
- */
+/** Only the affected request can offer a challenge action. Global attention has its own entry. */
 fun shouldOfferChallenge429ManualVerifyAction(
     message: String?,
     isChallenge429: Boolean = false,
-    verifyAttentionNeeded: Boolean = false,
     hasActiveRateLimitCountdown: Boolean = false
-): Boolean {
-    if (hasActiveRateLimitCountdown) return false
-    if (isChallenge429 || message.isChallenge429Error()) return true
-    if (!verifyAttentionNeeded) return false
-    val clean = message?.trim().orEmpty()
-    if (clean.isEmpty()) return false
-    return clean.contains("频繁") || clean.contains("429") || clean.contains("限流")
-}
+): Boolean = !hasActiveRateLimitCountdown && (isChallenge429 || message.isChallenge429Error())
 
 fun String?.isAuthOrPermissionError(): Boolean {
     if (this.isNullOrBlank()) return false

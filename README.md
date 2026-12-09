@@ -95,6 +95,18 @@ pnpm tauri dev      # 启动本地开发窗口
 pnpm tauri build    # 构建对应平台的生产安装包
 ```
 
+### 跨端回归测试
+
+PR 和主分支推送会运行三套桌面系统的前端测试、Android 单元测试和完整的共享界面测试。macOS 还会验证登录和验证弹窗关闭后，主窗口能否继续跟随系统外观。发布流程也会等这些检查通过后再上传版本。
+
+Ubuntu 26.04 另用系统 WebKitGTK 打开构建产物，检查楼中楼的中文与数字混排、连续切换深浅色，以及搜索后返回原位置。在装有 Docker 的机器上，从仓库根目录运行：
+
+```sh
+pnpm --dir desktop-tauri install --frozen-lockfile
+pnpm --dir desktop-tauri build
+scripts/test-linux-webkit.sh
+```
+
 ### Android 本地构建
 
 使用 JDK 21 和 Android SDK。下例是 macOS 上 Android Studio 自带的 JDK 路径。
@@ -121,7 +133,7 @@ Android Studio 的 [Live Edit](https://developer.android.com/develop/ui/compose/
 
 ### 零度娘品牌与通用状态
 
-最终资产与来源见 [`design/brand-v3`](design/brand-v3/README.md)。App 使用真实 SVG 路径导出的 VectorDrawable，透明底人物；加载与刷新使用 Compose 图层轻摇摆，无 Lottie 依赖。网络异常、空内容、完成、分页结束、发送与上传等状态共用品牌组件。
+桌面和 Android 在登录、选帖、等待、重试、列表结束及操作成功时显示对应的手绘零度娘。Android 启动图标使用矢量资源。见[品牌素材与导出说明](design/brand-v3/README.md)。
 
 ```sh
 python3 scripts/generate-brand-vectors.py

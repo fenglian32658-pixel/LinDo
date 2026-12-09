@@ -649,7 +649,8 @@ data class CommunitySearchResult(
     val categoryName: String = LinDoNetworkCopy.DEFAULT_TECH_CATEGORY.text,
     val categoryColorHex: String = "0E76BD",
     val likeCount: Int = 0,
-    val postsCount: Int = 1
+    val postsCount: Int = 1,
+    val visited: Boolean = false
 )
 
 typealias SearchHitItem = CommunitySearchResult

@@ -1,3 +1,4 @@
+import { MascotIllustration } from "./MascotIllustration";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { CategoryMeta, FeedSort, TopPeriod, TopicSummary, UserProfile } from "../lib/types";
 import {
@@ -21,9 +22,11 @@ import {
   resolveOfficialCategoryVisual,
   resolveOfficialTagVisual,
 } from "./LinDoIcons";
-import { AvatarWithFlair, MascotExpression, SmoothRefreshIcon } from "./SecondaryScreens";
+import { AvatarWithFlair, SmoothRefreshIcon } from "./SecondaryScreens";
 
 interface HomeFeedPaneProps {
+  showHomeMotto?: boolean;
+  openTopicBar?: React.ReactNode;
   topics: TopicSummary[];
   categories: CategoryMeta[];
   currentSort: FeedSort;
@@ -327,6 +330,8 @@ const FeedTopicRow: React.FC<FeedTopicRowProps> = React.memo(
 );
 
 export const HomeFeedPane: React.FC<HomeFeedPaneProps> = ({
+  showHomeMotto = true,
+  openTopicBar,
   topics,
   categories,
   currentSort,
@@ -345,7 +350,6 @@ export const HomeFeedPane: React.FC<HomeFeedPaneProps> = ({
   loadMoreError,
   loadMoreErrorIsChallenge429 = false,
   loadMoreRetryAt = 0,
-  cfAttentionNeeded = false,
   isCompact,
   readFloors,
   onSelectSort,
@@ -530,14 +534,12 @@ export const HomeFeedPane: React.FC<HomeFeedPaneProps> = ({
   const showFeedVerifyEscape = shouldOfferManualVerifyEscape({
     message: errorMessage,
     isChallenge429: errorIsChallenge429,
-    cfAttentionNeeded,
     retrySecs: topics.length === 0 ? feedRetrySecs : inlineFeedRetrySecs,
     retryAt,
   });
   const showMoreVerifyEscape = shouldOfferManualVerifyEscape({
     message: loadMoreError,
     isChallenge429: loadMoreErrorIsChallenge429,
-    cfAttentionNeeded,
     retrySecs: moreRetrySecs,
     retryAt: loadMoreRetryAt,
   });
@@ -560,12 +562,12 @@ export const HomeFeedPane: React.FC<HomeFeedPaneProps> = ({
                 <span style={{ color: "var(--ink-primary)" }}>Lin</span>
                 <span style={{ color: "var(--logo-do)" }}>do</span>
               </span>
-              <span
+              {showHomeMotto && <span
                 className="truncate text-[11px] font-normal tracking-[0.03em]"
                 style={{ color: "var(--ink-tertiary)" }}
               >
                 真诚 · 友善 · 团结 · 专业
-              </span>
+              </span>}
             </div>
           </div>
 
@@ -916,6 +918,7 @@ export const HomeFeedPane: React.FC<HomeFeedPaneProps> = ({
     >
       <div ref={scrollRef} className="lindo-scroll flex min-h-0 flex-1 flex-col" style={{ scrollPaddingTop: header.height }}>
         {topBar}
+        {openTopicBar}
         <div className="flex grow shrink-0 flex-col">
           {isLoading && topics.length === 0 ? (
             /* 无缝 GPU 流光骨架屏（适配宽松双行 / 紧凑单行双模式，循环首尾 100% 无跳帧） */
@@ -951,7 +954,7 @@ export const HomeFeedPane: React.FC<HomeFeedPaneProps> = ({
             </div>
           ) : errorMessage && topics.length === 0 ? (
             <div className="flex flex-1 flex-col items-center justify-center px-6 text-center">
-              <MascotExpression expression="surprised" sizePx={58} className="mb-3 opacity-95" />
+              <MascotIllustration pose="retry" sizePx={58} className="mb-3 opacity-95" />
               <p className="text-[13.5px]" style={{ color: "var(--ink-secondary)" }}>
                 {feedRetrySecs > 0
                   ? `请求较频繁，${feedRetrySecs} 秒后自动恢复…`
@@ -1270,7 +1273,7 @@ export const HomeFeedPane: React.FC<HomeFeedPaneProps> = ({
                 {loadMoreError ? (
                   showMoreVerifyEscape ? (
                     <div className="flex flex-wrap items-center justify-center gap-2 rounded-full px-3 py-1.5 text-[12px]">
-                      <MascotExpression expression="surprised" sizePx={22} />
+                      <MascotIllustration pose="retry" sizePx={22} />
                       <span style={{ color: "var(--ink-secondary)" }}>{loadMoreError}</span>
                       <button
                         type="button"
@@ -1302,7 +1305,7 @@ export const HomeFeedPane: React.FC<HomeFeedPaneProps> = ({
                       onClick={moreRecoveryAction ? onTriggerVerify : onLoadMore}
                       className="lindo-interactive flex items-center gap-2 rounded-full px-3.5 py-1.5 text-[12px]"
                     >
-                      <MascotExpression expression="surprised" sizePx={22} />
+                      <MascotIllustration pose="retry" sizePx={22} />
                       <span style={{ color: "var(--ink-secondary)" }}>{loadMoreError}</span>
                       <span className="font-semibold" style={{ color: "var(--active-chip-text)" }}>
                         {moreRecoveryAction ?? "重试"}
@@ -1311,7 +1314,7 @@ export const HomeFeedPane: React.FC<HomeFeedPaneProps> = ({
                   )
                 ) : isLoadingMore ? (
                   <span className="flex items-center gap-2 text-[12px]" style={{ color: "var(--ink-secondary)" }}>
-                    <MascotExpression expression="wink" sizePx={22} className="animate-bounce" />
+                    <MascotIllustration pose="waiting" sizePx={22} className="animate-bounce" />
                     <span>加载更多...</span>
                   </span>
                 ) : topics.length === 0 ? (
@@ -1322,7 +1325,7 @@ export const HomeFeedPane: React.FC<HomeFeedPaneProps> = ({
                 ) : !hasMore && regularTopics.length > 0 ? (
                   <span className="flex items-center gap-2 text-[11.5px]" style={{ color: "var(--ink-tertiary)" }}>
                     <span className="h-[0.5px] w-6" style={{ backgroundColor: "var(--hairline)" }} />
-                    <MascotExpression expression="sleepy" sizePx={18} className="opacity-85" />
+                    <MascotIllustration pose="rest" sizePx={18} className="opacity-85" />
                     <span>没有更多了</span>
                     <span className="h-[0.5px] w-6" style={{ backgroundColor: "var(--hairline)" }} />
                   </span>
@@ -1336,7 +1339,7 @@ export const HomeFeedPane: React.FC<HomeFeedPaneProps> = ({
       {isLoading && topics.length > 0 && (
         <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 grid place-items-center" style={{ top: header.height }}>
           <div role="status" className="flex items-center gap-2 rounded-full border border-[var(--hairline)] bg-[var(--card-surface)] px-3.5 py-1.5 text-xs font-medium text-[var(--ink-primary)] shadow-md">
-            <MascotExpression expression="wink" sizePx={26} className="lindo-refresh-mascot" />
+            <MascotIllustration pose="waiting" sizePx={26} className="lindo-refresh-mascot" />
             正在刷新
           </div>
         </div>

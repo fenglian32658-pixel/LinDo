@@ -61,6 +61,14 @@ pub struct UserPreferences {
     pub default_search_expanded: bool,
     #[serde(default = "default_true")]
     pub enable_animations: bool,
+    #[serde(default = "default_true")]
+    pub show_home_motto: bool,
+    #[serde(default)]
+    pub auto_open_first_topic: bool,
+    #[serde(default)]
+    pub keep_open_topics: bool,
+    #[serde(default)]
+    pub nav_order: Vec<String>,
     /// "smart_auto" | "ech_priority" | "system_default"
     #[serde(default = "default_ech_routing_mode")]
     pub ech_routing_mode: String,
@@ -95,6 +103,10 @@ impl Default for UserPreferences {
             compact_feed: true,
             default_search_expanded: true,
             enable_animations: true,
+            show_home_motto: true,
+            auto_open_first_topic: false,
+            keep_open_topics: false,
+            nav_order: Vec::new(),
             ech_routing_mode: default_ech_routing_mode(),
         }
     }
@@ -411,6 +423,9 @@ fn apply_legacy_props(target: &mut PersistedState, props: &HashMap<String, Strin
     if let Some(split) = props.get("ui_split_fraction").and_then(|v| v.parse::<f32>().ok()) {
         target.preferences.split_fraction = split.clamp(0.28, 0.62);
     }
+    if let Some(auto_open) = props.get("ui_auto_open_first_topic").and_then(|value| value.parse::<bool>().ok()) {
+        target.preferences.auto_open_first_topic = auto_open;
+    }
     if let Some(compact) = props.get("is_compact_feed") {
         target.preferences.compact_feed = compact == "true";
     }
@@ -579,6 +594,19 @@ mod tests {
             sequence: 1,
             updated_at: 1_700_000_000,
         }
+    }
+
+    #[test]
+    fn auto_open_first_topic_defaults_off_and_preserves_an_explicit_opt_in() {
+        let old: UserPreferences = serde_json::from_str("{}").unwrap();
+        assert!(!old.auto_open_first_topic);
+        let mut state = PersistedState::default();
+        assert!(!state.preferences.auto_open_first_topic);
+        let prefs = HashMap::from([("ui_auto_open_first_topic".to_owned(), "true".to_owned())]);
+        apply_legacy_props(&mut state, &prefs);
+        let persisted = serde_json::to_value(&state.preferences).unwrap();
+        assert_eq!(persisted["autoOpenFirstTopic"], true);
+        assert!(serde_json::from_value::<UserPreferences>(persisted).unwrap().auto_open_first_topic);
     }
 
     #[test]

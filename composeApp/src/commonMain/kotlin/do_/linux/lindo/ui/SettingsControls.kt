@@ -46,6 +46,7 @@ internal fun ExpandableSetting(
     title: String,
     value: String,
     valueVisual: (@Composable () -> Unit)? = null,
+    fullWidth: Boolean = false,
     content: @Composable ColumnScope.() -> Unit
 ) {
     val palette = LocalPalette.current
@@ -85,7 +86,7 @@ internal fun ExpandableSetting(
             Column(
                 Modifier.padding(horizontal = LinDoTokens.PageHorizontalPadding)
                     .padding(top = 4.dp, bottom = 12.dp)
-                    .widthIn(max = 600.dp)
+                    .then(if (fullWidth) Modifier else Modifier.widthIn(max = 600.dp))
                     .fillMaxWidth(),
                 content = content
             )

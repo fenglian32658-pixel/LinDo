@@ -412,6 +412,9 @@ class PreLaunchFullAppUiE2ETest {
             setContent { LinDoApp(systemAnimationsEnabled = false) }
             waitForText("先逛逛")
             onNodeWithText("先逛逛").edtClick()
+            waitForText("选一篇帖子，开始阅读")
+            waitForText("Lindo 预发版全功能自动化巡检主贴")
+            onNodeWithText("Lindo 预发版全功能自动化巡检主贴").edtClick()
             waitForContentDescription("登录后参与回复")
 
             fun assertCenteredNav(checkReply: Boolean) = onEdt {
@@ -440,6 +443,37 @@ class PreLaunchFullAppUiE2ETest {
         } finally {
             isAndroidRuntimeOverrideForTest = previousPlatform
             UserApiKeyAuthManager.uiWideSplitEnabled = previousSplit
+        }
+    }
+
+    @Test
+    fun wideReaderRespectsFirstTopicPreferenceAndExplicitClose() = runDesktopComposeUiTest(width = 1280, height = 840) {
+        val saved = CommunityCustomization.preferences
+        val title = "Lindo 预发版全功能自动化巡检主贴"
+        val empty = "选一篇帖子，开始阅读"
+        try {
+            CommunityCustomization.restore(true, false, null)
+            setContent { LinDoApp(systemAnimationsEnabled = false) }
+            waitForText("先逛逛")
+            onNodeWithText("先逛逛").edtClick()
+            waitForText(title)
+            waitForText(empty)
+            onNodeWithText(title).edtClick()
+            waitForContentDescription("关闭当前帖子")
+            onNodeWithContentDescription("关闭当前帖子").edtClick()
+            waitForText(empty)
+            onEdt { CommunityCustomization.update(CommunityCustomization.preferences.copy(autoOpenFirstTopic = true)) }
+            waitForContentDescription("关闭当前帖子")
+            onNodeWithContentDescription("关闭当前帖子").edtClick()
+            waitForText(empty)
+            val before = backend.feedRequestCount.get()
+            onNodeWithContentDescription("刷新列表").edtClick()
+            waitUntil(timeoutMillis = 5_000L) { backend.feedRequestCount.get() > before }
+            waitForText(title)
+            onNodeWithText(empty).edtAssertDisplayed()
+            onAllNodesWithContentDescription("关闭当前帖子").assertCountEquals(0)
+        } finally {
+            onEdt { CommunityCustomization.update(saved) }
         }
     }
 
@@ -482,6 +516,8 @@ class PreLaunchFullAppUiE2ETest {
         // =========================================================================
         onNodeWithText("先逛逛").edtClick()
         waitForText("Lindo 预发版全功能自动化巡检主贴")
+        waitForText("选一篇帖子，开始阅读")
+        onNodeWithText("Lindo 预发版全功能自动化巡检主贴").edtClick()
         waitForText("欢迎参与 Lindo v0.2.31 桌面双栏全链路自动化巡检", substring = true)
         assertTrue(backend.feedRequestCount.get() >= 1, "Entering guest mode must load initial feed")
 
@@ -543,6 +579,8 @@ class PreLaunchFullAppUiE2ETest {
             UserApiKeyAuthManager.isAuthorized() && UserApiKeyAuthManager.currentUser?.username == "lucas"
         }
         waitForTextGone("登录 Lindo")
+        waitForText("Lindo 预发版全功能自动化巡检主贴")
+        onAllNodesWithText("Lindo 预发版全功能自动化巡检主贴").onFirst().edtClick()
         waitForText("回复话题")
 
         // =========================================================================
@@ -726,10 +764,8 @@ class PreLaunchFullAppUiE2ETest {
         runOnIdle { assertTrue(BackNavigationBridge.dispatchBack()) }
         waitForTextGone("搜索徽章")
 
-        // Connect native sheet first, with Web Connect escape hatch
+        // Connect opens the official site from the profile row.
         onNodeWithText("Connect 保级与成长").edtScrollClick()
-        waitForText("网页版 Connect")
-        onNodeWithText("网页版 Connect").edtClick()
         waitUntil(timeoutMillis = 5_000L) {
             openedExternalUrls.any { it.startsWith("https://connect.linux.do") }
         }

@@ -275,13 +275,7 @@ export function applyPaletteToDocument(isDark: boolean, optionKey: string, fontS
 
 let themeSwitchCleanupRaf = 0;
 
-/**
- * Executes a 100% atomic, zero-desync light/dark or accent theme switch:
- * 1. Freezes all per-element CSS hover transitions (`html.lindo-theme-switching`) BEFORE mutating variables or React state
- *    so search bars, quote headers, sort tabs, and quick-reply pills never lag 110–150ms behind the main canvas;
- * 2. When WebKit/WebView2 supports `document.startViewTransition` and animations are enabled, performs a 155ms GPU
- *    full-frame texture crossfade (`::view-transition-old/new(root)`) at native 120/144Hz.
- */
+/** Apply the palette in one commit while per-element transitions are suspended. */
 export function performSmoothThemeSwitch(
   commitThemeChange: () => void,
   enableAnimations = true
@@ -306,7 +300,11 @@ export function performSmoothThemeSwitch(
     startViewTransition?: (cb: () => void) => { finished: Promise<unknown> };
   };
 
-  if (enableAnimations && typeof docWithVt.startViewTransition === "function") {
+  // WebKitGTK can crash during a root snapshot when DMA-BUF is unavailable (WebKit #324730).
+  // Enable snapshots only after bootstrap identifies a supported desktop WebView.
+  const platform = root.dataset.platform;
+  const supportsThemeSnapshot = platform === "macos" || platform === "windows";
+  if (enableAnimations && supportsThemeSnapshot && typeof docWithVt.startViewTransition === "function") {
     try {
       const vt = docWithVt.startViewTransition(() => {
         flushSync(() => {

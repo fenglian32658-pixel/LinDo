@@ -1,0 +1,262 @@
+package do_.linux.lindo.ui
+
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.border
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.Text
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
+import do_.linux.lindo.core.model.TopicDetailModel
+import do_.linux.lindo.core.model.TopicRepliesFilterMode
+import do_.linux.lindo.core.model.TopicSummary
+import do_.linux.lindo.ui.components.LinDoIcons
+import kotlin.math.roundToInt
+
+internal enum class NavigationItem(val tab: MainTab?) {
+    HOME(MainTab.HOME), DISCOVER(MainTab.DISCOVER), PUBLISH(null), MESSAGES(MainTab.MESSAGES), PROFILE(MainTab.PROFILE);
+
+    val label: String get() = tab?.title ?: "发布"
+
+    companion object {
+        fun restore(raw: String?): List<NavigationItem> {
+            val saved = raw.orEmpty().split(',').mapNotNull { id -> entries.find { it.name == id } }
+            return (saved + entries).distinct()
+        }
+    }
+}
+
+internal data class CustomizationPreferences(
+    val showHomeMotto: Boolean = true,
+    val keepOpenTopics: Boolean = false,
+    val navOrder: List<NavigationItem> = NavigationItem.entries.toList(),
+    val autoOpenFirstTopic: Boolean = false
+)
+
+internal object CommunityCustomization {
+    var preferences by mutableStateOf(CustomizationPreferences())
+        private set
+    var onPersist: ((CustomizationPreferences) -> Unit)? = null
+
+    fun restore(showMotto: Boolean, keepTopics: Boolean, order: String?, autoOpenFirstTopic: Boolean = false) {
+        preferences = CustomizationPreferences(showMotto, keepTopics, NavigationItem.restore(order), autoOpenFirstTopic)
+    }
+
+    fun update(next: CustomizationPreferences) {
+        preferences = next
+        onPersist?.invoke(next)
+    }
+}
+
+@Composable
+internal fun CustomizationSetting() {
+    val prefs = CommunityCustomization.preferences
+    val palette = LocalPalette.current
+    val shape = RoundedCornerShape(14.dp)
+    val group = Modifier.fillMaxWidth().clip(shape).background(palette.subtleSurface).border(1.dp, palette.hairline, shape)
+    ExpandableSetting(LinDoIcons.Sliders, "佬友定制", "", fullWidth = true) {
+        Column(group) {
+            SettingsToggleRow(LinDoIcons.Home, "显示首页标语", prefs.showHomeMotto) {
+                CommunityCustomization.update(prefs.copy(showHomeMotto = it))
+            }
+            SettingsToggleRow(LinDoIcons.BookOpen, "自动打开首页第一帖", prefs.autoOpenFirstTopic) {
+                CommunityCustomization.update(prefs.copy(autoOpenFirstTopic = it))
+            }
+            SettingsToggleRow(LinDoIcons.Layers, "保留多个打开的帖子", prefs.keepOpenTopics) {
+                CommunityCustomization.update(prefs.copy(keepOpenTopics = it))
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        var editingOrder by remember { mutableStateOf(false) }
+        Column(group) {
+            Row(Modifier.fillMaxWidth().clickable { editingOrder = !editingOrder }
+                .heightIn(min = 48.dp).padding(horizontal = LinDoTokens.PageHorizontalPadding),
+                verticalAlignment = Alignment.CenterVertically) {
+                Icon(LinDoIcons.ListBullet, null, Modifier.size(20.dp), tint = palette.inkSecondary)
+                Spacer(Modifier.width(14.dp))
+                Text("导航顺序", Modifier.weight(1f), fontSize = 15.sp, color = palette.inkPrimary)
+                Text(if (editingOrder) "收起" else "调整", fontSize = 12.sp, color = palette.inkSecondary)
+                Spacer(Modifier.width(8.dp))
+                Icon(if (editingOrder) LinDoIcons.ChevronUp else LinDoIcons.ChevronDown,
+                    null, Modifier.size(14.dp), tint = palette.inkSecondary)
+            }
+            if (editingOrder) NavigationOrderEditor(prefs)
+        }
+    }
+}
+
+@Composable
+private fun NavigationOrderEditor(prefs: CustomizationPreferences) {
+    val palette = LocalPalette.current
+    val order = prefs.navOrder
+    fun move(from: Int, to: Int): Boolean {
+        if (to !in order.indices || from == to) return false
+        val next = order.toMutableList().apply { add(to, removeAt(from)) }
+        CommunityCustomization.update(prefs.copy(navOrder = next))
+        return true
+    }
+    val rowHeight = 44.dp
+    val heightPx = with(LocalDensity.current) { rowHeight.toPx() }
+    val animations = LocalLinDoAnimations.current
+    var held by remember(order) { mutableStateOf<NavigationItem?>(null) }
+    var dy by remember(order) { mutableFloatStateOf(0f) }
+    val from = order.indexOf(held)
+    val dest = (from + (dy / heightPx).roundToInt()).coerceIn(order.indices)
+    val slots = if (from < 0) order else order.toMutableList().apply { add(dest, removeAt(from)) }
+
+    Box(Modifier.fillMaxWidth().padding(start = 10.dp, end = 10.dp, bottom = 8.dp).height(rowHeight * order.size)) {
+        order.forEachIndexed { index, item -> key(item) {
+            val dragging = held == item
+            val target = if (dragging) index * heightPx + dy else slots.indexOf(item) * heightPx
+            val position by animateFloatAsState(target,
+                animationSpec = if (dragging || !animations) snap() else tween(155))
+            val shape = RoundedCornerShape(10.dp)
+            Row(
+                Modifier.fillMaxWidth().height(rowHeight)
+                    .offset { IntOffset(0, position.roundToInt()) }
+                    .zIndex(if (dragging) 1f else 0f)
+                    .graphicsLayer {
+                        shadowElevation = if (dragging) 5.dp.toPx() else 0f
+                        this.shape = shape
+                    }
+                    .background(if (dragging) palette.cardSurface else Color.Transparent, shape)
+                    .then(if (dragging) Modifier.border(1.dp, palette.brandGold.copy(alpha = .65f), shape) else Modifier)
+                    .semantics {
+                        customActions = buildList {
+                            if (index > 0) add(CustomAccessibilityAction("上移") { move(index, index - 1) })
+                            if (index < order.lastIndex) add(CustomAccessibilityAction("下移") { move(index, index + 1) })
+                        }
+                    }.padding(start = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(item.label, Modifier.weight(1f), color = palette.inkPrimary, fontSize = 14.sp)
+                Box(Modifier.size(rowHeight).semantics { contentDescription = "拖动排序：" + item.label }.pointerInput(order) {
+                    detectVerticalDragGestures(
+                        onDragStart = { held = item; dy = 0f },
+                        onDragCancel = { held = null; dy = 0f },
+                        onDragEnd = {
+                            val to = index + (dy / heightPx).roundToInt()
+                            held = null
+                            dy = 0f
+                            move(index, to)
+                        }
+                    ) { change, distance ->
+                        change.consume()
+                        dy = (dy + distance).coerceIn(-index * heightPx, (order.lastIndex - index) * heightPx)
+                    }
+                }, contentAlignment = Alignment.Center) { Text("⠿", color = if (dragging) palette.brandGold else palette.inkSecondary) }
+            }
+        } }
+    }
+}
+
+internal data class OpenTopicView(
+    val detail: TopicDetailModel,
+    val filter: TopicRepliesFilterMode,
+    val firstIndex: Int = 0,
+    val offset: Int = 0
+)
+
+/** Background tabs retain data and position. Only the foreground reader collects live updates. */
+internal class OpenTopicTabs {
+    val topics = mutableStateListOf<TopicSummary>()
+    private val views = mutableMapOf<Int, OpenTopicView>()
+    private val floors = mutableMapOf<Int, Int>()
+
+    fun open(topic: TopicSummary) {
+        val index = topics.indexOfFirst { it.id == topic.id }
+        if (index < 0) topics.add(topic)
+        else if (topics[index].title != topic.title) topics[index] = topic
+    }
+
+    fun rememberView(detail: TopicDetailModel, filter: TopicRepliesFilterMode) {
+        if (topics.none { it.id == detail.id }) return
+        if (detail.unavailable || detail.loadError != null) {
+            views.remove(detail.id)
+        } else if (detail.posts.isNotEmpty()) {
+            val old = views[detail.id]
+            if (old?.detail === detail && old.filter == filter) return
+            views[detail.id] = OpenTopicView(detail, filter, old?.firstIndex ?: 0, old?.offset ?: 0)
+        }
+    }
+
+    fun rememberPosition(id: Int, index: Int, offset: Int) {
+        val view = views[id] ?: return
+        views[id] = view.copy(firstIndex = index, offset = offset)
+    }
+
+    fun view(id: Int): OpenTopicView? = views[id]
+
+    fun rememberFloor(id: Int, floor: Int) { if (floor > 0) floors[id] = floor }
+    fun floor(id: Int): Int? = floors[id]
+    fun remove(id: Int) {
+        topics.removeAll { it.id == id }
+        floors.remove(id)
+        views.remove(id)
+    }
+}
+
+@Composable
+internal fun OpenTopicBar(
+    tabs: OpenTopicTabs, activeId: Int?, select: (TopicSummary) -> Unit, close: (Int) -> Unit
+) {
+    if (tabs.topics.isEmpty()) return
+    val palette = LocalPalette.current
+    val listState = rememberLazyListState()
+    val animations = LocalLinDoAnimations.current
+    val index = tabs.topics.indexOfFirst { it.id == activeId }
+    LaunchedEffect(activeId, index) {
+        val layout = listState.layoutInfo
+        if (index < 0 || layout.visibleItemsInfo.any {
+            it.index == index && it.offset >= layout.viewportStartOffset && it.offset + it.size <= layout.viewportEndOffset
+        }) return@LaunchedEffect
+        if (animations) listState.animateScrollToItem(index) else listState.scrollToItem(index)
+    }
+    val shape = RoundedCornerShape(50)
+    LazyRow(state = listState, horizontalArrangement = Arrangement.spacedBy(6.dp),
+        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)) {
+        items(tabs.topics, key = { it.id }) { topic ->
+            val active = activeId == topic.id
+            val highlight = if (active) palette.brandGold else palette.inkPrimary
+            Row(Modifier.floatingGlass(palette, shape, elevation = 2.dp).clip(shape)
+                .background(Brush.verticalGradient(listOf(highlight.copy(alpha = if (active) .13f else .06f), Color.Transparent)))
+                .then(if (active) Modifier.border(1.dp, highlight.copy(alpha = .55f), shape) else Modifier),
+                verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.widthIn(max = 164.dp).heightIn(min = 48.dp).clickable(enabled = !active) { select(topic) }
+                    .padding(start = 12.dp, end = 2.dp), contentAlignment = Alignment.CenterStart) {
+                    Text(topic.title, color = if (active) palette.brandGold else palette.inkPrimary,
+                        fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                IconButton(onClick = { close(topic.id) }, modifier = Modifier.size(48.dp)) {
+                    Icon(LinDoIcons.Close, "关闭帖子：" + topic.title, Modifier.size(17.dp), tint = palette.inkSecondary)
+                }
+            }
+        }
+    }
+}

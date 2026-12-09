@@ -34,6 +34,10 @@ export interface UserPreferences {
   compactFeed: boolean;
   defaultSearchExpanded: boolean;
   enableAnimations: boolean;
+  showHomeMotto?: boolean;
+  keepOpenTopics?: boolean;
+  autoOpenFirstTopic?: boolean;
+  navOrder?: string[];
   echRoutingMode?: EchRoutingModePref | "smart_bypass" | "direct_only";
 }
 

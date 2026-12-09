@@ -5,7 +5,7 @@ package do_.linux.lindo.core.copy
  */
 enum class LinDoReaderCopy(override val text: String) : LinDoCopyEntry {
     // 话题阅读器外框与顶栏菜单
-    EMPTY_READER_PLACEHOLDER("选择左侧话题开始阅读"),
+    EMPTY_READER_PLACEHOLDER("选一篇帖子，开始阅读"),
     BOOKMARK_FAILED("收藏操作失败"),
     FLOOR_NOT_IN_OP_ONLY("此楼层不在只看楼主范围内"),
     FLOOR_NOT_IN_SUMMARY("此楼层不在热门回复范围内"),

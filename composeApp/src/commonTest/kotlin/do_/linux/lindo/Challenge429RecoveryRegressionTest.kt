@@ -265,16 +265,14 @@ class Challenge429RecoveryRegressionTest {
             shouldOfferChallenge429ManualVerifyAction(
                 message = ex.message,
                 isChallenge429 = ex.isChallenge429,
-                verifyAttentionNeeded = false,
                 hasActiveRateLimitCountdown = false
             )
         )
-        // Rate-limited error while verifyAttentionNeeded = true and no countdown -> offers manual verify
-        assertTrue(
+        // A plain rate limit remains a retry even if another page requested attention.
+        assertFalse(
             shouldOfferChallenge429ManualVerifyAction(
                 message = LinDoNetworkCopy.RATE_LIMITED_RETRY.text,
                 isChallenge429 = false,
-                verifyAttentionNeeded = true,
                 hasActiveRateLimitCountdown = false
             )
         )
@@ -283,7 +281,6 @@ class Challenge429RecoveryRegressionTest {
             shouldOfferChallenge429ManualVerifyAction(
                 message = LinDoNetworkCopy.RATE_LIMITED_RETRY.text,
                 isChallenge429 = false,
-                verifyAttentionNeeded = true,
                 hasActiveRateLimitCountdown = true
             )
         )
@@ -291,7 +288,6 @@ class Challenge429RecoveryRegressionTest {
             shouldOfferChallenge429ManualVerifyAction(
                 message = ex.message,
                 isChallenge429 = true,
-                verifyAttentionNeeded = true,
                 hasActiveRateLimitCountdown = true
             )
         )
@@ -300,7 +296,6 @@ class Challenge429RecoveryRegressionTest {
             shouldOfferChallenge429ManualVerifyAction(
                 message = LinDoNetworkCopy.RATE_LIMITED_RETRY.text,
                 isChallenge429 = false,
-                verifyAttentionNeeded = false,
                 hasActiveRateLimitCountdown = false
             )
         )
@@ -309,7 +304,6 @@ class Challenge429RecoveryRegressionTest {
             shouldOfferChallenge429ManualVerifyAction(
                 message = LinDoNetworkCopy.CONNECTION_FAILED.text,
                 isChallenge429 = false,
-                verifyAttentionNeeded = true,
                 hasActiveRateLimitCountdown = false
             )
         )

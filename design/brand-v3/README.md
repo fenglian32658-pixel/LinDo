@@ -5,8 +5,7 @@
 - `lindo-mark.svg`：应用图标与品牌字标的头像。
 - `expressions/`：叠加在同一头像上的四种表情。启动器与首页使用同一组路径。
 - `linuxdo-mark.svg`：按 [LINUX DO 站点图标](https://cdn3.ldstatic.com/original/4X/6/a/6/6a6affc7b1ce8140279e959d32671304db06d5ab.png) 的三色圆标绘制，图标底色由应用提供。
-- `lingdu-welcome.svg`：登录欢迎页、空状态和完成状态。
-- `lingdu-connecting.svg`：加载、刷新和网络异常。
+- `lingdu-welcome.svg` 与 `lingdu-connecting.svg` 保存早期的欢迎和连接姿势矢量稿。
 - `sources/`：内置 imagegen 工具生成的透明 PNG 原稿，仅为设计溯源，不进入 App 资源包。人物参考由用户提供；不代表 LINUX DO 官方设计或背书。
 
 ## 使用与导出
@@ -23,7 +22,9 @@ python3 scripts/generate-brand-vectors.py
 
 ## 动效
 
-`LinDoMascot.kt` 使用 Compose graphicsLayer 对静态矢量做 ±1.8° 轻摇摆。位移不触发布局；网络错误和完成状态保持静止。遵循应用动效开关、系统关闭动画与窗口焦点；没有 Lottie/Compottie 依赖。六种语义状态通过姿态、文案与动作强度表达，共用两张精细插画，不为每种状态重新绘制粗糙角色。
+桌面端和 Android 的场景插画使用透明 PNG。欢迎时挥手，等待时捧沙漏，网络错误时检查插头，列表结束时抱尾休息，操作成功时竖起拇指。阅读区等候选帖时使用捧书图。两端使用相同的 `lindo_mascot_*.png` 文件，分别位于 `desktop-tauri/src/assets/` 和 `composeApp/src/commonMain/composeResources/drawable/`。
+
+`LinDoMascot.kt` 用 Compose 图层为等待和刷新添加轻摇动效。网络错误和完成状态使用静态图。
 
 ## 生成溯源
 

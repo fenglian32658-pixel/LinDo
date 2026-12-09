@@ -47,6 +47,8 @@ import do_.linux.lindo.core.network.UserApiKeyAuthManager
 import do_.linux.lindo.ui.BackNavigationBridge
 import do_.linux.lindo.ui.DesktopTrayCommand
 import do_.linux.lindo.ui.LinDoApp
+import do_.linux.lindo.ui.RecentSearches
+import do_.linux.lindo.ui.CommunityCustomization
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -570,6 +572,9 @@ private object DesktopStateStore {
         UserApiKeyAuthManager.uiDarkTheme = props.getProperty("ui_dark_theme")?.toBooleanStrictOrNull() ?: false
         UserApiKeyAuthManager.uiEnableAnimations = props.getProperty("ui_enable_animations")?.toBooleanStrictOrNull() ?: true
         UserApiKeyAuthManager.uiThemeAccent = props.getProperty("ui_theme_accent")?.takeIf { it.isNotBlank() } ?: "WARM_ORANGE"
+        CommunityCustomization.restore(props.getProperty("ui_show_home_motto")?.toBooleanStrictOrNull() ?: true,
+            props.getProperty("ui_keep_open_topics")?.toBooleanStrictOrNull() ?: false, props.getProperty("ui_nav_order"),
+            props.getProperty("ui_auto_open_first_topic")?.toBooleanStrictOrNull() ?: false)
         UserApiKeyAuthManager.uiCompactFeed = props.getProperty("ui_compact_feed")?.toBooleanStrictOrNull() ?: true
         UserApiKeyAuthManager.uiHomeSearchExpanded = props.getProperty("ui_home_search_expanded")?.toBooleanStrictOrNull() ?: true
         UserApiKeyAuthManager.uiSplitFraction =
@@ -609,6 +614,8 @@ private object DesktopStateStore {
                 ?.let { UserApiKeyAuthManager.updateCachedUnreadNotifications(it) }
         }
 
+        RecentSearches.restore(props.getProperty("search_history"))
+        RecentSearches.onPersist = { encoded -> update { setProperty("search_history", encoded) } }
         LocalComposerDrafts.restore(props.getProperty("composer_drafts"))
         LocalComposerDrafts.onPersist = { encoded ->
             update { putOrRemove("composer_drafts", encoded) }
@@ -709,6 +716,14 @@ private object DesktopStateStore {
                 setProperty("ui_font_scale_v4", fontScale.toString())
                 setProperty("ui_dark_theme", darkTheme.toString())
                 setProperty("ui_enable_animations", enableAnimations.toString())
+            }
+        }
+        CommunityCustomization.onPersist = { custom ->
+            update {
+                setProperty("ui_show_home_motto", custom.showHomeMotto.toString())
+                setProperty("ui_keep_open_topics", custom.keepOpenTopics.toString())
+                setProperty("ui_auto_open_first_topic", custom.autoOpenFirstTopic.toString())
+                setProperty("ui_nav_order", custom.navOrder.joinToString(",") { it.name })
             }
         }
         UserApiKeyAuthManager.onPersistHomeSearchExpanded = { expanded ->

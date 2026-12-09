@@ -439,6 +439,7 @@ export async function siteVerify(
         : "已请求检查站点连接",
     source ? `source=${source}` : undefined
   );
+  const started = performance.now();
   const ok = await invoke<boolean>("site_verify", {
     login,
     isDark,
@@ -455,7 +456,8 @@ export async function siteVerify(
     ok ? "AuthSuccess" : "WebVerify",
     ok
       ? (login ? "内置窗口登录已完成" : "站点安全验证已通过")
-      : (login ? "登录窗口已关闭（未完成）" : "站点验证窗口已结束")
+      : (login ? "登录窗口已关闭（未完成）" : "站点验证窗口已结束"),
+    `totalMs=${Math.round(performance.now() - started)}`
   );
   return ok;
 }
@@ -3025,6 +3027,10 @@ export function normalizeNotificationsLoadMoreUrl(raw: unknown): string | null {
   return `https://linux.do/notifications.json?${query}`;
 }
 
+export function fetchChatChannels(owner: string): Promise<unknown> {
+  return getJsonOrThrow("https://linux.do/chat/api/me/channels", true, undefined, owner);
+}
+
 export async function fetchNotificationsPage(
   nextPageUrl: string | null = null,
   forceRefresh = false
@@ -3314,6 +3320,7 @@ export interface CommunitySearchHit {
   id: string;
   topicId: number;
   postNumber: number;
+  visited?: boolean;
   title: string;
   blurb: string;
   username: string;
@@ -3351,6 +3358,7 @@ function parseSearchRoot(data: any): {
     hits.push({
       id: `p_${p.id || `${tid}_${postNum}`}`,
       topicId: tid,
+      visited: Number(t.last_read_post_number ?? 0) > 0,
       postNumber: postNum,
       title: stripHtmlTags(String(t.title || t.fancy_title || p.topic_title_headline || `话题 #${tid}`)),
       blurb: stripHtmlTags(String(p.blurb || "")),
@@ -3373,6 +3381,7 @@ function parseSearchRoot(data: any): {
     hits.push({
       id: `t_${tid}`,
       topicId: tid,
+      visited: Number(t.last_read_post_number ?? 0) > 0,
       postNumber: 1,
       title: stripHtmlTags(String(t.title || t.fancy_title || `话题 #${tid}`)),
       blurb: stripHtmlTags(String(t.excerpt || "")),

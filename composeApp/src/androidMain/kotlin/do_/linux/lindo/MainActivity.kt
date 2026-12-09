@@ -109,6 +109,8 @@ import do_.linux.lindo.ui.LinDoIconBackground
 import do_.linux.lindo.ui.BackNavigationBridge
 import do_.linux.lindo.ui.LinDoReadRegressionPreview
 import do_.linux.lindo.ui.LinDoApp
+import do_.linux.lindo.ui.RecentSearches
+import do_.linux.lindo.ui.CommunityCustomization
 import do_.linux.lindo.ui.LinDoBrandWordmark
 import do_.linux.lindo.ui.LinDoMascotLoginTransitionView
 import do_.linux.lindo.ui.LinDoLoadingIndicator
@@ -1739,6 +1741,8 @@ class MainActivity : ComponentActivity() {
                 prefs.edit().putString("composer_drafts", encoded).apply()
             }
         }
+        RecentSearches.restore(prefs.getString("search_history", null))
+        RecentSearches.onPersist = { encoded -> prefs.edit().putString("search_history", encoded).apply() }
         do_.linux.lindo.core.connect.ConnectReportCache.restore(prefs.getString("connect_report_cache", null))
         do_.linux.lindo.core.connect.ConnectReportCache.onPersist = { encoded -> prefs.edit().putString("connect_report_cache", encoded).apply() }
 
@@ -1793,6 +1797,12 @@ class MainActivity : ComponentActivity() {
                     .putBoolean("ui_enable_animations", enableAnimations)
                     .apply()
             }
+        }
+        CommunityCustomization.onPersist = { custom ->
+            prefs.edit().putBoolean("ui_show_home_motto", custom.showHomeMotto)
+                .putBoolean("ui_keep_open_topics", custom.keepOpenTopics)
+                .putBoolean("ui_auto_open_first_topic", custom.autoOpenFirstTopic)
+                .putString("ui_nav_order", custom.navOrder.joinToString(",") { it.name }).apply()
         }
         UserApiKeyAuthManager.onPersistHomeSearchExpanded = { expanded ->
             prefs.edit().putBoolean("ui_home_search_expanded", expanded).apply()
@@ -4520,6 +4530,9 @@ class MainActivity : ComponentActivity() {
             UserApiKeyAuthManager.uiDarkTheme = prefs.getBoolean("ui_dark_theme", false)
             UserApiKeyAuthManager.uiEnableAnimations = prefs.getBoolean("ui_enable_animations", true)
             UserApiKeyAuthManager.uiThemeAccent = prefs.getString("ui_theme_accent", "WARM_ORANGE") ?: "WARM_ORANGE"
+            CommunityCustomization.restore(prefs.getBoolean("ui_show_home_motto", true),
+                prefs.getBoolean("ui_keep_open_topics", false), prefs.getString("ui_nav_order", null),
+                prefs.getBoolean("ui_auto_open_first_topic", false))
             UserApiKeyAuthManager.uiCompactFeed = prefs.getBoolean("ui_compact_feed", true)
             UserApiKeyAuthManager.uiHomeSearchExpanded = prefs.getBoolean("ui_home_search_expanded", true)
             // 移动端默认对半分栏：分隔线与折叠屏铰链对齐，仍可拖拽调整
@@ -5119,6 +5132,8 @@ class MainActivity : ComponentActivity() {
             UserApiKeyAuthManager.onPersistReadTopics = null
             UserApiKeyAuthManager.onPersistUiPrefs = null
             UserApiKeyAuthManager.onPersistThemeAndDensity = null
+            RecentSearches.onPersist = null
+            CommunityCustomization.onPersist = null
             UserApiKeyAuthManager.onPersistHomeSearchExpanded = null
             UserApiKeyAuthManager.onPersistSplitFraction = null
             UserApiKeyAuthManager.onPersistWideSplit = null
@@ -5509,6 +5524,7 @@ internal fun AndroidWebLoginModal(
     val challengeCheckMutex = remember(initialUrl) { kotlinx.coroutines.sync.Mutex() }
     val factoryCreateCount = remember(initialUrl) { java.util.concurrent.atomic.AtomicInteger(0) }
     val lastLoadedKeyRef = remember(initialUrl) { java.util.concurrent.atomic.AtomicReference<Pair<Int, Int>?>(null) }
+    val openedAtMs = remember(initialUrl) { android.os.SystemClock.elapsedRealtime() }
     val lastReportedPageState = remember(initialUrl) { java.util.concurrent.atomic.AtomicReference("") }
     var circuitBroken by remember(initialUrl) { mutableStateOf(false) }
     var confirmingDeepReset by remember(initialUrl) { mutableStateOf(false) }
@@ -5539,7 +5555,7 @@ internal fun AndroidWebLoginModal(
             LinDoDiagnosticLogger.info(
                 DiagnosticCategory.NETWORK,
                 "SiteVerify",
-                "Visible page state (state=$state, viewportPx=${view?.width ?: 0}x${view?.height ?: 0})"
+                "Visible page state (state=$state, sinceOpenMs=${android.os.SystemClock.elapsedRealtime() - openedAtMs}, viewportPx=${view?.width ?: 0}x${view?.height ?: 0})"
             )
         }
     }
@@ -5663,7 +5679,7 @@ internal fun AndroidWebLoginModal(
                 LinDoDiagnosticLogger.info(
                     DiagnosticCategory.NETWORK,
                     "SiteVerify",
-                    "Visible verification page closed (forumReached=$completed, challengeObserved=$sawChallenge, circuitBroken=$circuitBroken, challengeEscalated=$challengeFallbackAttempted, noChallengePrompted=$noChallengePrompted)"
+                    "Visible verification page closed (visibleMs=${android.os.SystemClock.elapsedRealtime() - openedAtMs}, forumReached=$completed, challengeObserved=$sawChallenge, circuitBroken=$circuitBroken, challengeEscalated=$challengeFallbackAttempted, noChallengePrompted=$noChallengePrompted)"
                 )
             }
         }

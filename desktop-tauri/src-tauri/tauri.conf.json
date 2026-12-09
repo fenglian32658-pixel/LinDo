@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "Lindo",
-  "version": "1.1.55",
+  "version": "1.1.56",
   "identifier": "do.linux.lindo",
   "build": {
     "frontendDist": "../dist",
@@ -56,7 +56,7 @@
     "linux": {
       "deb": {
         "section": "net",
-        "recommends": ["libayatana-appindicator3-1"],
+        "recommends": ["libayatana-appindicator3-1", "fonts-noto-cjk"],
         "desktopTemplate": "linux/lindo.desktop.hbs",
         "postInstallScript": "linux/postinst.sh"
       },

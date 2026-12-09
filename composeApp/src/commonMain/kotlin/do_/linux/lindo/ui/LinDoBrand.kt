@@ -31,7 +31,7 @@ import do_.linux.lindo.core.copy.LinDoFeedCopy
 import do_.linux.lindo.core.copy.LinDoMessagesCopy
 import do_.linux.lindo.ui.components.LinDoIcons
 import lindo.composeapp.generated.resources.Res
-import lindo.composeapp.generated.resources.lindo_mascot_welcome
+import lindo.composeapp.generated.resources.lindo_mascot_greeting
 import org.jetbrains.compose.resources.painterResource
 
 private fun brandText(dark: Boolean) = if (dark) Color(0xFFF3F4F6) else Color(0xFF161A22)
@@ -161,7 +161,7 @@ internal fun LinDoWelcomeScreen(
     val palette = LocalPalette.current.let { if (it.isDark == isDark) it else buildLinDoPalette(isDark, it.themeOption) }
     BoxWithConstraints(Modifier.fillMaxSize().background(palette.canvas)
         .then(if (showHeader) Modifier.windowInsetsPadding(WindowInsets.statusBars).windowInsetsPadding(WindowInsets.navigationBars) else Modifier)) {
-        val artwork = LocalLinDoAppIcon.current?.artwork
+        val artwork = LocalLinDoAppIcon.current?.takeUnless { it == LinDoAppIcon.Default }?.artwork
         val heroSize = if (artwork == null) {
             if (maxHeight < 680.dp) 128.dp else 160.dp
         } else {
@@ -194,7 +194,7 @@ internal fun LinDoWelcomeScreen(
                     if (artwork != null) {
                         LinDoIconArtworkImage(artwork, Modifier.size(heroSize))
                     } else {
-                        Image(painterResource(Res.drawable.lindo_mascot_welcome), LinDoAuthCopy.WELCOME_WAVE_DESC.text,
+                        Image(painterResource(Res.drawable.lindo_mascot_greeting), LinDoAuthCopy.WELCOME_WAVE_DESC.text,
                             Modifier.size(heroSize), contentScale = ContentScale.Fit)
                     }
                     Spacer(Modifier.height(18.dp))

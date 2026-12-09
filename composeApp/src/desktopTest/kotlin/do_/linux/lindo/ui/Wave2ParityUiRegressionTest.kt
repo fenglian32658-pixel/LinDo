@@ -34,6 +34,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextClearance
+import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.runDesktopComposeUiTest
 import com.sun.net.httpserver.HttpServer
@@ -230,6 +231,7 @@ class Wave2ParityUiRegressionTest {
                 onNodeWithTag("search_filter_tag").assertIsDisplayed()
                 onNodeWithTag("search_filter_author").assertIsDisplayed()
             }
+            edt { onNodeWithText("搜索").performClick() }
             waitForTag("search_user_hit_alice_dev")
             edt {
                 onNodeWithTag("search_user_hit_alice_dev").performClick()
@@ -238,6 +240,84 @@ class Wave2ParityUiRegressionTest {
             assertEquals(listOf("alice_dev"), inspectedUsers.toList())
             assertEquals(listOf("kotlin-multiplatform"), selectedTags.toList())
         }
+
+    @Test
+    fun reopenSearchAfterReadingKeepsPositionAndHistory() = runDesktopComposeUiTest(width = 440, height = 780) {
+        var calls = 0
+        UserApiKeyAuthManager.requireBrowserTransportOnly = true
+        val posts = (1..24).joinToString { """{"id":$it,"topic_id":$it,"post_number":1,"username":"reader","blurb":"搜索结果正文"}""" }
+        val siblingPost = """{"id":25,"topic_id":16,"post_number":8,"username":"other","blurb":"同帖另一楼"}"""
+        val topics = (1..24).joinToString { """{"id":$it,"title":"移动搜索结果 $it","slug":"hit-$it"}""" }
+        UserApiKeyAuthManager.webViewHttpExecutor = { url, _, _, _ ->
+            if (url.contains("/search.json")) {
+                calls++
+                200 to """{"posts":[$posts,$siblingPost],"topics":[$topics]}"""
+            } else 200 to "{}"
+        }
+        val owner = "user:mobile-search-test"
+        RecentSearches.clear(owner)
+        var open by mutableStateOf(true)
+        var saved: GlobalSearchSessionState? = null
+        val opened = mutableListOf<Int>()
+        setContent {
+            TestTheme {
+                if (open) GlobalSearchModalSheet(
+                    initialQuery = "", historyOwner = owner, savedState = saved,
+                    onSaveState = { saved = it }, onDismiss = { open = false },
+                    onSelectResult = { id, _, _ -> opened.add(id); open = false }
+                )
+            }
+        }
+        edt { onNode(hasSetTextAction()).performTextInput("移动测试") }
+        mainClock.advanceTimeBy(600)
+        waitForIdle()
+        assertEquals(0, calls)
+        assertTrue(RecentSearches.entries(owner).isEmpty())
+        edt { onNode(hasSetTextAction()).performImeAction() }
+        waitForText("移动搜索结果 1")
+        edt {
+            onNode(hasScrollToNodeAction()).performScrollToNode(hasText("移动搜索结果 16"))
+            onNodeWithText("移动搜索结果 16").performClick()
+        }
+        waitUntil(timeoutMillis = 5000) { saved != null }
+        val position = checkNotNull(saved)
+        assertTrue(position.firstVisibleItemIndex > 0)
+        assertEquals(setOf(16 to 1), position.openedResults)
+        assertEquals(listOf("移动测试"), RecentSearches.entries(owner))
+        val beforeReopen = calls
+        open = true
+        waitForText("移动搜索结果 16")
+        val read = androidx.compose.ui.test.SemanticsMatcher.expectValue(androidx.compose.ui.semantics.SemanticsProperties.StateDescription, "已浏览")
+        edt {
+            onNode(hasText("移动搜索结果 16") and read).assertIsDisplayed()
+            onNode(hasScrollToNodeAction()).performScrollToNode(hasText("同帖另一楼"))
+            onNode(hasText("同帖另一楼") and !read).assertIsDisplayed()
+        }
+        edt {
+            onNode(hasScrollToNodeAction()).performScrollToNode(hasText("移动搜索结果 17"))
+            onNodeWithText("移动搜索结果 17").performClick()
+        }
+        assertEquals(listOf(16, 17), opened)
+        assertEquals(beforeReopen, calls)
+        RecentSearches.record(owner, "另一条记录")
+        open = true
+        waitForText("移动搜索结果 17")
+        edt { onNodeWithContentDescription("清空搜索").performClick() }
+        waitForText("搜索记录")
+        edt { onNodeWithContentDescription("删除搜索记录：另一条记录").performClick() }
+        assertEquals(listOf("移动测试"), RecentSearches.entries(owner))
+        edt { onNodeWithText("移动测试").performClick() }
+        waitForText("移动搜索结果 1")
+        edt {
+            val firstHit = hasText("移动搜索结果 16") and hasText("搜索结果正文")
+            onNode(hasScrollToNodeAction()).performScrollToNode(firstHit)
+            onNode(firstHit and !read).assertIsDisplayed()
+            onNodeWithContentDescription("清空搜索").performClick()
+        }
+        waitForText("清空记录")
+        edt { onNodeWithText("清空记录").performClick() }
+        assertTrue(RecentSearches.entries(owner).isEmpty())
+    }
 
     @Test
     fun p1_16_feedClosedSolvedIconsAndRateLimitCountdownBanner() =

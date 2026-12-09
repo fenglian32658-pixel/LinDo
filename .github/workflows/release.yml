@@ -20,6 +20,11 @@ permissions:
   contents: write
 
 jobs:
+  regression:
+    uses: ./.github/workflows/regression.yml
+    permissions:
+      contents: read
+
   build-macos:
     name: macOS Tauri (arm64 + x64)
     runs-on: macos-15
@@ -245,6 +250,11 @@ jobs:
             exit 1
           fi
 
+          if ! dpkg-deb --field "$DEB_SRC" Depends Recommends | grep -Eq '(^|[[:space:],|])fonts-noto-cjk([[:space:],|:]|$)'; then
+            echo "The Ubuntu package is missing its Chinese font dependency." >&2
+            exit 1
+          fi
+
           cp -f "$DEB_SRC" "dist-release/Lindo-${VER}-linux-amd64.deb"
           cp -f "$RPM_SRC" "dist-release/Lindo-${VER}-linux-x86_64.rpm"
           cp -f "$APPIMAGE_SRC" "dist-release/Lindo-${VER}-linux-x86_64.AppImage"
@@ -403,7 +413,7 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    needs: [build-macos, build-windows, build-linux, build-android]
+    needs: [regression, build-macos, build-windows, build-linux, build-android]
     if: ${{ startsWith(github.ref, 'refs/tags/v') || github.event.inputs.release_tag != '' }}
     runs-on: ubuntu-latest
     steps:
@@ -429,13 +439,18 @@ jobs:
           PREV_TAG=$(git tag --list 'v*' --sort=-version:refname | grep -Fxv "$TARGET_TAG" | head -n1 || true)
           RAW_NOTES_FILE="${RUNNER_TEMP}/raw-notes.md"
           NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
-          if [ -n "$PREV_TAG" ] && git rev-parse "$PREV_TAG" >/dev/null 2>&1; then
-            git log "${PREV_TAG}..HEAD" --no-merges --pretty=format:"- %s" \
-              | grep -Ev '^- (chore\(release\)|docs\(readme\)):' \
-              | head -n 8 > "$RAW_NOTES_FILE" || true
-          else
-            git log -n 6 --no-merges --pretty=format:"- %s" \
-              | grep -Ev '^- (chore\(release\)|docs\(readme\)):' > "$RAW_NOTES_FILE" || true
+          # An annotated release tag can carry the exact user-facing notes used by both updaters.
+          git for-each-ref --format='%(contents:body)' "refs/tags/$TARGET_TAG" \
+            | grep '^- ' > "$RAW_NOTES_FILE" || true
+          if [ ! -s "$RAW_NOTES_FILE" ]; then
+            if [ -n "$PREV_TAG" ] && git rev-parse "$PREV_TAG" >/dev/null 2>&1; then
+              git log "${PREV_TAG}..HEAD" --no-merges --pretty=format:"- %s" \
+                | grep -Ev '^- (chore\(release\)|docs\(readme\)):' \
+                | head -n 8 > "$RAW_NOTES_FILE" || true
+            else
+              git log -n 6 --no-merges --pretty=format:"- %s" \
+                | grep -Ev '^- (chore\(release\)|docs\(readme\)):' > "$RAW_NOTES_FILE" || true
+            fi
           fi
           if [ ! -s "$RAW_NOTES_FILE" ]; then
             echo "- 常规体验优化与问题修复" > "$RAW_NOTES_FILE"
