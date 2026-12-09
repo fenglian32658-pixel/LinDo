@@ -60,11 +60,11 @@ class NotificationJumpAndSessionExpiryTest {
         return res!!.getOrThrow()
     }
 
-    @Test fun phoneShowsChatDotInNavigationAndMessagesEvenWithNoForumNotifications() =
-        runDesktopComposeUiTest(width = 390, height = 800) {
-            val originalPlatform = isAndroidRuntimeOverrideForTest
-            try {
-                isAndroidRuntimeOverrideForTest = true
+    @Test fun phoneShowsChatDotInNavigationAndMessagesEvenWithNoForumNotifications() {
+        val originalPlatform = isAndroidRuntimeOverrideForTest
+        try {
+            isAndroidRuntimeOverrideForTest = true
+            runDesktopComposeUiTest(width = 390, height = 800) {
                 UserApiKeyAuthManager.onSessionAuthenticated(
                     AuthenticatedUserProfile(userId = 88, username = "jedilus", displayName = "Jedilus", trustLevel = 3),
                     rawCookies = "_t=valid_test_session"
@@ -82,12 +82,14 @@ class NotificationJumpAndSessionExpiryTest {
                     edt { onAllNodesWithContentDescription("有未读聊天", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
                 }
                 edt { onNodeWithText("消息").performClick() }
-                waitForIdle()
-                onAllNodesWithContentDescription("有未读聊天", useUnmergedTree = true).assertCountEquals(2)
-            } finally {
-                isAndroidRuntimeOverrideForTest = originalPlatform
+                waitUntil(timeoutMillis = 10_000L) {
+                    edt { onAllNodesWithContentDescription("有未读聊天", useUnmergedTree = true).fetchSemanticsNodes().size == 2 }
+                }
             }
+        } finally {
+            isAndroidRuntimeOverrideForTest = originalPlatform
         }
+    }
 
     @Test
     fun notificationClickRefreshesAlreadyOpenTopicAndShowsNewBoostAndSessionExpiryShowsBanner() =

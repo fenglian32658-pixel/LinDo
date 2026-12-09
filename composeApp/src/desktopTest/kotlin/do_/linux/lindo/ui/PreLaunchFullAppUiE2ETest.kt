@@ -2,6 +2,7 @@ package do_.linux.lindo.ui
 
 import androidx.compose.ui.graphics.toAwtImage
 import androidx.compose.ui.test.*
+import com.sun.net.httpserver.HttpServer
 import do_.linux.lindo.core.compose.LocalComposerDrafts
 import do_.linux.lindo.core.connect.ScreenTrackEngine
 import do_.linux.lindo.core.connect.UserPresenceService
@@ -10,6 +11,7 @@ import do_.linux.lindo.core.network.LinuxDoRepository
 import do_.linux.lindo.core.network.PlatformMediaPicker
 import do_.linux.lindo.core.network.UserApiKeyAuthManager
 import java.io.File
+import java.net.InetSocketAddress
 import java.net.URI
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
@@ -47,23 +49,36 @@ import kotlinx.serialization.json.putJsonObject
 class PreLaunchFullAppUiE2ETest {
 
     private lateinit var backend: MockLinuxDoBackend
+    private lateinit var imageServer: HttpServer
     private val openedExternalUrls = CopyOnWriteArrayList<String>()
 
     @BeforeTest
     fun setUp() {
         resetGlobalSingletons()
         openedExternalUrls.clear()
-        backend = MockLinuxDoBackend()
+        // The preview should decode a real image even when another test initialized Coil first.
+        imageServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply {
+            createContext("/e2eBanner.png") { exchange ->
+                exchange.use {
+                    val png = BANNER_PNG_BYTES
+                    it.responseHeaders.set("Content-Type", "image/png")
+                    it.sendResponseHeaders(200, png.size.toLong())
+                    it.responseBody.write(png)
+                }
+            }
+            start()
+        }
+        backend = MockLinuxDoBackend("http://127.0.0.1:${imageServer.address.port}/e2eBanner.png")
 
         UserApiKeyAuthManager.requireBrowserTransportOnly = true
         UserApiKeyAuthManager.webViewHttpExecutor = { url, method, formParams, headers ->
             backend.handleHttp(url, method, formParams, headers)
         }
-        UserApiKeyAuthManager.webViewBinaryFetcher = { url ->
+        UserApiKeyAuthManager.webViewBinaryFetcher = { _ ->
             UserApiKeyAuthManager.BinaryHttpPayload(
                 status = 200,
                 contentType = "image/png",
-                bytes = if (url.contains("e2eBanner")) BANNER_PNG_BYTES else ONE_BY_ONE_PNG_BYTES
+                bytes = ONE_BY_ONE_PNG_BYTES
             )
         }
         UserApiKeyAuthManager.openExternalUrlLauncher = { url ->
@@ -79,6 +94,7 @@ class PreLaunchFullAppUiE2ETest {
 
     @AfterTest
     fun tearDown() {
+        if (::imageServer.isInitialized) imageServer.stop(0)
         resetGlobalSingletons()
         openedExternalUrls.clear()
     }
@@ -1081,7 +1097,7 @@ class PreLaunchFullAppUiE2ETest {
      * Cloudflare Turnstile challenge simulation & clearance recovery, AI summaries, reactions, bookmarks,
      * search, notifications, private messages, media uploads, replies, new topics, drafts, and profile endpoints.
      */
-    private class MockLinuxDoBackend {
+    private class MockLinuxDoBackend(private val bannerUrl: String) {
         val aboutRequestCount = AtomicInteger(0)
         data class CreatedReply(
             val postId: Int,
@@ -1812,7 +1828,7 @@ class PreLaunchFullAppUiE2ETest {
                                             <p>欢迎参与 Lindo v0.2.31 桌面双栏全链路自动化巡检。</p>
                                             <pre><code class="lang-kotlin">val lindoVersion = "0.2.31"</code></pre>
                                             <div class="spoiled"><p>预发版隐藏口令：LINDO-2026-READY</p></div>
-                                            <p><img src="https://linux.do/uploads/default/original/1X/e2eBanner.png" alt="巡检配图预览" width="360" height="120" /></p>
+                                            <p><img src="$bannerUrl" alt="巡检配图预览" width="360" height="120" /></p>
                                         """.trimIndent()
                                     )
                                 )
