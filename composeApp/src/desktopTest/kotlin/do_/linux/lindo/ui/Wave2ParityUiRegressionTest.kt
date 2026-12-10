@@ -305,8 +305,10 @@ class Wave2ParityUiRegressionTest {
         edt { onNodeWithContentDescription("清空搜索").performClick() }
         waitForText("搜索记录")
         edt { onNodeWithContentDescription("删除搜索记录：另一条记录").performClick() }
+        waitForIdle()
         assertEquals(listOf("移动测试"), RecentSearches.entries(owner))
         edt { onNodeWithText("移动测试").performClick() }
+        waitForIdle()
         waitForText("移动搜索结果 1")
         edt {
             val firstHit = hasText("移动搜索结果 16") and hasText("搜索结果正文")

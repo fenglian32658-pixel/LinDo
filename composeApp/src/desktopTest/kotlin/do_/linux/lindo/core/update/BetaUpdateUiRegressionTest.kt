@@ -263,7 +263,7 @@ class BetaUpdateUiRegressionTest {
                 assertEquals(stableBefore, AppUpdateManager.latestInfo, "Beta must never overwrite stable latestInfo")
                 assertEquals(hadNoticeBefore, AppUpdateManager.hasPendingNotice, "Beta must never trigger global update notice")
 
-                // 2. When no newer Beta exists (empty or older prerelease), show friendly notice & never downgrade
+                // 2. When no newer Beta exists (older prerelease), show friendly notice & never downgrade
                 releasesPayload = """[{"tag_name":"v0.0.1-beta.1","draft":false,"prerelease":true,"assets":[{"name":"lindo-0.0.1-beta.1-build1.apk","size":120000,"digest":"sha256:$validDigest","browser_download_url":"$base/beta10.apk"}]}]"""
                 edt { onNodeWithTag("profile_beta_update_row").performClick() }
                 waitForIdle()
@@ -271,8 +271,23 @@ class BetaUpdateUiRegressionTest {
                 waitUntil(timeoutMillis = 5_000L) {
                     edt { onAllNodesWithTag("profile_beta_feedback").fetchSemanticsNodes().isNotEmpty() }
                 }
-                onNodeWithText("当前暂无可用的新版 Beta 测试版").assertIsDisplayed()
+                val expectedOlderBetaCopy = if (LinDoDiagnosticLogger.APP_VERSION_NAME.contains('-')) {
+                    "当前已是最新测试版"
+                } else {
+                    "当前暂无可用的新版 Beta 测试版"
+                }
+                onNodeWithText(expectedOlderBetaCopy).assertIsDisplayed()
                 assertEquals(1, downloads.get(), "Older beta must never download or downgrade")
+
+                // 2b. When GitHub has no prerelease at all, always show the empty-beta notice
+                releasesPayload = "[]"
+                edt { onNodeWithTag("profile_beta_update_row").performClick() }
+                waitForIdle()
+                edt { onNodeWithText("确定").performClick() }
+                waitUntil(timeoutMillis = 5_000L) {
+                    edt { onAllNodesWithText("当前暂无可用的新版 Beta 测试版").fetchSemanticsNodes().isNotEmpty() }
+                }
+                assertEquals(1, downloads.get(), "Empty beta list must never download")
 
                 // 3. Tampered SHA-256 must abort installation and surface error inside Beta dialog
                 installedFile.set(null)
