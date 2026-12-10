@@ -234,6 +234,73 @@ pub(crate) fn format_windows_memory_diag(
     )
 }
 
+/// Strict allow-list for Linux WebKitGTK visual compatibility stylesheet:
+/// scoped ONLY to `https://connect.linux.do/*` inside the user-facing `lindo-forum-browser`
+/// window — NEVER applied to `lindo-bridge-host`, `linux.do`, or Cloudflare challenge origins.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) const LINUX_CONNECT_STYLE_ALLOW_LIST: &[&str] = &["https://connect.linux.do/*"];
+
+/// Fixes two Linux WebKitGTK rendering bugs on `connect.linux.do`:
+/// 1. GitHub #4: WebKitGTK's 3D TextureMapper / software fallback fails to cull
+///    `backface-visibility: hidden` inside `transform-style: preserve-3d` on `.tl3-veto-item`
+///    compliance flip cards ("被禁言" / "被封禁"), painting the rotated red `.tl3-veto-back`
+///    face upside-down on top of the green `.tl3-veto-front` face even when passing (`0`).
+///    Flattening 3D transforms and toggling faces explicitly via `.unmet` keeps both passing
+///    (green ✓) and failing (red ✕) states upright and accurate without touching JS or DOM.
+/// 2. GitHub #5: Disables WebKitGTK `text-autospace` / fractional tracking glitches on Connect.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) const LINUX_CONNECT_WEBKIT_FIX_CSS: &str = r#"
+html, body {
+  text-autospace: no-autospace !important;
+}
+.tl3-veto-item,
+.tl3-veto-item *,
+.tl3-veto-front,
+.tl3-veto-back {
+  backface-visibility: visible !important;
+  -webkit-backface-visibility: visible !important;
+}
+.tl3-veto-item,
+.tl3-veto-item > *,
+.tl3-veto-item > * > *,
+.tl3-veto-inner,
+.tl3-veto-card,
+.tl3-veto-flipper,
+.tl3-veto-front,
+.tl3-veto-back {
+  perspective: none !important;
+  -webkit-perspective: none !important;
+  transform-style: flat !important;
+  -webkit-transform-style: flat !important;
+  transform: none !important;
+  -webkit-transform: none !important;
+  transition: none !important;
+}
+.tl3-veto-item:not(.unmet) .tl3-veto-front {
+  visibility: visible !important;
+  opacity: 1 !important;
+  z-index: 2 !important;
+}
+.tl3-veto-item:not(.unmet) .tl3-veto-back {
+  display: none !important;
+  visibility: hidden !important;
+  opacity: 0 !important;
+  pointer-events: none !important;
+  z-index: 0 !important;
+}
+.tl3-veto-item.unmet .tl3-veto-front {
+  visibility: hidden !important;
+  opacity: 0 !important;
+  pointer-events: none !important;
+  z-index: 0 !important;
+}
+.tl3-veto-item.unmet .tl3-veto-back {
+  visibility: visible !important;
+  opacity: 1 !important;
+  z-index: 2 !important;
+}
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -323,5 +390,24 @@ mod tests {
         assert!(line.contains("main:2p/180.0MB[gpu=60.0MB,renderer=120.0MB]"));
         assert!(line.contains("forum:1p/80.0MB[renderer=80.0MB]"));
         assert!(line.contains("windows(bridge=hidden, forumBrowser=closed)"));
+    }
+
+    #[test]
+    fn linux_connect_webkit_fix_css_is_scoped_and_flattens_veto_flip_cards() {
+        assert_eq!(LINUX_CONNECT_STYLE_ALLOW_LIST, &["https://connect.linux.do/*"]);
+        assert!(
+            LINUX_CONNECT_STYLE_ALLOW_LIST
+                .iter()
+                .all(|p| !p.contains("challenges.cloudflare.com") && !p.starts_with("https://linux.do")),
+            "Connect compatibility stylesheet must never match main forum or Cloudflare origins"
+        );
+        let css = LINUX_CONNECT_WEBKIT_FIX_CSS;
+        assert!(css.contains("transform-style: flat !important;"));
+        assert!(css.contains("transform: none !important;"));
+        assert!(css.contains(".tl3-veto-item:not(.unmet) .tl3-veto-back"));
+        assert!(css.contains("display: none !important;"));
+        assert!(css.contains(".tl3-veto-item.unmet .tl3-veto-front"));
+        assert!(css.contains(".tl3-veto-item.unmet .tl3-veto-back"));
+        assert!(css.contains("text-autospace: no-autospace !important;"));
     }
 }

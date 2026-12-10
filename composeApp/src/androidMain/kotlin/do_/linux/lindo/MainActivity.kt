@@ -1802,6 +1802,7 @@ class MainActivity : ComponentActivity() {
             prefs.edit().putBoolean("ui_show_home_motto", custom.showHomeMotto)
                 .putBoolean("ui_keep_open_topics", custom.keepOpenTopics)
                 .putBoolean("ui_auto_open_first_topic", custom.autoOpenFirstTopic)
+                .putBoolean("ui_remember_reading_floor", custom.rememberReadingFloor)
                 .putString("ui_nav_order", custom.navOrder.joinToString(",") { it.name }).apply()
         }
         UserApiKeyAuthManager.onPersistHomeSearchExpanded = { expanded ->
@@ -1884,6 +1885,11 @@ class MainActivity : ComponentActivity() {
                 prefs.edit().putString("read_topic_posts", encoded).apply()
             }
         }
+        do_.linux.lindo.core.site.TopicLastViewedFloorStore.onPersist = { encoded ->
+            runCatching {
+                prefs.edit().putString("topic_last_viewed_floors", encoded).apply()
+            }
+        }
         UserApiKeyAuthManager.onSyncCookieToPlatform = { rawSetCookie ->
             postOnCookieIo {
                 runCatching {
@@ -1948,6 +1954,7 @@ class MainActivity : ComponentActivity() {
                     remove("trust_level")
                     remove("unread_notifications")
                     remove("read_topic_posts")
+                    remove("topic_last_viewed_floors")
                     remove("composer_drafts")
                     if (remainingCookies.isBlank()) {
                         remove("raw_cookies")
@@ -4533,13 +4540,17 @@ class MainActivity : ComponentActivity() {
             UserApiKeyAuthManager.uiThemeAccent = prefs.getString("ui_theme_accent", "WARM_ORANGE") ?: "WARM_ORANGE"
             CommunityCustomization.restore(prefs.getBoolean("ui_show_home_motto", false),
                 prefs.getBoolean("ui_keep_open_topics", false), prefs.getString("ui_nav_order", null),
-                prefs.getBoolean("ui_auto_open_first_topic", false))
+                prefs.getBoolean("ui_auto_open_first_topic", false),
+                prefs.getBoolean("ui_remember_reading_floor", true))
             UserApiKeyAuthManager.uiCompactFeed = prefs.getBoolean("ui_compact_feed", true)
             UserApiKeyAuthManager.uiHomeSearchExpanded = prefs.getBoolean("ui_home_search_expanded", true)
             // 移动端默认对半分栏：分隔线与折叠屏铰链对齐，仍可拖拽调整
             UserApiKeyAuthManager.uiSplitFraction = prefs.getFloat("ui_split_fraction", 0.5f).coerceIn(0.28f, 0.62f)
             UserApiKeyAuthManager.uiWideSplitEnabled = prefs.getBoolean("ui_wide_split", true)
             LinuxDoRepository.restoreReadTopics(prefs.getString("read_topic_posts", null))
+            do_.linux.lindo.core.site.TopicLastViewedFloorStore.restore(
+                prefs.getString("topic_last_viewed_floors", null)
+            )
             prefs.edit().remove("discourse_fp_plugin_url").apply()
 
             val savedApiKey = prefs.getString("api_key", null)
@@ -5131,6 +5142,7 @@ class MainActivity : ComponentActivity() {
             UserApiKeyAuthManager.onPersistQrClientId = null
             UserApiKeyAuthManager.onPersistSession = null
             UserApiKeyAuthManager.onPersistReadTopics = null
+            do_.linux.lindo.core.site.TopicLastViewedFloorStore.onPersist = null
             UserApiKeyAuthManager.onPersistUiPrefs = null
             UserApiKeyAuthManager.onPersistThemeAndDensity = null
             RecentSearches.onPersist = null
@@ -5371,6 +5383,7 @@ class MainActivity : ComponentActivity() {
         postOnCookieIo {
             runCatching {
                 do_.linux.lindo.core.compose.LocalComposerDrafts.flushPendingPersist()
+                do_.linux.lindo.core.site.TopicLastViewedFloorStore.flushPendingPersist()
                 currentWebViewCookieManager().flush()
                 mirrorActiveCookiesToDefaultProfile()
                 persistSessionToDisk()

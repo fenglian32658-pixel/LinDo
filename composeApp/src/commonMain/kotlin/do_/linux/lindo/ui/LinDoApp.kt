@@ -2023,6 +2023,7 @@ internal fun LinDoApp(
     var activeTopicSummary by remember { mutableStateOf<TopicSummary?>(null) }
     var activeTopicDetail by remember { mutableStateOf<TopicDetailModel?>(null) }
     var activeTargetPostNumber by remember { mutableStateOf<Int?>(null) }
+    var activeResumedFromHistory by remember { mutableStateOf(false) }
     var targetFloorJumpNonce by remember { mutableIntStateOf(0) }
     var pendingReplyDraft by remember { mutableStateOf<CloudDraftItem?>(null) }
     var pendingNewTopicDraft by remember { mutableStateOf<CloudDraftItem?>(null) }
@@ -2815,7 +2816,18 @@ internal fun LinDoApp(
             }
             return
         }
-        val destinationFloor = targetPostNumber ?: if (!isManualRetry && !bypassCache) openTabs?.floor(topic.id)?.takeIf { it > 1 } else null
+        val openFloorPlan = do_.linux.lindo.core.site.resolveTopicOpenFloor(
+            explicitTargetFloor = targetPostNumber,
+            isManualRetry = isManualRetry,
+            bypassCache = bypassCache,
+            openTabFloor = openTabs?.floor(topic.id),
+            rememberReadingFloor = CommunityCustomization.preferences.rememberReadingFloor,
+            localLastViewedFloor = do_.linux.lindo.core.site.TopicLastViewedFloorStore.get(topic.id),
+            serverLastReadFloor = if (isAuthorized) LinuxDoRepository.getServerConfirmedReadFloor(topic.id) else null,
+            topicHighestPostNumber = maxOf(topic.highestPostNumber, topic.postsCount)
+        )
+        val destinationFloor = openFloorPlan.targetFloor
+        val resumedFromHistory = openFloorPlan.resumedFromHistory && destinationFloor != null && destinationFloor > 1
         readerClosed = false
         openTabs?.open(topic)
         val hadDetailError = activeTopicSummary?.id == topic.id && activeTopicDetail?.loadError != null
@@ -2836,6 +2848,7 @@ internal fun LinDoApp(
             targetFloorJumpNonce++
             activeTopicSummary = topic
             activeTargetPostNumber = null
+            activeResumedFromHistory = false
             activeTopicDetail = savedView.detail
             isLoadingDetail = false
             if (isWideLayout) currentTab = MainTab.HOME
@@ -2843,9 +2856,15 @@ internal fun LinDoApp(
             return
         }
         val nowOpenMs = System.currentTimeMillis()
-        if (!isManualRetry && !bypassCache && !hadDetailError && destinationFloor == null) {
+        if (!isManualRetry && !bypassCache && !hadDetailError) {
             val cachedEntry = topicDetailUiCache[topic.id]
+            val cacheSatisfiesTarget = cachedEntry != null && (
+                destinationFloor == null ||
+                    destinationFloor <= 1 ||
+                    cachedEntry.second.posts.any { it.postNumber == destinationFloor }
+                )
             if (cachedEntry != null &&
+                cacheSatisfiesTarget &&
                 nowOpenMs - cachedEntry.first <= 90_000L &&
                 cachedEntry.second.loadError == null &&
                 cachedEntry.second.posts.isNotEmpty()
@@ -2858,7 +2877,8 @@ internal fun LinDoApp(
                 }
                 targetFloorJumpNonce++
                 activeTopicSummary = topic
-                activeTargetPostNumber = null
+                activeTargetPostNumber = destinationFloor
+                activeResumedFromHistory = resumedFromHistory
                 activeTopicDetail = cachedEntry.second
                 isLoadingDetail = false
                 if (isWideLayout) currentTab = MainTab.HOME
@@ -2873,6 +2893,7 @@ internal fun LinDoApp(
         }
         activeTopicSummary = topic
         activeTargetPostNumber = destinationFloor
+        activeResumedFromHistory = resumedFromHistory
         if (isWideLayout) currentTab = MainTab.HOME
         mobileShowingDetail = true
         val prevOpenMs = lastTopicOpenDispatchedAtMs
@@ -2897,9 +2918,15 @@ internal fun LinDoApp(
                     trackVisit = shouldTrackVisit,
                     targetPostNumber = destinationFloor
                 )
-                val loaded = if (result.unavailable && targetPostNumber != null && targetPostNumber > 1) {
+                val fellBackFromMissingFloor = result.unavailable && destinationFloor != null && destinationFloor > 1
+                val loaded = if (fellBackFromMissingFloor) {
                     LinuxDoRepository.fetchTopicDetail(topic.id, topic, trackVisit = false)
                 } else result
+                if (fellBackFromMissingFloor && !loaded.unavailable) {
+                    activeTargetPostNumber = null
+                    activeResumedFromHistory = false
+                    do_.linux.lindo.core.site.TopicLastViewedFloorStore.remove(topic.id, persistNow = true)
+                }
                 if (!loaded.unavailable && loaded.loadError == null && loaded.posts.isNotEmpty() && destinationFloor == null) {
                     topicDetailUiCache[topic.id] = System.currentTimeMillis() to loaded
                     while (topicDetailUiCache.size > 28) {
@@ -3605,6 +3632,7 @@ internal fun LinDoApp(
             }
             mobileShowingDetail = true
             activeTargetPostNumber = targetPostNumber
+            activeResumedFromHistory = false
             targetFloorJumpNonce++
             return
         }
@@ -4730,6 +4758,7 @@ internal fun LinDoApp(
                                                     summary = activeTopicSummary,
                                                     detail = activeTopicDetail,
                                                     targetPostNumber = activeTargetPostNumber,
+                                                    resumedFromHistory = activeResumedFromHistory,
                                                     targetFloorJumpNonce = targetFloorJumpNonce,
                                                     isAuthorized = isAuthorized,
                                                     initialReplyDraft = pendingReplyDraft,
@@ -4957,6 +4986,7 @@ internal fun LinDoApp(
                                 summary = activeTopicSummary,
                                 detail = activeTopicDetail,
                                 targetPostNumber = activeTargetPostNumber,
+                                resumedFromHistory = activeResumedFromHistory,
                                 targetFloorJumpNonce = targetFloorJumpNonce,
                                 isAuthorized = isAuthorized,
                                 initialReplyDraft = pendingReplyDraft,
@@ -9421,6 +9451,7 @@ internal fun CommunityTopicReaderPane(
     summary: TopicSummary?,
     detail: TopicDetailModel?,
     targetPostNumber: Int? = null,
+    resumedFromHistory: Boolean = false,
     targetFloorJumpNonce: Int = 0,
     isAuthorized: Boolean = UserApiKeyAuthManager.isAuthorized(),
     initialReplyDraft: CloudDraftItem? = null,
@@ -9896,7 +9927,10 @@ internal fun CommunityTopicReaderPane(
 
     // 首帧已由 LazyListState(firstVisibleItemIndex = initialFirstVisibleIndex) 直接落位到目标楼层，彻底杜绝闪现 1 楼内容；此处仅补高亮与边界校准
     var jumpedToTargetFloor by remember(summary.id, targetPostNumber, targetFloorJumpNonce) { mutableStateOf(false) }
-    LaunchedEffect(summary.id, targetPostNumber, targetFloorJumpNonce, posts.size) {
+    var resumedFloorBanner by remember(summary.id, targetPostNumber, resumedFromHistory, targetFloorJumpNonce) {
+        mutableStateOf<Int?>(null)
+    }
+    LaunchedEffect(summary.id, targetPostNumber, resumedFromHistory, targetFloorJumpNonce, posts.size) {
         val targetFloor = targetPostNumber
         if (!jumpedToTargetFloor && targetFloor != null && targetFloor > 1 && posts.isNotEmpty()) {
             val targetIdx = resolveJumpPostIndex(posts, targetFloor, allowNearestFallback = true)
@@ -9906,8 +9940,69 @@ internal fun CommunityTopicReaderPane(
                 if (readerListState.firstVisibleItemIndex != expectedItemIndex) {
                     readerListState.scrollToItem(expectedItemIndex)
                 }
-                highlightedFloor = posts[targetIdx].postNumber
+                val landedFloor = posts[targetIdx].postNumber
+                highlightedFloor = landedFloor
+                if (resumedFromHistory && landedFloor > 1) {
+                    resumedFloorBanner = landedFloor
+                }
             }
+        }
+    }
+    LaunchedEffect(resumedFloorBanner) {
+        if (resumedFloorBanner != null) {
+            delay(4_200L)
+            resumedFloorBanner = null
+        }
+    }
+    LaunchedEffect(readerListState, resumedFloorBanner) {
+        if (resumedFloorBanner == null) return@LaunchedEffect
+        androidx.compose.runtime.snapshotFlow { readerListState.isScrollInProgress }
+            .collect { scrolling ->
+                if (scrolling) resumedFloorBanner = null
+            }
+    }
+
+    // 持久化记录用户当前正在阅读的精确楼层，支持关闭帖子或重启应用后自动回到上次查看楼层（GitHub #3）
+    val canPersistReadingFloor = detail?.id == summary.id &&
+        detail.loadError == null &&
+        !detail.unavailable &&
+        filterMode == TopicRepliesFilterMode.ALL &&
+        !changingReaderFilter &&
+        posts.isNotEmpty() &&
+        (targetPostNumber == null || targetPostNumber <= 1 || jumpedToTargetFloor)
+    LaunchedEffect(summary.id, canPersistReadingFloor, readerListState, floorByPostId, posts.firstOrNull()?.postNumber) {
+        if (!canPersistReadingFloor) return@LaunchedEffect
+        val firstLoadedFloor = posts.firstOrNull()?.postNumber
+        androidx.compose.runtime.snapshotFlow {
+            val layout = readerListState.layoutInfo
+            val slices = layout.visibleItemsInfo.mapNotNull { info ->
+                val floorNum = floorByPostId[info.key as? Int] ?: return@mapNotNull null
+                do_.linux.lindo.core.site.VisibleFloorSlice(
+                    floor = floorNum,
+                    offsetPx = info.offset,
+                    sizePx = info.size
+                )
+            }
+            do_.linux.lindo.core.site.resolveAnchorVisibleFloor(
+                firstVisibleItemIndex = readerListState.firstVisibleItemIndex,
+                firstVisibleItemScrollOffset = readerListState.firstVisibleItemScrollOffset,
+                firstLoadedFloor = firstLoadedFloor,
+                visiblePostSlices = slices,
+                // LazyColumn item offsets are relative to the readable content start (below top
+                // contentPadding / floating bar), so `0` ignores posts tucked behind the top bar.
+                viewportStartOffset = 0
+            )
+        }.collectLatest { anchorFloor ->
+            if (anchorFloor != null && anchorFloor > 0) {
+                do_.linux.lindo.core.site.TopicLastViewedFloorStore.record(summary.id, anchorFloor)
+                delay(450L)
+                do_.linux.lindo.core.site.TopicLastViewedFloorStore.flushPendingPersist()
+            }
+        }
+    }
+    DisposableEffect(summary.id) {
+        onDispose {
+            do_.linux.lindo.core.site.TopicLastViewedFloorStore.flushPendingPersist()
         }
     }
 
@@ -11985,6 +12080,40 @@ internal fun CommunityTopicReaderPane(
                 .background(palette.cardSurface)
                 .windowInsetsPadding(WindowInsets.navigationBars)
         ) {
+            resumedFloorBanner?.let { resumedFloor ->
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.CenterHorizontally)
+                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                        .testTag("topic_resume_floor_pill")
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(palette.subtleSurface)
+                        .border(0.6.dp, palette.hairline, RoundedCornerShape(18.dp))
+                        .padding(start = 12.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "已定位到上次查看的第 $resumedFloor 楼",
+                        fontSize = 12.sp,
+                        color = palette.inkSecondary
+                    )
+                    Text(
+                        text = "回主楼",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.activeChipText,
+                        modifier = Modifier
+                            .testTag("topic_resume_back_to_top_btn")
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable(enabled = !fetchingJumpWindow && !changingReaderFilter) {
+                                resumedFloorBanner = null
+                                jumpToFloor(1)
+                            }
+                            .padding(horizontal = 6.dp, vertical = 3.dp)
+                    )
+                }
+            }
             replyReturnFloor?.let { floor ->
                 TextButton(
                     enabled = !fetchingJumpWindow && !changingReaderFilter,
@@ -12241,6 +12370,36 @@ internal fun CommunityTopicReaderPane(
             horizontalAlignment = Alignment.End,
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
+            resumedFloorBanner?.let { resumedFloor ->
+                Row(
+                    modifier = Modifier
+                        .testTag("topic_resume_floor_pill")
+                        .floatingGlass(palette)
+                        .padding(start = 12.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "已定位到上次查看的第 $resumedFloor 楼",
+                        fontSize = 12.sp,
+                        color = palette.inkSecondary
+                    )
+                    Text(
+                        text = "回主楼",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.activeChipText,
+                        modifier = Modifier
+                            .testTag("topic_resume_back_to_top_btn")
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable(enabled = !fetchingJumpWindow && !changingReaderFilter) {
+                                resumedFloorBanner = null
+                                jumpToFloor(1)
+                            }
+                            .padding(horizontal = 6.dp, vertical = 3.dp)
+                    )
+                }
+            }
             replyReturnFloor?.let { floor ->
                 TextButton(
                     onClick = { jumpToFloor(floor) },

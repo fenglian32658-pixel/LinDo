@@ -61,7 +61,8 @@ internal data class CustomizationPreferences(
     val showHomeMotto: Boolean = false,
     val keepOpenTopics: Boolean = false,
     val navOrder: List<NavigationItem> = NavigationItem.entries.toList(),
-    val autoOpenFirstTopic: Boolean = false
+    val autoOpenFirstTopic: Boolean = false,
+    val rememberReadingFloor: Boolean = true
 )
 
 internal object CommunityCustomization {
@@ -69,8 +70,20 @@ internal object CommunityCustomization {
         private set
     var onPersist: ((CustomizationPreferences) -> Unit)? = null
 
-    fun restore(showMotto: Boolean, keepTopics: Boolean, order: String?, autoOpenFirstTopic: Boolean = false) {
-        preferences = CustomizationPreferences(showMotto, keepTopics, NavigationItem.restore(order), autoOpenFirstTopic)
+    fun restore(
+        showMotto: Boolean,
+        keepTopics: Boolean,
+        order: String?,
+        autoOpenFirstTopic: Boolean = false,
+        rememberReadingFloor: Boolean = true
+    ) {
+        preferences = CustomizationPreferences(
+            showHomeMotto = showMotto,
+            keepOpenTopics = keepTopics,
+            navOrder = NavigationItem.restore(order),
+            autoOpenFirstTopic = autoOpenFirstTopic,
+            rememberReadingFloor = rememberReadingFloor
+        )
     }
 
     fun update(next: CustomizationPreferences) {
@@ -93,6 +106,9 @@ internal fun CustomizationSetting() {
             }
             SettingsToggleRow(null, "保留多个打开的帖子", prefs.keepOpenTopics) {
                 CommunityCustomization.update(prefs.copy(keepOpenTopics = it))
+            }
+            SettingsToggleRow(null, "记住上次查看楼层", prefs.rememberReadingFloor) {
+                CommunityCustomization.update(prefs.copy(rememberReadingFloor = it))
             }
             var editingOrder by remember { mutableStateOf(false) }
             Row(

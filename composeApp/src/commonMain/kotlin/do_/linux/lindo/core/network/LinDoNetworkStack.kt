@@ -1603,7 +1603,14 @@ object UserApiKeyAuthManager {
         bumpAuthStateTick()
     }
 
-    internal fun replaceActiveSession(profile: AuthenticatedUserProfile?, apiKey: String?, cookies: String?, reads: String?, drafts: String?) {
+    internal fun replaceActiveSession(
+        profile: AuthenticatedUserProfile?,
+        apiKey: String?,
+        cookies: String?,
+        reads: String?,
+        drafts: String?,
+        lastViewedFloors: String? = null
+    ) {
         sessionGeneration++
         lastAuthenticatedAtEpochMs = 0L
         activeUserApiKey = null
@@ -1623,6 +1630,8 @@ object UserApiKeyAuthManager {
         currentUser = profile
         LinuxDoRepository.restoreReadTopics(reads)
         onPersistReadTopics?.invoke(reads.orEmpty())
+        do_.linux.lindo.core.site.TopicLastViewedFloorStore.restore(lastViewedFloors)
+        do_.linux.lindo.core.site.TopicLastViewedFloorStore.onPersist?.invoke(lastViewedFloors.orEmpty())
         do_.linux.lindo.core.compose.LocalComposerDrafts.restore(drafts)
         do_.linux.lindo.core.compose.LocalComposerDrafts.onPersist?.invoke(drafts)
         onPersistSession?.invoke(profile, activeUserApiKey)
@@ -1658,6 +1667,7 @@ object UserApiKeyAuthManager {
         pendingAuthCreatedAt = 0L
         pendingRequestedScopes = "one_time_password"
         do_.linux.lindo.core.compose.LocalComposerDrafts.clearAll()
+        do_.linux.lindo.core.site.TopicLastViewedFloorStore.clear(persist = true)
         LinuxDoRepository.clearUserSessionCaches()
         LinuxDoRepository.updateCsrfToken(null)
         onPersistPendingKey?.invoke(null, null)
