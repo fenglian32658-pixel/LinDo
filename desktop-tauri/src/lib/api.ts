@@ -2339,6 +2339,8 @@ export async function fetchTopicDetail(
     allowedUsers,
     canInviteTo: Boolean(data?.details?.can_invite_to),
     canRemoveAllowedUsers: Boolean(data?.details?.can_remove_allowed_users),
+    canEditTopic:
+      data?.details?.can_edit != null ? Boolean(data.details.can_edit) : undefined,
     hasSummary: Boolean(data.has_summary),
     summarizable: Boolean(data.summarizable),
   };

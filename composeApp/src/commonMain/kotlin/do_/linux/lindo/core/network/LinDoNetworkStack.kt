@@ -2561,6 +2561,7 @@ object LinuxDoRepository {
         postAuthorCache.clear()
         postReactionSnapshots.clear()
         postBoostSnapshots.clear()
+        lastForegroundRequestFinishedAtMs.set(0L)
         synchronized(recentNotificationsLock) {
             recentNotificationsOwner = ""
             recentNotificationsItems = emptyList()
@@ -2604,6 +2605,7 @@ object LinuxDoRepository {
         postAuthorCache.clear()
         postReactionSnapshots.clear()
         postBoostSnapshots.clear()
+        lastForegroundRequestFinishedAtMs.set(0L)
         synchronized(recentNotificationsLock) {
             recentNotificationsOwner = ""
             recentNotificationsItems = emptyList()
@@ -3283,6 +3285,9 @@ object LinuxDoRepository {
     private val authFailureGeneration = java.util.concurrent.atomic.AtomicLong(-1L)
     private val authFailureUntilMs = java.util.concurrent.atomic.AtomicLong(0L)
     private val inFlightForegroundApiCount = java.util.concurrent.atomic.AtomicInteger(0)
+    private val lastForegroundRequestFinishedAtMs = java.util.concurrent.atomic.AtomicLong(0L)
+    @Volatile
+    internal var postForegroundBgGateMs: Long = 3_000L
 
     private fun isAuthFailureCooldownActive(): Boolean =
         authFailureGeneration.get() == UserApiKeyAuthManager.sessionGeneration &&
@@ -3449,11 +3454,14 @@ object LinuxDoRepository {
         override fun select(uri: java.net.URI?): List<java.net.Proxy> {
             val snap = EchRoutingPolicy.snapshot
             val host = uri?.host
-            if (snap.active && snap.listenPort > 0 && EchRoutingPolicy.shouldMitmHost(host)) {
+            val isHttps443 = uri?.scheme.equals("https", ignoreCase = true) &&
+                (uri?.port == -1 || uri?.port == 443)
+            val gatewayPort = EchRoutingPolicy.activeOkHttpGatewayPort(snap)
+            if (isHttps443 && gatewayPort > 0 && EchRoutingPolicy.shouldMitmHost(host)) {
                 return listOf(
                     java.net.Proxy(
                         java.net.Proxy.Type.HTTP,
-                        java.net.InetSocketAddress("127.0.0.1", snap.listenPort)
+                        java.net.InetSocketAddress("127.0.0.1", gatewayPort)
                     )
                 )
             }
@@ -3494,8 +3502,8 @@ object LinuxDoRepository {
                     retryOnConnectionFailure(true)
                     dispatcher(
                         okhttp3.Dispatcher().apply {
-                            maxRequests = 64
-                            maxRequestsPerHost = 32
+                            maxRequests = 18
+                            maxRequestsPerHost = 6
                         }
                     )
                     connectTimeout(8, TimeUnit.SECONDS)
@@ -3590,9 +3598,11 @@ object LinuxDoRepository {
                             }
                         }
 
+                        val isLinuxDoHost = host == "linux.do" || host.endsWith(".linux.do")
+                        val isLdStaticHost = host == "ldstatic.com" || host.endsWith(".ldstatic.com")
                         val builder = orig.newBuilder().url(cleanUrl)
                         UserApiKeyAuthManager.customUserAgent?.takeIf { it.isNotBlank() }?.let { rawUa ->
-                            val safeUa = if (host == "linux.do" || host.endsWith(".linux.do")) {
+                            val safeUa = if (isLinuxDoHost) {
                                 rawUa
                             } else {
                                 rawUa.replace("; wv)", ")").replace(" wv)", ")")
@@ -3600,7 +3610,7 @@ object LinuxDoRepository {
                             builder.header("User-Agent", safeUa)
                             ClientHints.fromUserAgent(
                                 safeUa,
-                                productBrandOverride = if (host == "linux.do" || host.endsWith(".linux.do") || host == "cdn.ldstatic.com") {
+                                productBrandOverride = if (isLinuxDoHost || isLdStaticHost) {
                                     UserApiKeyAuthManager.androidWebViewClientHintsBrand
                                 } else {
                                     null
@@ -3609,9 +3619,12 @@ object LinuxDoRepository {
                                 builder.header(chKey, chVal)
                             }
                         }
-                        if (host == "linux.do" || host.endsWith(".linux.do") || host == "cdn.ldstatic.com") {
+                        if (isLinuxDoHost || isLdStaticHost) {
                             builder.header("Referer", "https://linux.do/")
                             builder.header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
+                            builder.header("Sec-Fetch-Dest", "image")
+                            builder.header("Sec-Fetch-Mode", "no-cors")
+                            builder.header("Sec-Fetch-Site", if (isLinuxDoHost) "same-origin" else "cross-site")
                         }
                         if (host == "linux.do" || host.endsWith(".linux.do")) {
                             val imgCookie = CookieSentinel.buildCookieHeader(targetHost = host)
@@ -3992,6 +4005,7 @@ object LinuxDoRepository {
     internal fun clearTransientRateLimit() {
         backgroundReadWaitUntilMs.set(0L)
         backgroundChallengeUntilMs.set(0L)
+        lastForegroundRequestFinishedAtMs.set(0L)
         rateLimitEpoch.incrementAndGet()
         rateLimitedUntilMs.set(0L)
         serverWaitDeadline.value = 0L
@@ -4136,15 +4150,6 @@ object LinuxDoRepository {
         }
 
         val isForegroundRequest = mergedHeaders["Discourse-Background"] != "true"
-        if (isForegroundRequest) {
-            inFlightForegroundApiCount.incrementAndGet()
-        } else if (method.equals("GET", ignoreCase = true)) {
-            var waited = 0L
-            while (waited < 600L && inFlightForegroundApiCount.get() > 0) {
-                kotlinx.coroutines.delay(150L)
-                waited += 150L
-            }
-        }
         val isSilentTiming = url.contains("/topics/timings")
         val deadline = CallDeadline.forRequest(isRead = isReadMethod, isBackground = !isForegroundRequest)
         val attemptBudget = AttemptBudget(method = method)
@@ -4156,18 +4161,51 @@ object LinuxDoRepository {
         val entrySessionGen = kotlin.coroutines.coroutineContext[DetachedSessionGenerationContext]?.generation
             ?: UserApiKeyAuthManager.sessionGeneration
         val isLogoutExempt = NetworkPolicyEngine.isLogoutExemptFromSessionRecovery(method, url)
-        if (!explicitAuthExchange && !isLogoutExempt && UserApiKeyAuthManager.sessionGeneration != entrySessionGen) {
-            return@withContext null
-        }
-        val gatePermit = if (!explicitAuthExchange) {
-            NetworkPolicyEngine.priorityGate.acquire(if (isSilentTiming) RequestPriority.LOW else reqPriority)
-        } else null
+        var incrementedForeground = false
+        var foregroundEnteredNetwork = false
+        var gatePermit: PriorityGate.Permit? = null
         try {
+            if (isForegroundRequest) {
+                inFlightForegroundApiCount.incrementAndGet()
+                incrementedForeground = true
+            } else if (!explicitAuthExchange && (isReadMethod || isSilentTiming)) {
+                if (NetworkRecoveryPolicy.enabled) {
+                    val quietWindowMs = postForegroundBgGateMs.coerceAtLeast(0L)
+                    val maxYieldMs = minOf(quietWindowMs + 500L, deadline.remainingMs().coerceAtLeast(0L))
+                    val gateStartMs = System.currentTimeMillis()
+                    while (System.currentTimeMillis() - gateStartMs < maxYieldMs) {
+                        val fgActive = inFlightForegroundApiCount.get() > 0
+                        val lastFgFinished = lastForegroundRequestFinishedAtMs.get()
+                        val sinceLastFgMs = if (lastFgFinished > 0L) {
+                            System.currentTimeMillis() - lastFgFinished
+                        } else {
+                            Long.MAX_VALUE
+                        }
+                        val remainQuietMs = if (fgActive) 150L else (quietWindowMs - sinceLastFgMs)
+                        if (!fgActive && remainQuietMs <= 0L) break
+                        val budgetLeft = maxYieldMs - (System.currentTimeMillis() - gateStartMs)
+                        if (budgetLeft <= 0L) break
+                        kotlinx.coroutines.delay(minOf(remainQuietMs.coerceIn(50L, 150L), budgetLeft))
+                    }
+                } else if (method.equals("GET", ignoreCase = true)) {
+                    var waited = 0L
+                    while (waited < 600L && inFlightForegroundApiCount.get() > 0) {
+                        kotlinx.coroutines.delay(150L)
+                        waited += 150L
+                    }
+                }
+            }
+            if (!explicitAuthExchange && !isLogoutExempt && UserApiKeyAuthManager.sessionGeneration != entrySessionGen) {
+                return@withContext null
+            }
+            gatePermit = if (!explicitAuthExchange) {
+                NetworkPolicyEngine.priorityGate.acquire(if (isSilentTiming) RequestPriority.LOW else reqPriority)
+            } else null
             if (!explicitAuthExchange && !isLogoutExempt && UserApiKeyAuthManager.sessionGeneration != entrySessionGen) {
                 return@withContext null
             }
             if (!explicitAuthExchange) {
-                val pacerCost = if (isSilentTiming) 0.5 else 1.0
+                val pacerCost = 1.0
                 val windowDelayMs = NetworkPolicyEngine.slidingWindowPacer.reserveDelayMs()
                 val bucketDelayMs = NetworkPolicyEngine.apiTokenBucket.reserveDelayMs(cost = pacerCost)
                 val pacerDelayMs = maxOf(windowDelayMs, bucketDelayMs)
@@ -4177,6 +4215,9 @@ object LinuxDoRepository {
                 if (!isLogoutExempt && UserApiKeyAuthManager.sessionGeneration != entrySessionGen) {
                     return@withContext null
                 }
+            }
+            if (isForegroundRequest) {
+                foregroundEnteredNetwork = true
             }
             // 排队等待 priorityGate / pacer 期间，若另一条并发后台请求刚撞到 Cloudflare 429/403 挑战并置起冷却，
             // 此处二次复检，避免后台只读刷新（如 /notifications.json、/chat/api/me/channels）或静默阅读心跳 (/topics/timings) 醒来后继续补刀。
@@ -4695,7 +4736,10 @@ object LinuxDoRepository {
             }
         } finally {
             gatePermit?.release()
-            if (isForegroundRequest) {
+            if (incrementedForeground) {
+                if (foregroundEnteredNetwork) {
+                    lastForegroundRequestFinishedAtMs.set(System.currentTimeMillis())
+                }
                 inFlightForegroundApiCount.decrementAndGet()
             }
         }
@@ -4730,7 +4774,7 @@ object LinuxDoRepository {
      * `/u/{username}/summary.json` 与 `/notifications.json`，从根源消除“刚登录即触发 Cloudflare 突发盾”的问题。
      */
     private suspend fun confirmAuthenticatedSessionQuietly(): UserFullProfileSummary? = withContext(Dispatchers.IO) {
-        val headers = mapOf("Cache-Control" to "no-cache")
+        val headers = emptyMap<String, String>()
         val cachedAccount = UserApiKeyAuthManager.currentUser
         val existingProfile = UserApiKeyAuthManager.fullProfileCache
 
@@ -5663,8 +5707,7 @@ object LinuxDoRepository {
         fun sameSession() = generation == UserApiKeyAuthManager.sessionGeneration &&
             initialToken == CookieSentinel.resolveWinningCookies(targetHost = "linux.do")["_t"]?.value &&
             initialApiKey == UserApiKeyAuthManager.getApiKey()
-        val headers = (if (background) mapOf("Discourse-Background" to "true") else emptyMap()) +
-            mapOf("Cache-Control" to "no-cache")
+        val headers = if (background) mapOf("Discourse-Background" to "true") else emptyMap()
         val cachedAccount = UserApiKeyAuthManager.currentUser
 
         // 1. 探测 /session/current.json 获取最权威的当前登录态：
@@ -9850,6 +9893,7 @@ object LinuxDoRepository {
         pollVoteSnapshots.clear()
         postReactionSnapshots.clear()
         postBoostSnapshots.clear()
+        lastForegroundRequestFinishedAtMs.set(0L)
         cachedCsrfToken = null
     }
 

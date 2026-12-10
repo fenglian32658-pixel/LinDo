@@ -445,6 +445,7 @@ export interface TopicDetailModel {
   allowedUsers?: TopicPoster[];
   canInviteTo?: boolean;
   canRemoveAllowedUsers?: boolean;
+  canEditTopic?: boolean;
   hasSummary: boolean;
   summarizable?: boolean;
 }

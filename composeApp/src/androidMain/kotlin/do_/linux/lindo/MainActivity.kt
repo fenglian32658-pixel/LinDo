@@ -1647,6 +1647,9 @@ class MainActivity : ComponentActivity() {
                     caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
                 }.getOrDefault(false)
         }
+        do_.linux.lindo.core.network.SmartDohDns.onFakeIpObserved = { host, sampleIp ->
+            do_.linux.lindo.ech.EchGatewayManager.notifyExternalFakeIpObserved(host, sampleIp)
+        }
         val updatePrefs = prefs
         AppUpdateManager.lastPromptedRelease = updatePrefs.getString("last_prompted_release", "").orEmpty()
         AppUpdateManager.persistPromptedRelease = { release ->
@@ -5211,6 +5214,7 @@ class MainActivity : ComponentActivity() {
             PlatformQrScanner.pickImageAndDecodeQr = null
             UserApiKeyAuthManager.onRequestClearancePrewarm = null
             do_.linux.lindo.core.network.SmartDohDns.vpnOrProxyDetector = null
+            do_.linux.lindo.core.network.SmartDohDns.onFakeIpObserved = null
             AppUpdateManager.persistPromptedRelease = {}
             AppUpdateManager.cacheDirProvider = null
             AppUpdateManager.apkInstaller = null

@@ -113,6 +113,7 @@ interface TopicReaderPaneProps {
   retryAt?: number;
   targetFloor: number | null;
   highlightTargetFloor?: boolean;
+  focusTargetFooter?: boolean;
   targetJumpNonce: number;
   onlyOpFilter: boolean;
   summaryFilter?: boolean;
@@ -520,6 +521,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
   retryAt = 0,
   targetFloor,
   highlightTargetFloor = false,
+  focusTargetFooter = false,
   targetJumpNonce,
   onlyOpFilter,
   summaryFilter = false,
@@ -712,6 +714,9 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
   const [expandedStatusPostId, setExpandedStatusPostId] = useState<number | null>(null);
   const [copiedFloorId, setCopiedFloorId] = useState<number | null>(null);
   const [deletingPost, setDeletingPost] = useState<PostItemModel | null>(null);
+  const [loadingOpEdit, setLoadingOpEdit] = useState(false);
+  const activeTopicIdRef = useRef<number>(summary?.id ?? 0);
+  activeTopicIdRef.current = summary?.id ?? 0;
   const [flaggingPost, setFlaggingPost] = useState<PostItemModel | null>(null);
   const [pendingExternalLink, setPendingExternalLink] =
     useState<ExternalUrlAssessment | null>(null);
@@ -1450,10 +1455,73 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
       clearFloorFlash();
       return;
     }
-    if (targetFloor && targetFloor > 1) {
+    if (targetFloor && (targetFloor > 1 || focusTargetFooter)) {
       const el = container.querySelector<HTMLElement>(`[data-floor="${targetFloor}"]`);
       if (el) {
-        el.scrollIntoView({ block: "center", behavior: "instant" as ScrollBehavior });
+        let cleanupFooterWatch: (() => void) | undefined;
+        if (focusTargetFooter) {
+          const alignFooter = () => {
+            const footerEl =
+              el.querySelector<HTMLElement>('[data-floor-actions="1"]') ?? el;
+            const containerRect = container.getBoundingClientRect();
+            const floorRect = el.getBoundingClientRect();
+            const footerRect = footerEl.getBoundingClientRect();
+            const hasMeasuredLayout = container.clientHeight > 0 && floorRect.height > 0;
+            if (!hasMeasuredLayout) {
+              footerEl.scrollIntoView({ block: "end", behavior: "instant" as ScrollBehavior });
+              return;
+            }
+            const topPadding = 68;
+            const bottomPadding = 72;
+            const floorTopInContent = container.scrollTop + (floorRect.top - containerRect.top);
+            const footerBottomInContent =
+              container.scrollTop + (footerRect.bottom - containerRect.top);
+            if (
+              footerBottomInContent - floorTopInContent <=
+              container.clientHeight - topPadding - bottomPadding
+            ) {
+              container.scrollTop = Math.max(0, floorTopInContent - topPadding);
+            } else {
+              container.scrollTop = Math.max(
+                0,
+                footerBottomInContent - (container.clientHeight - bottomPadding)
+              );
+            }
+          };
+          alignFooter();
+          // Follow late image decode growth inside the target floor briefly, stopping immediately on user scroll.
+          let stopped = false;
+          let observer: ResizeObserver | null = null;
+          let stopTimer: ReturnType<typeof setTimeout> | null = null;
+          const stopWatching = () => {
+            if (stopped) return;
+            stopped = true;
+            observer?.disconnect();
+            observer = null;
+            if (stopTimer) {
+              clearTimeout(stopTimer);
+              stopTimer = null;
+            }
+            container.removeEventListener("wheel", stopWatching);
+            container.removeEventListener("pointerdown", stopWatching);
+            container.removeEventListener("touchstart", stopWatching);
+            container.removeEventListener("keydown", stopWatching);
+          };
+          if (typeof ResizeObserver !== "undefined") {
+            observer = new ResizeObserver(() => {
+              if (!stopped) alignFooter();
+            });
+            observer.observe(el);
+            container.addEventListener("wheel", stopWatching, { passive: true });
+            container.addEventListener("pointerdown", stopWatching, { passive: true });
+            container.addEventListener("touchstart", stopWatching, { passive: true });
+            container.addEventListener("keydown", stopWatching, { passive: true });
+            stopTimer = setTimeout(stopWatching, 1500);
+          }
+          cleanupFooterWatch = stopWatching;
+        } else {
+          el.scrollIntoView({ block: "center", behavior: "instant" as ScrollBehavior });
+        }
         visibleFloorRef.current = targetFloor;
         setCurrentVisibleFloor(targetFloor);
         if (highlightTargetFloor) {
@@ -1461,6 +1529,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
         } else {
           clearFloorFlash();
         }
+        return cleanupFooterWatch;
       }
     } else if (!targetFloor) {
       clearFloorFlash();
@@ -1469,7 +1538,16 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
       visibleFloorRef.current = initialFloor;
       setCurrentVisibleFloor(initialFloor);
     }
-  }, [detail?.id, targetFloor, highlightTargetFloor, targetJumpNonce, resumeScrollTop, triggerFloorFlash, clearFloorFlash]);
+  }, [
+    detail?.id,
+    targetFloor,
+    highlightTargetFloor,
+    focusTargetFooter,
+    targetJumpNonce,
+    resumeScrollTop,
+    triggerFloorFlash,
+    clearFloorFlash,
+  ]);
 
   useLayoutEffect(() => {
     const root = scrollContainerRef.current;
@@ -2044,6 +2122,83 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
     detail?.categoryColorHex || summary.categoryColorHex
   );
   const firstPost = detail?.posts.find((p) => p.postNumber === 1) ?? detail?.posts[0];
+  const opAuthorUsername = (
+    opFloorPost?.username ||
+    detail?.opUsername ||
+    resolvedTopicOp.username ||
+    ""
+  )
+    .trim()
+    .toLowerCase();
+  const isCurrentUserTopicOp = Boolean(
+    isAuthorized &&
+      currentUser?.username &&
+      opAuthorUsername &&
+      currentUser.username.toLowerCase() === opAuthorUsername
+  );
+  const canQuickEditMainPost = Boolean(
+    detail &&
+      !archived &&
+      isCurrentUserTopicOp &&
+      (opFloorPost
+        ? opFloorPost.canEdit
+        : detail.canEditTopic !== false &&
+          ((detail.streamIds[0] ?? 0) > 0 || (detail.postsCount ?? 0) >= 1))
+  );
+  const handleQuickEditMainPost = async () => {
+    if (!detail || loadingOpEdit) return;
+    if (opFloorPost) {
+      if (!opFloorPost.canEdit) {
+        setToastMsg("主贴暂不可编辑");
+        return;
+      }
+      onOpenComposer({
+        action: "EDIT",
+        topicId: summary.id,
+        topicTitle: detail.title || summary.title,
+        postId: opFloorPost.id,
+        postNumber: 1,
+        initialCategoryId: detail.categoryId ?? summary.categoryId,
+        initialTitle: detail.title || summary.title,
+        initialTags: detail.tags || summary.tags,
+      });
+      return;
+    }
+    const capturedTopicId = summary.id;
+    setLoadingOpEdit(true);
+    try {
+      const fetched = await fetchTopicDetail(capturedTopicId, {
+        targetPostNumber: 1,
+        trackVisit: false,
+      });
+      if (activeTopicIdRef.current !== capturedTopicId) return;
+      const loadedOp = fetched.posts.find((p) => p.postNumber === 1);
+      if (!loadedOp) {
+        setToastMsg("未能获取主贴内容，请稍后再试");
+        return;
+      }
+      if (!loadedOp.canEdit) {
+        setToastMsg("主贴暂不可编辑");
+        return;
+      }
+      onOpenComposer({
+        action: "EDIT",
+        topicId: summary.id,
+        topicTitle: fetched.title || detail.title || summary.title,
+        postId: loadedOp.id,
+        postNumber: 1,
+        initialCategoryId: fetched.categoryId ?? detail.categoryId ?? summary.categoryId,
+        initialTitle: fetched.title || detail.title || summary.title,
+        initialTags: fetched.tags || detail.tags || summary.tags,
+      });
+    } catch (e: any) {
+      if (!(e instanceof SiteError && e.isVerification)) {
+        setToastMsg(e?.message || "加载主贴失败，请稍后重试");
+      }
+    } finally {
+      setLoadingOpEdit(false);
+    }
+  };
   const currentNotifLabel =
     NOTIFICATION_LEVELS.find((l) => l.level === (detail?.notificationLevel ?? 1))?.label ?? "常规";
   const topicTitle = detail?.title || summary.title;
@@ -2417,6 +2572,21 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
           className="lindo-hairline-b no-scrollbar flex shrink-0 items-center gap-3 overflow-x-auto px-4 py-2 text-[12.2px] font-medium"
           style={{ backgroundColor: "var(--subtle-surface)" }}
         >
+          {canQuickEditMainPost && (
+            <button
+              type="button"
+              disabled={loadingOpEdit}
+              onClick={() => {
+                setMoreMenuOpen(false);
+                void handleQuickEditMainPost();
+              }}
+              className="lindo-interactive flex shrink-0 items-center gap-1.5 rounded-md px-2 py-1 disabled:opacity-60"
+              style={{ color: "var(--brand-gold)" }}
+            >
+              <LinDoIcons.Edit size={14} />
+              <span>{loadingOpEdit ? "加载主贴…" : "编辑主贴"}</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => {
@@ -5051,6 +5221,19 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
           >
             <LinDoIcons.Reply size={12.5} />
             <span>返回 #{returnFloor} 楼</span>
+          </button>
+        )}
+        {canQuickEditMainPost && !hideQuickReplyBar && (
+          <button
+            type="button"
+            disabled={loadingOpEdit}
+            onClick={() => void handleQuickEditMainPost()}
+            title="编辑主贴"
+            aria-label="编辑主贴"
+            className="lindo-reader-glass gap-1 px-3 text-[12px] font-medium disabled:opacity-60"
+          >
+            <LinDoIcons.Edit size={13.5} />
+            <span>{loadingOpEdit ? "加载主贴…" : "编辑主贴"}</span>
           </button>
         )}
         <button

@@ -175,11 +175,21 @@ private val mediaImageClient: OkHttpClient by lazy {
                 builder.header("Referer", "https://linux.do/")
             }
             val isForumHost = request.url.host.equals("linux.do", ignoreCase = true) ||
-                request.url.host.endsWith(".linux.do", ignoreCase = true) ||
-                request.url.host.equals("cdn.ldstatic.com", ignoreCase = true)
+                request.url.host.endsWith(".linux.do", ignoreCase = true)
+            val isLdStaticHost = request.url.host.equals("ldstatic.com", ignoreCase = true) ||
+                request.url.host.endsWith(".ldstatic.com", ignoreCase = true)
+            if (isLdStaticHost) {
+                builder.header("Referer", "https://linux.do/")
+            }
+            if (isForumHost || isLdStaticHost) {
+                builder.header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
+                builder.header("Sec-Fetch-Dest", "image")
+                builder.header("Sec-Fetch-Mode", "no-cors")
+                builder.header("Sec-Fetch-Site", if (isForumHost) "same-origin" else "cross-site")
+            }
             UserApiKeyAuthManager.customUserAgent?.takeIf { it.isNotBlank() }?.let { ua ->
                 builder.header("User-Agent", ua)
-                if (isForumHost) {
+                if (isForumHost || isLdStaticHost) {
                     do_.linux.lindo.core.network.ClientHints.fromUserAgent(
                         ua,
                         productBrandOverride = UserApiKeyAuthManager.androidWebViewClientHintsBrand
@@ -222,6 +232,9 @@ internal fun resolveSafeMediaPlaybackUrl(rawUrl: String): String {
             .url(current)
             .head()
             .header("Referer", "https://linux.do/")
+            .header("Sec-Fetch-Dest", "video")
+            .header("Sec-Fetch-Mode", "no-cors")
+            .header("Sec-Fetch-Site", "same-origin")
         val cookies = CookieSentinel.buildCookieHeader(targetHost = "linux.do")
         if (cookies.isNotBlank()) reqBuilder.header("Cookie", cookies)
         if (ua != null) {
@@ -255,6 +268,11 @@ private suspend fun fetchImageBytes(rawUrl: String): ByteArray? {
             webViewBin.bytes.size <= MAX_IMAGE_DOWNLOAD_BYTES
         ) {
             return webViewBin.bytes
+        }
+        // Strict browser-only single-stack isolation: never fall back to OkHttp for first-party
+        // linux.do URLs when the WebView binary bridge is active/required.
+        if (UserApiKeyAuthManager.requireBrowserTransportOnly || UserApiKeyAuthManager.webViewBinaryFetcher != null) {
+            return null
         }
     }
 

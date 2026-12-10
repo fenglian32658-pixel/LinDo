@@ -236,4 +236,59 @@ class CloudflareAlignmentRegressionTest {
         assertEquals("👍", LinuxDoEmojiCatalog.activeReactions.first { it.shortcode == "+1" }.unicode)
         assertFalse(LinuxDoEmojiCatalog.activeReactions.any { it.shortcode == "lark_016" })
     }
+
+    @Test
+    fun smartDohPreservesReachableSoftRouterFakeIpAndHealsUnreachableStaleFakeIp() {
+        SmartDohDns.clearCache()
+        SmartDohDns.vpnOrProxyDetector = { false }
+        val observed = mutableListOf<Pair<String, String>>()
+        val fakeAddr = InetAddress.getByName("198.18.9.172")
+        val cleanAddr = InetAddress.getByName("104.21.32.10")
+        SmartDohDns.onFakeIpObserved = { host, ip -> observed += (host to ip) }
+        try {
+            assertTrue(SmartDohDns.isFakeIpV4(fakeAddr))
+            // Public DoH validation still treats 198.18.0.0/15 as non-routable direct IP
+            assertTrue(SmartDohDns.isPoisonedDirectIp(fakeAddr))
+
+            // 1. Live reachable soft-router Fake-IP on forum/CDN host -> preserved & notifies EchGatewayManager
+            SmartDohDns.fakeIpReachabilityProber = { true }
+            SmartDohDns.systemLookupOverride = { listOf(fakeAddr) }
+            val resolvedCdn = SmartDohDns.lookup("cdn.ldstatic.com")
+            assertEquals(listOf(fakeAddr), resolvedCdn)
+            assertEquals(listOf("cdn.ldstatic.com" to "198.18.9.172"), observed)
+
+            // 2. Live reachable Fake-IP on third-party host -> preserved for that host, MUST NOT notify forum ECH
+            val resolvedThirdParty = SmartDohDns.lookup("i.imgur.com")
+            assertEquals(listOf(fakeAddr), resolvedThirdParty)
+            assertEquals(1, observed.size, "Third-party Fake-IP must not tear down EchDirect for linux.do")
+
+            // 3. Stale unreachable Clash Fake-IP cache -> filtered out instead of latching offline
+            SmartDohDns.fakeIpReachabilityProber = { false }
+            SmartDohDns.systemLookupOverride = { listOf(fakeAddr, cleanAddr) }
+            val healed = SmartDohDns.lookup("cdn.ldstatic.com")
+            assertEquals(listOf(cleanAddr), healed)
+            assertEquals(1, observed.size, "Unreachable stale Fake-IP must not trigger Fake-IP observation")
+        } finally {
+            SmartDohDns.fakeIpReachabilityProber = null
+            SmartDohDns.systemLookupOverride = null
+            SmartDohDns.onFakeIpObserved = null
+            SmartDohDns.vpnOrProxyDetector = null
+            SmartDohDns.clearCache()
+        }
+    }
+
+    @Test
+    fun defaultMessageBusClientStartsUnsupportedToAvoidColdStart404OnLinuxDo() {
+        val freshProd = do_.linux.lindo.core.network.DiscourseMessageBusClient(
+            pollTransport = { _, _ -> 200 to "[]" },
+            initialEndpointUnsupported = true
+        )
+        assertTrue(freshProd.endpointUnsupported)
+        assertTrue(freshProd.topicFallbackNeeded)
+        val unsub = freshProd.subscribe("/latest") { _, _ -> }
+        assertFalse(freshProd.isRunning, "Unsupported endpoint must not launch doomed cold-start 404 poll loop")
+        unsub()
+        freshProd.resetForTest()
+        assertFalse(freshProd.endpointUnsupported)
+    }
 }
