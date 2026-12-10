@@ -2079,6 +2079,20 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                 <span>去验证</span>
                 <span className="text-[13px] leading-none">›</span>
               </button>
+              <button
+                type="button"
+                onClick={() => {
+                  markManualRetryIntent();
+                  onRefresh();
+                }}
+                aria-label="直接刷新重试"
+                title="直接刷新重试（误判时无需验证）"
+                className="inline-flex items-center gap-1 text-[12px] font-medium hover:opacity-85 cursor-pointer"
+                style={{ color: "var(--ink-secondary)" }}
+              >
+                <LinDoIcons.Refresh size={12} />
+                <span>刷新</span>
+              </button>
               {onDismissCfAttention && (
                 <button
                   type="button"
@@ -2456,6 +2470,20 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
             >
               <span>去验证</span>
               <span className="text-[13px] leading-none">›</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                markManualRetryIntent();
+                onRefresh();
+              }}
+              aria-label="直接刷新重试"
+              title="直接刷新重试（误判时无需验证）"
+              className="inline-flex items-center gap-1 text-[12px] font-medium hover:opacity-85 cursor-pointer"
+              style={{ color: "var(--ink-secondary)" }}
+            >
+              <LinDoIcons.Refresh size={12} />
+              <span>刷新</span>
             </button>
             {onDismissCfAttention && (
               <button
@@ -2840,7 +2868,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                 ? `请求较频繁，${readerRetrySecs} 秒后自动恢复…`
                 : errorMessage}
             </p>
-            {showReaderVerifyEscape ? (
+            {showReaderVerifyEscape || readerRecoveryAction === "去验证" ? (
               <div className="mt-3.5 flex items-center justify-center gap-2.5">
                 <button
                   type="button"
@@ -2859,14 +2887,16 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                     markManualRetryIntent();
                     onRefresh();
                   }}
-                  className="rounded-full px-4 py-1.5 text-[12.5px] font-semibold cursor-pointer"
+                  title="直接刷新重试（误判时无需验证）"
+                  className="inline-flex items-center gap-1 rounded-full px-4 py-1.5 text-[12.5px] font-semibold cursor-pointer"
                   style={{
                     backgroundColor: "var(--subtle-surface)",
                     color: "var(--ink-primary)",
                     border: "0.5px solid var(--hairline)",
                   }}
                 >
-                  重试
+                  <LinDoIcons.Refresh size={12.5} />
+                  <span>重试</span>
                 </button>
               </div>
             ) : (

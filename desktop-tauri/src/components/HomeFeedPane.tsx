@@ -960,7 +960,7 @@ export const HomeFeedPane: React.FC<HomeFeedPaneProps> = ({
                   ? `请求较频繁，${feedRetrySecs} 秒后自动恢复…`
                   : errorMessage}
               </p>
-              {showFeedVerifyEscape ? (
+              {showFeedVerifyEscape || feedRecoveryAction === "去验证" ? (
                 <div className="mt-3.5 flex items-center justify-center gap-2.5">
                   <button
                     type="button"
@@ -979,14 +979,16 @@ export const HomeFeedPane: React.FC<HomeFeedPaneProps> = ({
                       markManualRetryIntent();
                       onRefresh();
                     }}
-                    className="rounded-full px-4 py-1.5 text-[12.5px] font-semibold cursor-pointer transition-opacity hover:opacity-90"
+                    title="直接刷新重试（误判时无需验证）"
+                    className="inline-flex items-center gap-1 rounded-full px-4 py-1.5 text-[12.5px] font-semibold cursor-pointer transition-opacity hover:opacity-90"
                     style={{
                       backgroundColor: "var(--subtle-surface)",
                       color: "var(--ink-primary)",
                       border: "0.5px solid var(--hairline)",
                     }}
                   >
-                    重试
+                    <LinDoIcons.Refresh size={12.5} />
+                    <span>重试</span>
                   </button>
                 </div>
               ) : (
@@ -1030,7 +1032,7 @@ export const HomeFeedPane: React.FC<HomeFeedPaneProps> = ({
                       ? `刷新较频繁，${feedRetrySecs} 秒后自动恢复…`
                       : errorMessage}
                   </span>
-                  {showFeedVerifyEscape ? (
+                  {showFeedVerifyEscape || feedRecoveryAction === "去验证" ? (
                     <div className="flex shrink-0 items-center gap-1.5">
                       <button
                         type="button"
@@ -1049,14 +1051,16 @@ export const HomeFeedPane: React.FC<HomeFeedPaneProps> = ({
                           markManualRetryIntent();
                           onRefresh();
                         }}
-                        className="shrink-0 rounded-full px-2.5 py-0.5 text-[11.5px] font-semibold cursor-pointer"
+                        title="直接刷新重试（误判时无需验证）"
+                        className="inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-0.5 text-[11.5px] font-semibold cursor-pointer"
                         style={{
                           backgroundColor: "var(--subtle-surface)",
                           color: "var(--ink-primary)",
                           border: "0.5px solid var(--hairline)",
                         }}
                       >
-                        重试
+                        <LinDoIcons.Refresh size={11} />
+                        <span>重试</span>
                       </button>
                     </div>
                   ) : (
@@ -1271,7 +1275,7 @@ export const HomeFeedPane: React.FC<HomeFeedPaneProps> = ({
               {/* 底部触底加载栏 / 错误与站点验证恢复栏 */}
               <div ref={sentinelRef} className="flex min-h-[52px] items-center justify-center px-4 py-3">
                 {loadMoreError ? (
-                  showMoreVerifyEscape ? (
+                  showMoreVerifyEscape || moreRecoveryAction === "去验证" ? (
                     <div className="flex flex-wrap items-center justify-center gap-2 rounded-full px-3 py-1.5 text-[12px]">
                       <MascotIllustration pose="retry" sizePx={22} />
                       <span style={{ color: "var(--ink-secondary)" }}>{loadMoreError}</span>
@@ -1289,14 +1293,16 @@ export const HomeFeedPane: React.FC<HomeFeedPaneProps> = ({
                       <button
                         type="button"
                         onClick={onLoadMore}
-                        className="rounded-full px-2.5 py-0.5 font-semibold cursor-pointer"
+                        title="直接刷新重试（误判时无需验证）"
+                        className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-semibold cursor-pointer"
                         style={{
                           backgroundColor: "var(--subtle-surface)",
                           color: "var(--ink-primary)",
                           border: "0.5px solid var(--hairline)",
                         }}
                       >
-                        重试
+                        <LinDoIcons.Refresh size={11} />
+                        <span>重试</span>
                       </button>
                     </div>
                   ) : (

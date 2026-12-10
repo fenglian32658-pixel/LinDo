@@ -3559,44 +3559,93 @@ export const App: React.FC = () => {
               !activeSummary))) &&
         !authCompleting &&
         !switchingBusy && (
-          <button
-            type="button"
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={() => {
-              if (verification.pillVisible) dispatchVerification({ type: "hidePill" });
-              void handleTriggerVerify({ source: "pill" });
-            }}
-            title="点击展开安全确认面板"
-            className="lindo-interactive group fixed bottom-5 right-5 z-[45] flex items-center gap-2 rounded-full px-3.5 py-1.5 shadow-lg transition-[background-color,color,border-color,opacity] duration-150 cursor-pointer"
-            style={{
-              backgroundColor: "color-mix(in srgb, var(--card-surface) 92%, transparent)",
-              backdropFilter: "blur(12px)",
-              WebkitBackdropFilter: "blur(12px)",
-              border: "0.5px solid var(--hairline)",
-              color: "var(--ink-primary)",
-            }}
-          >
-            {verification.pillVisible ? (
-              <span
-                className="h-2 w-2 rounded-full animate-pulse shrink-0"
-                style={{ backgroundColor: "var(--brand-gold)" }}
+          <div className="fixed bottom-5 right-5 z-[45] flex items-center gap-1.5">
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => {
+                if (verification.pillVisible) dispatchVerification({ type: "hidePill" });
+                void handleTriggerVerify({ source: "pill" });
+              }}
+              title="点击展开安全确认面板"
+              className="lindo-interactive group flex items-center gap-2 rounded-full px-3.5 py-1.5 shadow-lg transition-[background-color,color,border-color,opacity] duration-150 cursor-pointer"
+              style={{
+                backgroundColor: "color-mix(in srgb, var(--card-surface) 92%, transparent)",
+                backdropFilter: "blur(12px)",
+                WebkitBackdropFilter: "blur(12px)",
+                border: "0.5px solid var(--hairline)",
+                color: "var(--ink-primary)",
+              }}
+            >
+              {verification.pillVisible ? (
+                <span
+                  className="h-2 w-2 rounded-full animate-pulse shrink-0"
+                  style={{ backgroundColor: "var(--brand-gold)" }}
+                />
+              ) : (
+                <LinDoIcons.ShieldCheck
+                  size={13.5}
+                  className="shrink-0"
+                  style={{ color: "var(--brand-gold)" }}
+                />
+              )}
+              <span className="text-[12px] font-medium" style={{ color: "var(--ink-primary)" }}>
+                {verification.pillVisible ? "安全校验中…" : "连接需安全确认 · 去验证"}
+              </span>
+              <LinDoIcons.ChevronRight
+                size={12.5}
+                className="opacity-65 group-hover:opacity-100 transition-opacity"
+                style={{ color: "var(--ink-tertiary)" }}
               />
-            ) : (
-              <LinDoIcons.ShieldCheck
-                size={13.5}
-                className="shrink-0"
-                style={{ color: "var(--brand-gold)" }}
-              />
+            </button>
+            {!verification.pillVisible && inMainApp && (
+              <button
+                type="button"
+                data-testid="verify-pill-refresh-btn"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => {
+                  markManualRetryIntent();
+                  dispatchVerification({ type: "attention", needed: false });
+                  setCfAttentionDismissed(false);
+                  if (currentTab === "MESSAGES" && msgSummary) {
+                    void openMessageTopic(msgSummary, {
+                      floor: msgTargetFloor,
+                      inPlace: true,
+                      onlyOp: msgOnlyOp,
+                      summary: msgSummaryFilter,
+                      forceRefresh: true,
+                    });
+                    return;
+                  }
+                  if (activeSummary && (isWideLayout || narrowShowingReader)) {
+                    void openTopic(activeSummary, {
+                      floor: targetFloor,
+                      inPlace: true,
+                      onlyOp: onlyOpFilter,
+                      summary: summaryFilter,
+                      forceRefresh: true,
+                      trackVisit: false,
+                    });
+                  }
+                  if (homeFeedVisible || !activeSummary) {
+                    void loadFeed({ reason: "manual" });
+                  }
+                }}
+                aria-label="直接刷新重试"
+                title="直接刷新重试（误判时可跳过验证）"
+                className="lindo-interactive flex h-[31px] w-[31px] items-center justify-center rounded-full shadow-lg transition-[background-color,color,border-color,opacity] duration-150 cursor-pointer hover:opacity-90"
+                style={{
+                  backgroundColor: "color-mix(in srgb, var(--card-surface) 92%, transparent)",
+                  backdropFilter: "blur(12px)",
+                  WebkitBackdropFilter: "blur(12px)",
+                  border: "0.5px solid var(--hairline)",
+                  color: "var(--ink-secondary)",
+                }}
+              >
+                <LinDoIcons.Refresh size={13.5} />
+              </button>
             )}
-            <span className="text-[12px] font-medium" style={{ color: "var(--ink-primary)" }}>
-              {verification.pillVisible ? "安全校验中…" : "连接需安全确认 · 去验证"}
-            </span>
-            <LinDoIcons.ChevronRight
-              size={12.5}
-              className="opacity-65 group-hover:opacity-100 transition-opacity"
-              style={{ color: "var(--ink-tertiary)" }}
-            />
-          </button>
+          </div>
         )}
 
       {/* 代理出口频繁触发验证的轻量一次性引导卡（按网络签名 24h 可关闭，不打断浏览） */}

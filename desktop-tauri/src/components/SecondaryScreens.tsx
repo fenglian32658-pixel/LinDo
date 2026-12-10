@@ -2836,7 +2836,7 @@ export const MessagesView: React.FC<{
                   ? `请求较频繁，${msgRetrySecs} 秒后自动恢复…`
                   : loadError}
               </p>
-              {showMessageVerifyEscape && onTriggerVerify ? (
+              {(showMessageVerifyEscape || messageRecoveryAction === "去验证") && onTriggerVerify ? (
                 <div className="mt-3 flex items-center justify-center gap-2.5">
                   <button
                     type="button"
@@ -2856,14 +2856,16 @@ export const MessagesView: React.FC<{
                       if (subTab === "PM") void loadPms(pmBox);
                       else void loadNotifications(true);
                     }}
-                    className="rounded-full px-4 py-1.5 text-[12px] font-semibold cursor-pointer"
+                    title="直接刷新重试（误判时无需验证）"
+                    className="inline-flex items-center gap-1 rounded-full px-4 py-1.5 text-[12px] font-semibold cursor-pointer"
                     style={{
                       backgroundColor: "var(--subtle-surface)",
                       color: "var(--ink-primary)",
                       border: "0.5px solid var(--hairline)",
                     }}
                   >
-                    重试
+                    <LinDoIcons.Refresh size={12} />
+                    <span>重试</span>
                   </button>
                 </div>
               ) : (

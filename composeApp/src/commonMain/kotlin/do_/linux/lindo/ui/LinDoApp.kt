@@ -4344,65 +4344,109 @@ internal fun LinDoApp(
                                 .padding(bottom = if (useWide) 24.dp else FloatingNavClearance, end = 16.dp)
                         }
                         Row(
-                            modifier = verifyPillMod
-                                .shadow(
-                                    elevation = 8.dp,
-                                    shape = CircleShape,
-                                    clip = false,
-                                    ambientColor = Color.Black.copy(alpha = 0.28f),
-                                    spotColor = Color.Black.copy(alpha = 0.38f)
-                                )
-                                .clip(CircleShape)
-                                .background(palette.cardSurface.copy(alpha = 0.94f), CircleShape)
-                                .border(0.5.dp, palette.hairline, CircleShape)
-                                .clickable {
-                                    if (isVerificationModalOpen() || openingVerifyModal) return@clickable
-                                    if (handleConnectionAction()) return@clickable
-                                    do_.linux.lindo.core.network.NetworkPolicyEngine.verifyCoordinator.clearCooldownForManualVerify()
-                                    LinuxDoRepository.clearChallengeCooldown()
-                                    PlatformWebLoginHost.armOneShotForceRefresh(false)
-                                    do_.linux.lindo.core.network.NetworkPolicyEngine.clearUserDismissedVerify()
-                                    do_.linux.lindo.core.network.NetworkPolicyEngine.updateVerifyAttentionNeeded(false)
-                                    PlatformSessionRecovery.verifyPillVisible = false
-                                    delayedVerifyPill = false
-                                    val customExpand = PlatformSessionRecovery.onExpandVerifyPill
-                                    if (customExpand != null) {
-                                        openingVerifyModal = true
-                                        scope.launch {
-                                            kotlinx.coroutines.delay(1_200L)
-                                            openingVerifyModal = false
-                                        }
-                                        customExpand()
-                                    } else if (hasEmbeddedWebLogin) {
-                                        openEmbeddedPage("https://linux.do/challenge#lindo-verify")
-                                    } else {
-                                        showSiteVerifySheet = true
-                                    }
-                                }
-                                .padding(horizontal = 13.dp, vertical = 7.dp),
+                            modifier = verifyPillMod,
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(7.dp)
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            Box(
+                            Row(
                                 modifier = Modifier
-                                    .size(7.dp)
+                                    .shadow(
+                                        elevation = 8.dp,
+                                        shape = CircleShape,
+                                        clip = false,
+                                        ambientColor = Color.Black.copy(alpha = 0.28f),
+                                        spotColor = Color.Black.copy(alpha = 0.38f)
+                                    )
                                     .clip(CircleShape)
-                                    .background(palette.brandGold)
-                            )
-                            Text(
-                                text = forumStage.label.ifEmpty { if (showVerifyAttentionPill) "需安全确认" else "安全校验中…" },
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = palette.inkPrimary,
-                                maxLines = 1,
-                                softWrap = false
-                            )
-                            Icon(
-                                imageVector = LinDoIcons.ChevronRight,
-                                contentDescription = if (showVerifyAttentionPill) "打开安全确认" else "展开安全校验",
-                                modifier = Modifier.size(13.dp),
-                                tint = palette.inkTertiary
-                            )
+                                    .background(palette.cardSurface.copy(alpha = 0.94f), CircleShape)
+                                    .border(0.5.dp, palette.hairline, CircleShape)
+                                    .clickable {
+                                        if (isVerificationModalOpen() || openingVerifyModal) return@clickable
+                                        if (handleConnectionAction()) return@clickable
+                                        do_.linux.lindo.core.network.NetworkPolicyEngine.verifyCoordinator.clearCooldownForManualVerify()
+                                        LinuxDoRepository.clearChallengeCooldown()
+                                        PlatformWebLoginHost.armOneShotForceRefresh(false)
+                                        do_.linux.lindo.core.network.NetworkPolicyEngine.clearUserDismissedVerify()
+                                        do_.linux.lindo.core.network.NetworkPolicyEngine.updateVerifyAttentionNeeded(false)
+                                        PlatformSessionRecovery.verifyPillVisible = false
+                                        delayedVerifyPill = false
+                                        val customExpand = PlatformSessionRecovery.onExpandVerifyPill
+                                        if (customExpand != null) {
+                                            openingVerifyModal = true
+                                            scope.launch {
+                                                kotlinx.coroutines.delay(1_200L)
+                                                openingVerifyModal = false
+                                            }
+                                            customExpand()
+                                        } else if (hasEmbeddedWebLogin) {
+                                            openEmbeddedPage("https://linux.do/challenge#lindo-verify")
+                                        } else {
+                                            showSiteVerifySheet = true
+                                        }
+                                    }
+                                    .padding(horizontal = 13.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(7.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(7.dp)
+                                        .clip(CircleShape)
+                                        .background(palette.brandGold)
+                                )
+                                Text(
+                                    text = forumStage.label.ifEmpty { if (showVerifyAttentionPill) "需安全确认" else "安全校验中…" },
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = palette.inkPrimary,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                                Icon(
+                                    imageVector = LinDoIcons.ChevronRight,
+                                    contentDescription = if (showVerifyAttentionPill) "打开安全确认" else "展开安全校验",
+                                    modifier = Modifier.size(13.dp),
+                                    tint = palette.inkTertiary
+                                )
+                            }
+                            if (showVerifyAttentionPill && !PlatformSessionRecovery.verifying && forumStage == ForumConnectionStage.Idle) {
+                                Box(
+                                    modifier = Modifier
+                                        .testTag("verify_pill_refresh_btn")
+                                        .size(31.dp)
+                                        .shadow(
+                                            elevation = 8.dp,
+                                            shape = CircleShape,
+                                            clip = false,
+                                            ambientColor = Color.Black.copy(alpha = 0.28f),
+                                            spotColor = Color.Black.copy(alpha = 0.38f)
+                                        )
+                                        .clip(CircleShape)
+                                        .background(palette.cardSurface.copy(alpha = 0.94f), CircleShape)
+                                        .border(0.5.dp, palette.hairline, CircleShape)
+                                        .clickable {
+                                            LinuxDoRepository.clearChallengeCooldown()
+                                            do_.linux.lindo.core.network.NetworkPolicyEngine.updateVerifyAttentionNeeded(false)
+                                            PlatformSessionRecovery.verifyPillVisible = false
+                                            delayedVerifyPill = false
+                                            val curTopic = activeTopicSummary
+                                            if (curTopic != null && (useWide || mobileShowingDetail)) {
+                                                openTopic(curTopic, isManualRetry = true, bypassCache = true)
+                                            }
+                                            if (useWide || !mobileShowingDetail) {
+                                                loadTopics(isManualRefresh = true)
+                                            }
+                                        },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = LinDoIcons.Refresh,
+                                        contentDescription = "直接刷新重试",
+                                        modifier = Modifier.size(14.dp),
+                                        tint = palette.inkSecondary
+                                    )
+                                }
+                            }
                         }
                     }
 
