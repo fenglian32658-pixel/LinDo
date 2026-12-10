@@ -543,13 +543,23 @@ class EchRoutingAndVerifyFixTest {
             assertEquals(1, networkCalls)
             assertTrue(LinuxDoRepository.isBackgroundChallengeCooldownActive())
 
-            // 2. Subsequent background GET and MessageBus poll are short-circuited locally without hitting network
+            // 2. Subsequent background GET, queued concurrent background read, silent timings POST, and MessageBus poll
+            //    all short-circuit locally without hitting the network during cooldown
             assertFailsWith<ApiReadException> {
                 LinuxDoRepository.fetchTopics(background = true)
             }
+            CookieSentinel.ingestRawCookieString("_t=valid_tok", domain = "linux.do", hostOnly = true)
+            val timingsCode = LinuxDoRepository.sendTopicTimings(
+                do_.linux.lindo.core.connect.ConsolidatedTimingBatch(
+                    topicId = 3328943,
+                    topicTimeMs = 4_000,
+                    timingsMs = mutableMapOf(1 to 4_000)
+                )
+            )
+            assertEquals(do_.linux.lindo.core.connect.ScreenTrackEngine.STATUS_SITE_VERIFICATION_REQUIRED, timingsCode)
             val mb = LinuxDoRepository.pollMessageBus("client1", mapOf("/latest" to 1L))
             assertEquals(403, mb?.first)
-            assertEquals(1, networkCalls, "Background reads must stay paused during background challenge cooldown")
+            assertEquals(1, networkCalls, "Background reads and silent timings must stay paused during background challenge cooldown")
 
             // 3. Foreground request is NEVER blocked, and its healthy 2xx clears the cooldown immediately
             val fgTopics = LinuxDoRepository.fetchTopics(background = false)

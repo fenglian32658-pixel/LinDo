@@ -17943,6 +17943,9 @@ internal fun LinDoMarkdownWorkbench(
     validationError: Boolean = false,
     externalFocusRequester: FocusRequester? = null,
     fillAvailableHeight: Boolean = false,
+    dockAtBottom: Boolean = false,
+    bottomDockTrailingActions: (@Composable androidx.compose.foundation.layout.RowScope.() -> Unit)? = null,
+    previewBottomDockBar: (@Composable () -> Unit)? = null,
     modifier: Modifier = Modifier,
     forumContext: ForumComposerContext = ForumComposerContext(),
     onTemplateTitle: (String) -> Unit = {}
@@ -18235,53 +18238,52 @@ internal fun LinDoMarkdownWorkbench(
 
     val visibleHint = validationHint?.takeIf { validationError || tfv.text.isNotBlank() }
 
-    Column(
-        modifier = modifier.fillMaxWidth(),
-        verticalArrangement = if (fillAvailableHeight) Arrangement.Top else Arrangement.spacedBy(6.dp)
-    ) {
-        // 1. 顶部创作工具栏（位于输入框正上方，高频图标直达 + 右侧带图标「工具」抽屉触发器）
+    @Composable
+    fun renderToolbarRow() {
         if (activeViewMode == WorkbenchViewMode.SOURCE) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = 46.dp)
-                    .padding(horizontal = if (fillAvailableHeight) 8.dp else 0.dp),
+                    .testTag("composer_toolbar_dock")
+                    .heightIn(min = if (dockAtBottom) 50.dp else 46.dp)
+                    .background(if (dockAtBottom) palette.cardSurface else Color.Transparent)
+                    .padding(horizontal = if (dockAtBottom) 6.dp else if (fillAvailableHeight) 8.dp else 0.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Row(
                     modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    WorkbenchDockIconButton(LinDoIcons.Image, LinDoComposerCopy.TOOLBAR_IMAGE.text, isUploadingMedia, enabled && !isUploadingMedia) {
+                    WorkbenchDockIconButton(LinDoIcons.Image, LinDoComposerCopy.TOOLBAR_IMAGE.text, isUploadingMedia, enabled && !isUploadingMedia, compact = dockAtBottom) {
                         pickMedia("image/*")
                     }
-                    WorkbenchDockIconButton(LinDoIcons.Smile, LinDoComposerCopy.TOOLBAR_EMOJI.text, activeSubPanel == WorkbenchSubPanel.EMOJI, enabled) {
+                    WorkbenchDockIconButton(LinDoIcons.Smile, LinDoComposerCopy.TOOLBAR_EMOJI.text, activeSubPanel == WorkbenchSubPanel.EMOJI, enabled, compact = dockAtBottom) {
                         openDrawerPanel(WorkbenchSubPanel.EMOJI)
                     }
-                    WorkbenchDockIconButton(LinDoIcons.AtSign, LinDoComposerCopy.TOOLBAR_MENTION.text, activeSubPanel == WorkbenchSubPanel.MENTION, enabled) {
+                    WorkbenchDockIconButton(LinDoIcons.AtSign, LinDoComposerCopy.TOOLBAR_MENTION.text, activeSubPanel == WorkbenchSubPanel.MENTION, enabled, compact = dockAtBottom) {
                         openDrawerPanel(WorkbenchSubPanel.MENTION)
                     }
-                    WorkbenchDockIconButton(LinDoIcons.Link, LinDoComposerCopy.TOOLBAR_LINK.text, activeSubPanel == WorkbenchSubPanel.LINK, enabled) {
+                    WorkbenchDockIconButton(LinDoIcons.Link, LinDoComposerCopy.TOOLBAR_LINK.text, activeSubPanel == WorkbenchSubPanel.LINK, enabled, compact = dockAtBottom) {
                         openDrawerPanel(WorkbenchSubPanel.LINK)
                     }
-                    WorkbenchDockIconButton(LinDoIcons.Bold, LinDoComposerCopy.TOOLBAR_BOLD.text, false, enabled) {
+                    WorkbenchDockIconButton(LinDoIcons.Bold, LinDoComposerCopy.TOOLBAR_BOLD.text, false, enabled, compact = dockAtBottom) {
                         wrapSelection("**", "**")
                     }
-                    WorkbenchDockIconButton(LinDoIcons.Code, LinDoComposerCopy.TOOLBAR_CODE_BLOCK.text, activeSubPanel == WorkbenchSubPanel.CODE_LANG, enabled) {
+                    WorkbenchDockIconButton(LinDoIcons.Code, LinDoComposerCopy.TOOLBAR_CODE_BLOCK.text, activeSubPanel == WorkbenchSubPanel.CODE_LANG, enabled, compact = dockAtBottom) {
                         openDrawerPanel(WorkbenchSubPanel.CODE_LANG)
                     }
-                    WorkbenchDockIconButton(LinDoIcons.Undo, LinDoComposerCopy.TOOLBAR_UNDO.text, enabled = enabled && undoStack.isNotEmpty()) {
+                    WorkbenchDockIconButton(LinDoIcons.Undo, LinDoComposerCopy.TOOLBAR_UNDO.text, enabled = enabled && undoStack.isNotEmpty(), compact = dockAtBottom) {
                         val previous = undoStack.removeAt(undoStack.lastIndex)
                         redoStack.add(tfv)
                         updateTfv(previous, false)
                     }
-                    WorkbenchDockIconButton(LinDoIcons.Redo, LinDoComposerCopy.TOOLBAR_REDO.text, enabled = enabled && redoStack.isNotEmpty()) {
+                    WorkbenchDockIconButton(LinDoIcons.Redo, LinDoComposerCopy.TOOLBAR_REDO.text, enabled = enabled && redoStack.isNotEmpty(), compact = dockAtBottom) {
                         val next = redoStack.removeAt(redoStack.lastIndex)
                         undoStack.add(tfv)
                         updateTfv(next, false)
                     }
                 }
-                if (visibleHint != null) {
+                if (!dockAtBottom && visibleHint != null) {
                     Text(
                         visibleHint,
                         fontSize = 11.5.sp,
@@ -18300,44 +18302,63 @@ internal fun LinDoMarkdownWorkbench(
                     moreToolsActive -> palette.brandGold
                     else -> palette.inkSecondary
                 }
-                Row(
-                    modifier = Modifier
-                        .padding(horizontal = 2.dp)
-                        .height(42.dp)
-                        .pointerHoverIcon(PointerIcon.Hand)
-                        .clickable(enabled = enabled) {
-                            openDrawerPanel(WorkbenchSubPanel.MORE_TOOLS)
-                        }
-                        .padding(horizontal = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Icon(
-                        imageVector = LinDoIcons.AppsGrid,
-                        contentDescription = LinDoComposerCopy.TOOLBAR_MORE_TOOLS.text,
-                        modifier = Modifier.size(16.dp),
-                        tint = moreToolsFg
-                    )
-                    Text(
-                        text = LinDoComposerCopy.TOOLBAR_TOOLS_SHORT.text,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = moreToolsFg,
-                        maxLines = 1
-                    )
+                if (dockAtBottom) {
+                    WorkbenchDockIconButton(
+                        icon = LinDoIcons.AppsGrid,
+                        label = LinDoComposerCopy.TOOLBAR_MORE_TOOLS.text,
+                        active = moreToolsActive,
+                        enabled = enabled,
+                        compact = true
+                    ) {
+                        openDrawerPanel(WorkbenchSubPanel.MORE_TOOLS)
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier
+                            .padding(horizontal = 2.dp)
+                            .height(42.dp)
+                            .pointerHoverIcon(PointerIcon.Hand)
+                            .clickable(enabled = enabled) {
+                                openDrawerPanel(WorkbenchSubPanel.MORE_TOOLS)
+                            }
+                            .padding(horizontal = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = LinDoIcons.AppsGrid,
+                            contentDescription = LinDoComposerCopy.TOOLBAR_MORE_TOOLS.text,
+                            modifier = Modifier.size(16.dp),
+                            tint = moreToolsFg
+                        )
+                        Text(
+                            text = LinDoComposerCopy.TOOLBAR_TOOLS_SHORT.text,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = moreToolsFg,
+                            maxLines = 1
+                        )
+                    }
                 }
-                if (externalViewMode == null) {
-                    WorkbenchDockIconButton(LinDoIcons.Eye, LinDoCommonCopy.PREVIEW.text, enabled = enabled) {
+                if (bottomDockTrailingActions != null) {
+                    Box(
+                        modifier = Modifier
+                            .padding(horizontal = 4.dp)
+                            .width(0.6.dp)
+                            .height(20.dp)
+                            .background(palette.hairline)
+                    )
+                    bottomDockTrailingActions()
+                } else if (externalViewMode == null) {
+                    WorkbenchDockIconButton(LinDoIcons.Eye, LinDoCommonCopy.PREVIEW.text, enabled = enabled, compact = dockAtBottom) {
                         keyboardBeforePreview = imeVisible
                         internalViewMode = WorkbenchViewMode.PREVIEW
                         keyboard?.hide()
                     }
                 }
             }
-            HorizontalDivider(
-                thickness = if (validationError && fillAvailableHeight) 0.9.dp else 0.5.dp,
-                color = if (validationError && fillAvailableHeight) MaterialTheme.colorScheme.error.copy(alpha = 0.72f) else palette.hairline
-            )
+        } else if (previewBottomDockBar != null) {
+            previewBottomDockBar()
         } else if (externalViewMode == null) {
             Row(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
@@ -18346,6 +18367,32 @@ internal fun LinDoMarkdownWorkbench(
                 WorkbenchDockIconButton(LinDoIcons.Edit, LinDoCommonCopy.CONTINUE_EDIT.text) {
                     internalViewMode = WorkbenchViewMode.SOURCE
                 }
+            }
+        }
+    }
+
+    @Composable
+    fun renderAuxiliaryBars() {
+        // 校验 / 字数提示条（底部 Dock 模式时置于底栏上方，避免窄屏截断或挤占工具按钮）
+        if (dockAtBottom && activeViewMode == WorkbenchViewMode.SOURCE && visibleHint != null) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(
+                        if (validationError) MaterialTheme.colorScheme.error.copy(alpha = 0.08f)
+                        else palette.subtleSurface.copy(alpha = 0.55f)
+                    )
+                    .padding(horizontal = 14.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    visibleHint,
+                    fontSize = 12.sp,
+                    fontWeight = if (validationError) FontWeight.Medium else FontWeight.Normal,
+                    color = if (validationError) MaterialTheme.colorScheme.error else palette.inkSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
         }
 
@@ -18574,14 +18621,30 @@ internal fun LinDoMarkdownWorkbench(
                 }
             }
         }
+    }
 
-        // 4. 核心创作画布 / 实时 AST 预览区（顶部工具栏下方占据全部可用空间）
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = if (fillAvailableHeight) Arrangement.Top else Arrangement.spacedBy(6.dp)
+    ) {
         val canvasModifier = if (fillAvailableHeight) {
             Modifier.fillMaxWidth().weight(1f)
         } else {
             Modifier.fillMaxWidth().height(defaultEditorHeight)
         }
 
+        if (!dockAtBottom) {
+            renderToolbarRow()
+            if (activeViewMode == WorkbenchViewMode.SOURCE) {
+                HorizontalDivider(
+                    thickness = if (validationError && fillAvailableHeight) 0.9.dp else 0.5.dp,
+                    color = if (validationError && fillAvailableHeight) MaterialTheme.colorScheme.error.copy(alpha = 0.72f) else palette.hairline
+                )
+            }
+            renderAuxiliaryBars()
+        }
+
+        // 4. 核心创作画布 / 实时 AST 预览区
         when (activeViewMode) {
             WorkbenchViewMode.SOURCE -> {
                 WorkbenchSourceEditorBox(
@@ -18615,6 +18678,19 @@ internal fun LinDoMarkdownWorkbench(
                     modifier = canvasModifier
                 )
             }
+        }
+
+        if (dockAtBottom) {
+            renderAuxiliaryBars()
+            HorizontalDivider(
+                thickness = if (validationError && activeViewMode == WorkbenchViewMode.SOURCE && fillAvailableHeight) 0.9.dp else 0.5.dp,
+                color = if (validationError && activeViewMode == WorkbenchViewMode.SOURCE && fillAvailableHeight) {
+                    MaterialTheme.colorScheme.error.copy(alpha = 0.72f)
+                } else {
+                    palette.hairline
+                }
+            )
+            renderToolbarRow()
         }
     }
 
@@ -18693,6 +18769,7 @@ private fun WorkbenchDockIconButton(
     label: String,
     active: Boolean = false,
     enabled: Boolean = true,
+    compact: Boolean = false,
     onClick: () -> Unit
 ) {
     val palette = LocalPalette.current
@@ -18703,7 +18780,7 @@ private fun WorkbenchDockIconButton(
     }
     Box(
         modifier = Modifier
-            .size(42.dp)
+            .then(if (compact) Modifier.width(38.dp).height(40.dp) else Modifier.size(42.dp))
             .then(if (enabled) Modifier.pointerHoverIcon(PointerIcon.Hand) else Modifier)
             .clickable(enabled = enabled, onClick = onClick),
         contentAlignment = Alignment.Center

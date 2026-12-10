@@ -101,6 +101,7 @@ import do_.linux.lindo.core.network.LinuxDoRepository
 import do_.linux.lindo.core.network.PlatformMediaPicker
 import do_.linux.lindo.core.network.QrLoginManager
 import do_.linux.lindo.core.network.UserApiKeyAuthManager
+import do_.linux.lindo.core.network.sanitizeAndroidWebViewUserAgent
 import do_.linux.lindo.ui.PlatformQrScanner
 import do_.linux.lindo.core.site.LinuxDoSiteRules
 import do_.linux.lindo.ui.AppAppearance
@@ -316,31 +317,68 @@ class MainActivity : ComponentActivity() {
                 )
                 if (report.shouldPurgeStale && report.expirySpecs.isNotEmpty()) {
                     withContext(kotlinx.coroutines.NonCancellable) {
-                        withTimeoutOrNull(2_500L) {
-                            suspendCancellableCoroutine<Unit> { cont ->
-                                val remaining = java.util.concurrent.atomic.AtomicInteger(report.expirySpecs.size)
-                                for ((origin, spec) in report.expirySpecs) {
-                                    cm.setCookie(origin, spec) {
-                                        if (remaining.decrementAndGet() == 0 && cont.isActive) {
-                                            cont.resume(Unit)
+                        // 对齐 CFluxDo MainActivity.nukeAllVariants：同 (name, domain, path) 存在多份或 CHIPS 分区残留时，
+                        // 单次 setCookie 只覆盖一份，需“清理 -> flush -> 计数 -> 复核”多轮收敛；
+                        // 全程共享 2.5s 总预算，单轮超时或数量未降（含不可删 CHIPS）立即止损，避免阻塞验证页打开。
+                        val maxRounds = 5
+                        val purgeDeadlineMs = android.os.SystemClock.elapsedRealtime() + 2_500L
+                        var prevRemainingCf = if (report.rawValueCount > 0) report.rawValueCount else Int.MAX_VALUE
+                        var remainingCf = report.rawValueCount
+                        var roundsRun = 0
+                        var timedOut = false
+                        for (round in 1..maxRounds) {
+                            val remainingBudgetMs = purgeDeadlineMs - android.os.SystemClock.elapsedRealtime()
+                            if (remainingBudgetMs <= 0L) {
+                                timedOut = true
+                                break
+                            }
+                            roundsRun = round
+                            val roundCompleted = withTimeoutOrNull(remainingBudgetMs.coerceAtMost(1_500L)) {
+                                suspendCancellableCoroutine<Unit> { cont ->
+                                    val remaining = java.util.concurrent.atomic.AtomicInteger(report.expirySpecs.size)
+                                    for ((origin, spec) in report.expirySpecs) {
+                                        cm.setCookie(origin, spec) {
+                                            if (remaining.decrementAndGet() == 0 && cont.isActive) {
+                                                cont.resume(Unit)
+                                            }
                                         }
                                     }
                                 }
+                            } != null
+                            runCatching { cm.flush() }
+                            val afterHeader = runCatching { cm.getCookie("https://linux.do").orEmpty() }.getOrDefault("")
+                            remainingCf = getAllCookieValues(afterHeader, "cf_clearance").size
+                            if (!roundCompleted) {
+                                timedOut = true
+                                break
                             }
+                            if (remainingCf == 0 || remainingCf >= prevRemainingCf) {
+                                break
+                            }
+                            prevRemainingCf = remainingCf
                         }
-                        runCatching { cm.flush() }
                         CookieSentinel.purgeCfCookiesOnly(domain = "linux.do")
                         CfClearanceAuthority.clearIncumbent()
-                        val afterHeader = runCatching { cm.getCookie("https://linux.do").orEmpty() }.getOrDefault("")
-                        val remainingCf = getAllCookieValues(afterHeader, "cf_clearance").size
                         LinDoDiagnosticLogger.info(
                             DiagnosticCategory.NETWORK,
                             "SiteVerify",
-                            "Purged stale/duplicate cf_clearance before verify (remainingCfCount=$remainingCf)"
+                            "Purged stale/duplicate cf_clearance before verify (rounds=$roundsRun, remainingCfCount=$remainingCf, timedOut=$timedOut)"
                         )
                     }
                 }
                 report
+            }
+
+        internal suspend fun readCurrentClearanceValues(): List<String> =
+            runOnCookieIo {
+                val cm = currentWebViewCookieManager()
+                val rawHeader = runCatching { cm.getCookie("https://linux.do").orEmpty() }.getOrDefault("")
+                getAllCookieValues(rawHeader, "cf_clearance")
+            }
+
+        internal suspend fun flushWebViewCookies() =
+            runOnCookieIo {
+                runCatching { currentWebViewCookieManager().flush() }
             }
 
         internal suspend fun hasHealthyUnchallengedClearanceInWebView(): Boolean =
@@ -2609,10 +2647,15 @@ class MainActivity : ComponentActivity() {
         runCatching {
             val wv = WebView(this)
             bindWebViewToActiveProfile(wv)
-            // 严禁手动删改 "; wv" 或覆盖 userAgentString：
-            // 所有 WebView 保持原生 User-Agent，避免应用自行制造 UA / Client Hints 差异；是否放行仍由站点决定
-            val nativeUa = wv.settings.userAgentString
-            UserApiKeyAuthManager.customUserAgent = nativeUa
+            // 统一剥离 Android WebView 身份标记 ("; wv" 与遗留 "Version/4.0")，对齐 FluxDO / CFluxDo 稳定版策略：
+            // 应用内所有 WebView（API 桥 + 验证页 + 登录页）严格共享同一清理后 UA，避免站点/OAuth 识别为嵌入式 WebView，
+            // 同时通过 androidWebViewClientHintsBrand 保持辅助请求 Client Hints 与 Chromium 真实发送头一致。
+            val sanitizedUa = sanitizeAndroidWebViewUserAgent(wv.settings.userAgentString)
+            if (sanitizedUa.isNotBlank() && wv.settings.userAgentString != sanitizedUa) {
+                wv.settings.userAgentString = sanitizedUa
+            }
+            UserApiKeyAuthManager.customUserAgent = sanitizedUa.ifBlank { wv.settings.userAgentString }
+            UserApiKeyAuthManager.androidWebViewClientHintsBrand = "Android WebView"
             wv.settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
@@ -4493,15 +4536,15 @@ class MainActivity : ComponentActivity() {
 
     private fun restoreSessionFromDisk() {
         runCatching {
-            // 始终使用与系统 WebView 100% 原生一致的 User-Agent（不删改 "; wv"），
-            // 确保与底层 Sec-CH-UA Client Hints 及 cf_clearance 签名完全吻合；
-            // 若系统 Android System WebView 发生升级导致 UA 变化，立即异步清理绑定旧 UA 的失效 cf_clearance。
-            val nativeUa = WebSettings.getDefaultUserAgent(this)
+            // 统一使用清理掉 "; wv" / "Version/4.0" 后的系统 WebView User-Agent（对齐 FluxDO / CFluxDo 稳定版），
+            // 确保 apiWebView、验证页 WebView、登录页 WebView 100% 一致，并与 Client Hints 品牌匹配。
+            val sanitizedUa = sanitizeAndroidWebViewUserAgent(WebSettings.getDefaultUserAgent(this))
             val previousPersistedUa = prefs.getString("user_agent", null)
-            UserApiKeyAuthManager.customUserAgent = nativeUa
-            val uaUpgraded = !previousPersistedUa.isNullOrBlank() && previousPersistedUa != nativeUa
+            UserApiKeyAuthManager.customUserAgent = sanitizedUa
+            UserApiKeyAuthManager.androidWebViewClientHintsBrand = "Android WebView"
+            val uaUpgraded = !previousPersistedUa.isNullOrBlank() && previousPersistedUa != sanitizedUa
             if (uaUpgraded) {
-                prefs.edit().putString("user_agent", nativeUa).apply()
+                prefs.edit().putString("user_agent", sanitizedUa).apply()
             }
 
             val savedClientId = prefs.getString("client_id", null)
@@ -4597,6 +4640,20 @@ class MainActivity : ComponentActivity() {
                 apiKey = savedApiKey,
                 rawCookies = authoritativeCookies
             )
+            // 当应用升级或系统 WebView 升级导致 UA 发生变化时，把旧 UA 签发的 cf_clearance 标记为已失效，
+            // 确保后续打开验证窗口不会误信旧票据（并在需要验证时触发多轮清理替换）。
+            if (uaUpgraded) {
+                val staleCfValues = getAllCookieValues(webKitCookies, "cf_clearance")
+                staleCfValues.forEach { CfClearanceAuthority.noteChallenged(it) }
+                if (staleCfValues.isNotEmpty()) {
+                    CookieSentinel.purgeCfCookiesOnly(domain = "linux.do")
+                    LinDoDiagnosticLogger.info(
+                        DiagnosticCategory.NETWORK,
+                        "SiteVerify",
+                        "Marked ${staleCfValues.size} pre-upgrade cf_clearance cookie(s) as challenged after UA change"
+                    )
+                }
+            }
             if (UserApiKeyAuthManager.isAuthorized()) {
                 prefs.getInt("unread_notifications", 0)
                     .takeIf { it > 0 }
@@ -5534,6 +5591,9 @@ internal fun AndroidWebLoginModal(
     var challengeFallbackAttempted by remember(initialUrl) { mutableStateOf(false) }
     var noChallengePrompted by remember(initialUrl) { mutableStateOf(false) }
     var nextLoadOverrideUrl by remember(initialUrl) { mutableStateOf<String?>(null) }
+    var preVerifyClearanceValues by remember(initialUrl) { mutableStateOf<Set<String>>(emptySet()) }
+    var settlingToComplete by remember(initialUrl) { mutableStateOf(false) }
+    var activeSettleToken by remember(initialUrl) { mutableLongStateOf(0L) }
     val onClose by androidx.compose.runtime.rememberUpdatedState(onDismiss)
     val onSuccess by androidx.compose.runtime.rememberUpdatedState(onLoginSuccess)
 
@@ -5565,6 +5625,8 @@ internal fun AndroidWebLoginModal(
         circuitBroken = true
         confirmingDeepReset = false
         autoResetInProgress = false
+        activeSettleToken++
+        settlingToComplete = false
         isLoading = false
         progress = 100
         runCatching { view?.stopLoading() }
@@ -5618,10 +5680,76 @@ internal fun AndroidWebLoginModal(
     fun finishVerification() {
         if (completed || dismissed) return
         completed = true
+        settlingToComplete = false
         rejectionTracker.onForumReached()
         NetworkRecoveryPolicy.androidVerifying = false
         runCatching { webViewRef?.stopLoading() }
         onSuccess(webViewRef)
+    }
+
+    // 对齐 CFluxDo CfVerificationRound：观察到真实 Cloudflare 挑战后，等待新 cf_clearance 短暂稳定并落盘 flush，
+    // 防止在重定向最后一跳尚未写入/刷盘前抢先销毁验证 WebView；无挑战直通场景 0ms 额外等待，仅做 flush。
+    // 若等待期间页面重弹挑战、触发重载/重置或 epoch 切到失败页，立即中止而不误收口。
+    suspend fun settleAndFinishVerification(
+        view: WebView,
+        expectedEpoch: Long = epochGate.currentEpoch()
+    ): Boolean {
+        if (completed || dismissed || circuitBroken || noChallengePrompted || autoResetInProgress || settlingToComplete || webViewRef !== view) {
+            return false
+        }
+        val expectedLoadTrigger = loadTrigger
+        val expectedChallenges = challengeResponses
+        val myToken = activeSettleToken + 1L
+        activeSettleToken = myToken
+        settlingToComplete = true
+
+        fun canStillFinish(): Boolean {
+            val currentEp = epochGate.currentEpoch()
+            return !completed &&
+                !dismissed &&
+                !circuitBroken &&
+                !noChallengePrompted &&
+                !autoResetInProgress &&
+                webViewRef === view &&
+                activeSettleToken == myToken &&
+                loadTrigger == expectedLoadTrigger &&
+                challengeResponses == expectedChallenges &&
+                !epochGate.isEpochChallenged(currentEp) &&
+                !(currentEp != expectedEpoch && epochGate.isEpochFailed(currentEp))
+        }
+
+        try {
+            if (sawChallenge) {
+                val settleStartMs = android.os.SystemClock.elapsedRealtime()
+                val tracker = AndroidVerificationEnginePolicy.ClearanceSettleTracker(
+                    initialClearances = preVerifyClearanceValues,
+                    startedAtMs = settleStartMs
+                )
+                while (canStillFinish()) {
+                    val currentValues = MainActivity.readCurrentClearanceValues()
+                    if (!canStillFinish()) return false
+                    val nowMs = android.os.SystemClock.elapsedRealtime()
+                    if (tracker.evaluateAll(currentValues, nowMs)) {
+                        break
+                    }
+                    delay(AndroidVerificationEnginePolicy.POST_CHALLENGE_SETTLE_POLL_MS)
+                }
+                if (!canStillFinish()) return false
+                LinDoDiagnosticLogger.info(
+                    DiagnosticCategory.NETWORK,
+                    "SiteVerify",
+                    "Post-challenge clearance settled (settleMs=${android.os.SystemClock.elapsedRealtime() - settleStartMs})"
+                )
+            }
+            MainActivity.flushWebViewCookies()
+            if (!canStillFinish()) return false
+            finishVerification()
+            return true
+        } finally {
+            if (activeSettleToken == myToken && !completed && !dismissed) {
+                settlingToComplete = false
+            }
+        }
     }
 
     fun closePage() {
@@ -5639,6 +5767,8 @@ internal fun AndroidWebLoginModal(
         circuitBroken = false
         confirmingDeepReset = false
         autoResetInProgress = false
+        activeSettleToken++
+        settlingToComplete = false
         fallbackToRootAttempted = false
         noChallengePrompted = false
         sawChallenge = false
@@ -5703,6 +5833,7 @@ internal fun AndroidWebLoginModal(
             if (lastLoadedKeyRef.get() == loadKey) return@LaunchedEffect
             if (verifying) {
                 MainActivity.sanitizeStaleClearanceCookiesBeforeVerify()
+                preVerifyClearanceValues = MainActivity.readCurrentClearanceValues().toSet()
                 val preSnap = BrowserEnvironmentReset.readCloudflareCookieSnapshot()
                 rejectionTracker.seedInitialClearance(preSnap.clearanceTag)
                 if (completed || dismissed || circuitBroken || autoResetInProgress || webViewRef !== view) return@LaunchedEffect
@@ -5821,6 +5952,10 @@ internal fun AndroidWebLoginModal(
                         var xrwSupported = false
                         var xrwApplied = false
                         view.settings.apply {
+                            val sanitizedUa = sanitizeAndroidWebViewUserAgent(userAgentString)
+                            if (sanitizedUa.isNotBlank() && userAgentString != sanitizedUa) {
+                                userAgentString = sanitizedUa
+                            }
                             javaScriptEnabled = true
                             domStorageEnabled = true
                             databaseEnabled = true
@@ -5974,7 +6109,9 @@ internal fun AndroidWebLoginModal(
                                 ) {
                                     val observedChallengeSnapshot = sawChallenge
                                     val statusCodeSnapshot = response.statusCode
+                                    val observedEpochSnapshot = epochGate.currentEpoch()
                                     modalScope.launch {
+                                        var shouldComplete = false
                                         challengeCheckMutex.withLock {
                                             if (completed || dismissed || circuitBroken || noChallengePrompted || autoResetInProgress || webViewRef !== v) {
                                                 return@withLock
@@ -6002,13 +6139,16 @@ internal fun AndroidWebLoginModal(
                                                         "SiteVerify",
                                                         "Challenge route reached origin (status=$statusCodeSnapshot, challengeObserved=${observedChallengeSnapshot || sawChallenge}, hasHealthyCf=$hasHealthyCf)"
                                                     )
-                                                    finishVerification()
+                                                    shouldComplete = true
                                                 }
                                                 AndroidVerificationEnginePolicy.ChallengeRouteResponseDecision.STAY_AND_PROMPT_NO_CHALLENGE -> {
                                                     showNoChallengePrompt(v, reqUrl)
                                                 }
                                                 AndroidVerificationEnginePolicy.ChallengeRouteResponseDecision.IGNORE -> Unit
                                             }
+                                        }
+                                        if (shouldComplete) {
+                                            settleAndFinishVerification(v, expectedEpoch = observedEpochSnapshot)
                                         }
                                     }
                                 }
@@ -6214,9 +6354,10 @@ internal fun AndroidWebLoginModal(
                             } else {
                                 false
                             }
-                            if (completed || dismissed || circuitBroken || noChallengePrompted || autoResetInProgress || webViewRef !== view) {
+                            if (completed || dismissed || webViewRef !== view) {
                                 return@LaunchedEffect
                             }
+                            if (circuitBroken || noChallengePrompted || autoResetInProgress) break
                             if (observedEpoch != epochGate.currentEpoch()) break
                             when (
                                 AndroidVerificationEnginePolicy.evaluateForumDocumentCompletion(
@@ -6227,8 +6368,10 @@ internal fun AndroidWebLoginModal(
                                 )
                             ) {
                                 AndroidVerificationEnginePolicy.ForumDocumentVerificationDecision.COMPLETE -> {
-                                    finishVerification()
-                                    return@LaunchedEffect
+                                    if (settleAndFinishVerification(view, expectedEpoch = observedEpoch)) {
+                                        return@LaunchedEffect
+                                    }
+                                    break
                                 }
                                 AndroidVerificationEnginePolicy.ForumDocumentVerificationDecision.WAIT_FOR_PAGE_FINISH -> Unit
                                 AndroidVerificationEnginePolicy.ForumDocumentVerificationDecision.ESCALATE_TO_CHALLENGE_ROUTE -> {
@@ -6254,9 +6397,10 @@ internal fun AndroidWebLoginModal(
                             AndroidVerificationEnginePolicy.isChallengeFallbackUrl(currentUrl)
                         ) {
                             val hasHealthyCf = MainActivity.hasHealthyUnchallengedClearanceInWebView()
-                            if (completed || dismissed || circuitBroken || noChallengePrompted || autoResetInProgress || webViewRef !== view) {
+                            if (completed || dismissed || webViewRef !== view) {
                                 return@LaunchedEffect
                             }
+                            if (circuitBroken || noChallengePrompted || autoResetInProgress) break
                             if (observedEpoch != epochGate.currentEpoch()) break
                             when (
                                 AndroidVerificationEnginePolicy.evaluateChallengeRouteOriginResponse(
@@ -6273,8 +6417,10 @@ internal fun AndroidWebLoginModal(
                                         "SiteVerify",
                                         "Challenge route settled cleanly (status=200, challengeObserved=$sawChallenge, hasHealthyCf=$hasHealthyCf)"
                                     )
-                                    finishVerification()
-                                    return@LaunchedEffect
+                                    if (settleAndFinishVerification(view, expectedEpoch = observedEpoch)) {
+                                        return@LaunchedEffect
+                                    }
+                                    break
                                 }
                                 AndroidVerificationEnginePolicy.ChallengeRouteResponseDecision.STAY_AND_PROMPT_NO_CHALLENGE -> {
                                     showNoChallengePrompt(view, currentUrl)

@@ -174,8 +174,19 @@ private val mediaImageClient: OkHttpClient by lazy {
                 if (cookies.isNotBlank()) builder.header("Cookie", cookies)
                 builder.header("Referer", "https://linux.do/")
             }
-            UserApiKeyAuthManager.customUserAgent?.takeIf { it.isNotBlank() }?.let {
-                builder.header("User-Agent", it)
+            val isForumHost = request.url.host.equals("linux.do", ignoreCase = true) ||
+                request.url.host.endsWith(".linux.do", ignoreCase = true) ||
+                request.url.host.equals("cdn.ldstatic.com", ignoreCase = true)
+            UserApiKeyAuthManager.customUserAgent?.takeIf { it.isNotBlank() }?.let { ua ->
+                builder.header("User-Agent", ua)
+                if (isForumHost) {
+                    do_.linux.lindo.core.network.ClientHints.fromUserAgent(
+                        ua,
+                        productBrandOverride = UserApiKeyAuthManager.androidWebViewClientHintsBrand
+                    ).forEach { (chKey, chVal) ->
+                        builder.header(chKey, chVal)
+                    }
+                }
             }
             chain.proceed(builder.build())
         }
@@ -213,7 +224,15 @@ internal fun resolveSafeMediaPlaybackUrl(rawUrl: String): String {
             .header("Referer", "https://linux.do/")
         val cookies = CookieSentinel.buildCookieHeader(targetHost = "linux.do")
         if (cookies.isNotBlank()) reqBuilder.header("Cookie", cookies)
-        if (ua != null) reqBuilder.header("User-Agent", ua)
+        if (ua != null) {
+            reqBuilder.header("User-Agent", ua)
+            do_.linux.lindo.core.network.ClientHints.fromUserAgent(
+                ua,
+                productBrandOverride = UserApiKeyAuthManager.androidWebViewClientHintsBrand
+            ).forEach { (chKey, chVal) ->
+                reqBuilder.header(chKey, chVal)
+            }
+        }
         val location = runCatching {
             firstPartyRedirectResolverClient.newCall(reqBuilder.build()).execute().use { resp ->
                 if (resp.code in setOf(301, 302, 303, 307, 308)) resp.header("Location") else null

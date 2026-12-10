@@ -34,10 +34,12 @@ import {
   fetchPostReplies,
   fetchPostsByIds,
   fetchSiteCustomEmojis,
+  fetchSiteEnabledReactions,
   fetchTopicAiSummary,
   fetchTopicDetail,
   fetchTopicTailNewPosts,
   flagPost,
+  getEnabledReactionsSync,
   handleTitlebarMouseDown,
   markManualRetryIntent,
   removePollVote,
@@ -152,16 +154,16 @@ interface TopicReaderPaneProps {
   onFloorSeen: (topicId: number, floor: number) => void;
 }
 
-const REACTION_CHOICES: Array<{ id: string; emoji: string; label: string }> = [
-  { id: "heart", emoji: "❤️", label: "赞" },
-  { id: "+1", emoji: "👍", label: "支持" },
-  { id: "laughing", emoji: "😆", label: "欢乐" },
-  { id: "open_mouth", emoji: "😮", label: "惊讶" },
-  { id: "clap", emoji: "👏", label: "鼓掌" },
-  { id: "confetti_ball", emoji: "🎉", label: "庆祝" },
-  { id: "hugs", emoji: "🤗", label: "抱抱" },
-  { id: "distorted_face", emoji: "🫠", label: "融化" },
-];
+const REACTION_LABEL_MAP: Record<string, string> = {
+  heart: "赞",
+  "+1": "支持",
+  laughing: "欢乐",
+  open_mouth: "惊讶",
+  clap: "鼓掌",
+  confetti_ball: "庆祝",
+  hugs: "抱抱",
+  distorted_face: "融化",
+};
 
 const REACTION_EMOJI_MAP: Record<string, string> = {
   heart: "❤️",
@@ -673,6 +675,10 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
   const [expandedLinkPostIds, setExpandedLinkPostIds] = useState<Set<number>>(() => new Set());
   const [boostEmojiOpen, setBoostEmojiOpen] = useState(false);
   const [siteCustomEmojis, setSiteCustomEmojis] = useState<CustomEmojiItem[]>([]);
+  const [enabledReactions, setEnabledReactions] = useState<string[]>(() =>
+    getEnabledReactionsSync()
+  );
+  const [failedReactionImgUrls, setFailedReactionImgUrls] = useState<Set<string>>(() => new Set());
   const customEmojiUrlMap = useMemo(() => {
     const map: Record<string, string> = {};
     for (const item of siteCustomEmojis) {
@@ -689,6 +695,13 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
         if (alive) setSiteCustomEmojis(list);
       })
       .catch(() => {});
+    if (activeReactionPickerPostId !== null) {
+      fetchSiteEnabledReactions()
+        .then((list) => {
+          if (alive && list.length > 0) setEnabledReactions(list);
+        })
+        .catch(() => {});
+    }
     return () => {
       alive = false;
     };
@@ -3652,16 +3665,20 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                               <span className="inline-flex items-center justify-center text-[12.5px] leading-none">
                                 {mappedEmoji}
                               </span>
-                            ) : (
-                              <img
-                                src={resolveReactionFallbackImg(r.id, customEmojiUrlMap)}
-                                alt={r.id}
-                                className="h-3.5 w-3.5 object-contain"
-                                onError={(e) => {
-                                  (e.currentTarget as HTMLImageElement).style.display = "none";
-                                }}
-                              />
-                            )}
+                            ) : (() => {
+                              const chipImgSrc = resolveReactionFallbackImg(r.id, customEmojiUrlMap);
+                              return (
+                                <img
+                                  key={chipImgSrc}
+                                  src={chipImgSrc}
+                                  alt={r.id}
+                                  className="h-3.5 w-3.5 object-contain"
+                                  onError={(e) => {
+                                    (e.currentTarget as HTMLImageElement).style.display = "none";
+                                  }}
+                                />
+                              );
+                            })()}
                             <span>{r.count}</span>
                           </button>
                         );
@@ -3871,25 +3888,33 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
 
                             {showReactionBar && (
                               <div
-                                className="absolute bottom-9 right-0 z-30 w-[268px] rounded-2xl p-2 shadow-xl space-y-1.5"
+                                className="absolute bottom-9 right-0 z-30 w-max max-w-[300px] rounded-2xl p-2 shadow-xl"
                                 style={{
                                   backgroundColor: "var(--subtle-surface)",
                                   border: "0.5px solid var(--hairline)",
                                 }}
                               >
-                                <div className="flex items-center justify-between gap-0.5">
-                                  {REACTION_CHOICES.map((rc) => {
-                                    const isSelected = activeReactionId === rc.id;
+                                <div className="flex flex-wrap items-center gap-1">
+                                  {enabledReactions.map((reactionId) => {
+                                    const isSelected = activeReactionId === reactionId;
+                                    const mappedEmoji = REACTION_EMOJI_MAP[reactionId];
+                                    const customImgUrl = customEmojiUrlMap[reactionId.toLowerCase()];
+                                    const imgSrc = mappedEmoji
+                                      ? null
+                                      : customImgUrl || resolveReactionFallbackImg(reactionId, customEmojiUrlMap);
+                                    const label = mappedEmoji
+                                      ? REACTION_LABEL_MAP[reactionId] ?? `:${reactionId}:`
+                                      : `:${reactionId}:`;
                                     return (
                                       <button
-                                        key={rc.id}
+                                        key={reactionId}
                                         type="button"
                                         disabled={isReactionBusy}
-                                        title={rc.label}
+                                        title={label}
                                         onClick={() => {
-                                          void executeToggleReaction(post.id, rc.id, "回应未成功");
+                                          void executeToggleReaction(post.id, reactionId, "回应未成功");
                                         }}
-                                        className="lindo-interactive rounded-full p-1 text-[15px] leading-none cursor-pointer"
+                                        className="lindo-interactive flex h-7 w-7 items-center justify-center rounded-full text-[15px] leading-none cursor-pointer"
                                         style={
                                           isSelected
                                             ? {
@@ -3898,19 +3923,30 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
                                             : undefined
                                         }
                                       >
-                                        {rc.emoji}
+                                        {mappedEmoji ? (
+                                          mappedEmoji
+                                        ) : imgSrc && !failedReactionImgUrls.has(imgSrc) ? (
+                                          <img
+                                            key={imgSrc}
+                                            src={imgSrc}
+                                            alt={reactionId}
+                                            className="h-[18px] w-[18px] object-contain"
+                                            onError={() => {
+                                              setFailedReactionImgUrls((prev) => {
+                                                if (prev.has(imgSrc)) return prev;
+                                                const next = new Set(prev);
+                                                next.add(imgSrc);
+                                                return next;
+                                              });
+                                            }}
+                                          />
+                                        ) : (
+                                          <span className="text-[12px] leading-none">✨</span>
+                                        )}
                                       </button>
                                     );
                                   })}
                                 </div>
-                                {siteCustomEmojis.length > 0 && (
-                                  <SiteEmojiPicker
-                                    items={siteCustomEmojis}
-                                    disabled={isReactionBusy}
-                                    selectedName={activeReactionId}
-                                    onSelect={item => { void executeToggleReaction(post.id, item.name, "回应未成功"); }}
-                                  />
-                                )}
                               </div>
                             )}
                           </div>

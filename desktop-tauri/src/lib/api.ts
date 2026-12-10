@@ -4150,6 +4150,157 @@ export async function toggleFollowUser(username: string, follow: boolean): Promi
   );
 }
 
+export const DEFAULT_ENABLED_REACTIONS: readonly string[] = [
+  "heart",
+  "+1",
+  "laughing",
+  "open_mouth",
+  "clap",
+  "confetti_ball",
+  "hugs",
+  "distorted_face",
+  "tieba_087",
+  "bili_057",
+];
+
+let cachedEnabledReactions: string[] | null = null;
+let inflightEnabledReactions: Promise<string[]> | null = null;
+let nextEnabledReactionsRetryAt = 0;
+
+function decodeHtmlEntities(raw: string): string {
+  return raw
+    .replace(/&quot;|&#34;|&#x22;/gi, '"')
+    .replace(/&apos;|&#39;|&#x27;/gi, "'")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&amp;/gi, "&");
+}
+
+function parseJsonMaybeString(raw: unknown): Record<string, any> | null {
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    return raw as Record<string, any>;
+  }
+  if (typeof raw === "string" && raw.trim()) {
+    const parsed = safeJson(raw);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, any>;
+    }
+  }
+  return null;
+}
+
+/**
+ * 解析 Discourse 首页 HTML 中 `data-preloaded` 的 `siteSettings.discourse_reactions_enabled_reactions`
+ * 与 `discourse_reactions_reaction_for_like`，对齐 FluxDO / CFluxDo 的动态楼层表态白名单逻辑。
+ */
+export function parseEnabledReactionsFromPreloadedHtml(html: string): string[] | null {
+  if (!html || !html.includes("data-preloaded")) return null;
+  let preloadedRaw: string | null = null;
+  const scriptMatch = html.match(
+    /<script[^>]*\bid=["']data-preloaded["'][^>]*>([\s\S]*?)<\/script>/i
+  );
+  if (scriptMatch && scriptMatch[1]?.trim()) {
+    preloadedRaw = scriptMatch[1].trim();
+  } else {
+    const anchoredAttrMatch = html.match(
+      /<[^>]*\bid=["']data-preloaded["'][^>]*\bdata-preloaded=(?:"([^"]+)"|'([^']+)')/i
+    );
+    const attrMatch =
+      anchoredAttrMatch ?? html.match(/\bdata-preloaded=(?:"([^"]+)"|'([^']+)')/i);
+    const encoded = attrMatch?.[1] ?? attrMatch?.[2];
+    if (encoded) {
+      preloadedRaw = decodeHtmlEntities(encoded);
+    }
+  }
+  if (!preloadedRaw) return null;
+
+  const preloaded = parseJsonMaybeString(preloadedRaw);
+  const siteSettings = parseJsonMaybeString(preloaded?.siteSettings);
+  const rawEnabled = siteSettings?.discourse_reactions_enabled_reactions;
+  if (typeof rawEnabled !== "string" || !rawEnabled.trim()) return null;
+
+  const rawLike =
+    typeof siteSettings?.discourse_reactions_reaction_for_like === "string"
+      ? siteSettings.discourse_reactions_reaction_for_like.trim().replace(/^:|:$/g, "")
+      : "";
+  const likeId = rawLike || "heart";
+  const ordered: string[] = [];
+  const seen = new Set<string>();
+  const push = (id: string) => {
+    const clean = id.trim().replace(/^:|:$/g, "");
+    if (!clean) return;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    ordered.push(clean);
+  };
+  push(likeId);
+  for (const part of rawEnabled.split("|")) {
+    push(part);
+  }
+  return ordered.length > 0 ? ordered : null;
+}
+
+export function getEnabledReactionsSync(): string[] {
+  return cachedEnabledReactions ? [...cachedEnabledReactions] : [...DEFAULT_ENABLED_REACTIONS];
+}
+
+export function resetEnabledReactionsCacheForTest(): void {
+  cachedEnabledReactions = null;
+  inflightEnabledReactions = null;
+  nextEnabledReactionsRetryAt = 0;
+}
+
+export async function fetchSiteEnabledReactions(forceRefresh = false): Promise<string[]> {
+  if (!forceRefresh && cachedEnabledReactions && cachedEnabledReactions.length > 0) {
+    return [...cachedEnabledReactions];
+  }
+  if (!forceRefresh && Date.now() < nextEnabledReactionsRetryAt) {
+    return getEnabledReactionsSync();
+  }
+  if (inflightEnabledReactions) {
+    return inflightEnabledReactions;
+  }
+
+  const run = (async (): Promise<string[]> => {
+    try {
+      const res = await siteRequest(
+        "https://linux.do/",
+        "GET",
+        undefined,
+        {
+          Accept: "text/html,application/xhtml+xml",
+          "Discourse-Background": "true",
+        },
+        { silentDiag: true }
+      );
+      if (
+        res.status >= 200 &&
+        res.status < 300 &&
+        !res.isChallenge &&
+        !res.isUnauthenticated &&
+        res.body
+      ) {
+        const parsed = parseEnabledReactionsFromPreloadedHtml(res.body);
+        if (parsed && parsed.length > 0) {
+          cachedEnabledReactions = parsed;
+          nextEnabledReactionsRetryAt = 0;
+          return [...parsed];
+        }
+      }
+      nextEnabledReactionsRetryAt = Date.now() + 120_000;
+    } catch {
+      nextEnabledReactionsRetryAt = Date.now() + 120_000;
+    } finally {
+      inflightEnabledReactions = null;
+    }
+    return getEnabledReactionsSync();
+  })();
+
+  inflightEnabledReactions = run;
+  return run;
+}
+
 const DEFAULT_SITE_CUSTOM_EMOJIS: CustomEmojiItem[] = [
   {
     name: "tieba_087",

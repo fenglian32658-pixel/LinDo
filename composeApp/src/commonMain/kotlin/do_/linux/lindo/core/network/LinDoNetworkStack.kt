@@ -536,6 +536,69 @@ internal fun ingestSetCookieHeader(rawSetCookie: String, domain: String = "linux
 internal object AndroidVerificationEnginePolicy {
     const val DEFAULT_FORUM_URL: String = "https://linux.do/"
     const val CHALLENGE_FALLBACK_URL: String = "https://linux.do/challenge"
+    const val POST_CHALLENGE_SETTLE_WINDOW_MS: Long = 1_250L
+    const val POST_CHALLENGE_SETTLE_MAX_BUDGET_MS: Long = 2_500L
+    const val POST_CHALLENGE_SETTLE_POLL_MS: Long = 250L
+
+    /**
+     * Post-challenge `cf_clearance` settle tracker (modeled on CFluxDo `CfVerificationRound`):
+     * after a Cloudflare challenge transitions back to the forum/origin, Cloudflare may issue or
+     * rotate the final `cf_clearance` during the final navigation tick. Waiting until a non-empty
+     * clearance stays unchanged for [settleWindowMs] (capped at [maxBudgetMs]) avoids closing and
+     * destroying the verification WebView on a transient/unflushed ticket.
+     */
+    class ClearanceSettleTracker(
+        initialClearances: Set<String>,
+        private val startedAtMs: Long,
+        private val settleWindowMs: Long = POST_CHALLENGE_SETTLE_WINDOW_MS,
+        private val maxBudgetMs: Long = POST_CHALLENGE_SETTLE_MAX_BUDGET_MS
+    ) {
+        constructor(
+            initialClearance: String?,
+            startedAtMs: Long,
+            settleWindowMs: Long = POST_CHALLENGE_SETTLE_WINDOW_MS,
+            maxBudgetMs: Long = POST_CHALLENGE_SETTLE_MAX_BUDGET_MS
+        ) : this(
+            initialClearances = initialClearance?.trim()?.takeIf { it.isNotEmpty() }?.let(::setOf) ?: emptySet(),
+            startedAtMs = startedAtMs,
+            settleWindowMs = settleWindowMs,
+            maxBudgetMs = maxBudgetMs
+        )
+
+        private val initialCleanSet: Set<String> = initialClearances
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .toSet()
+        private var lastObserved: String? = null
+        private var stableSinceMs: Long = startedAtMs
+
+        fun evaluate(observedClearance: String?, nowMs: Long): Boolean =
+            evaluateAll(listOfNotNull(observedClearance), nowMs)
+
+        fun evaluateAll(observedClearances: List<String>, nowMs: Long): Boolean {
+            if ((nowMs - startedAtMs) >= maxBudgetMs) return true
+            val cleaned = observedClearances.map { it.trim() }.filter { it.isNotEmpty() }
+            if (cleaned.isEmpty()) {
+                lastObserved = null
+                stableSinceMs = nowMs
+                return false
+            }
+            // Prefer any fresh clearance value that was NOT present prior to verification
+            // (handles undeletable stale CHIPS cookie lingering after a fresh clearance in getCookie()).
+            val fresh = cleaned.lastOrNull { it !in initialCleanSet }
+            if (fresh == null) {
+                lastObserved = cleaned.last()
+                stableSinceMs = nowMs
+                return false
+            }
+            if (fresh != lastObserved) {
+                lastObserved = fresh
+                stableSinceMs = nowMs
+                return false
+            }
+            return (nowMs - stableSinceMs) >= settleWindowMs
+        }
+    }
 
     enum class ForumDocumentVerificationDecision {
         COMPLETE,
@@ -1251,6 +1314,14 @@ object UserApiKeyAuthManager {
 
     @Volatile
     var customUserAgent: String? = null
+
+    /**
+     * Android System WebView 即使在 `userAgentString` 剥离 `; wv` 后，Chromium 内核实际发出的
+     * `sec-ch-ua` 品牌仍为 `"Android WebView"`（对齐 CFluxDo v1.3.4 实测）。
+     * 在 Android 上设为 `"Android WebView"`，确保辅助原生请求与 WebView 通道的 Client Hints 逐字一致。
+     */
+    @Volatile
+    var androidWebViewClientHintsBrand: String? = null
 
     @Volatile
     var uiFontScale: Float = 1f
@@ -3527,7 +3598,14 @@ object LinuxDoRepository {
                                 rawUa.replace("; wv)", ")").replace(" wv)", ")")
                             }
                             builder.header("User-Agent", safeUa)
-                            ClientHints.fromUserAgent(safeUa).forEach { (chKey, chVal) ->
+                            ClientHints.fromUserAgent(
+                                safeUa,
+                                productBrandOverride = if (host == "linux.do" || host.endsWith(".linux.do") || host == "cdn.ldstatic.com") {
+                                    UserApiKeyAuthManager.androidWebViewClientHintsBrand
+                                } else {
+                                    null
+                                }
+                            ).forEach { (chKey, chVal) ->
                                 builder.header(chKey, chVal)
                             }
                         }
@@ -4100,6 +4178,22 @@ object LinuxDoRepository {
                     return@withContext null
                 }
             }
+            // 排队等待 priorityGate / pacer 期间，若另一条并发后台请求刚撞到 Cloudflare 429/403 挑战并置起冷却，
+            // 此处二次复检，避免后台只读刷新（如 /notifications.json、/chat/api/me/channels）或静默阅读心跳 (/topics/timings) 醒来后继续补刀。
+            if (NetworkRecoveryPolicy.enabled &&
+                !explicitAuthExchange &&
+                !isForegroundRequest &&
+                (isReadMethod || isSilentTiming) &&
+                url.startsWith("https://linux.do/")
+            ) {
+                val nowAfterWait = System.currentTimeMillis()
+                if (isBackgroundChallengeCooldownActive(nowAfterWait)) {
+                    return@withContext if (preserveFailure) 403 to "${CF_MITIGATED_CHALLENGE_PREFIX}cooldown" else null
+                }
+                if (isReadMethod && nowAfterWait < backgroundReadWaitUntilMs.get()) {
+                    return@withContext if (preserveFailure) 429 to """{"errors":["请求较频繁，请稍后再试"],"localCooldown":true}""" else null
+                }
+            }
             if (UserApiKeyAuthManager.requireBrowserTransportOnly && UserApiKeyAuthManager.webViewHttpExecutor == null) {
                 return@withContext null
             }
@@ -4415,7 +4509,10 @@ object LinuxDoRepository {
                     }
                     UserApiKeyAuthManager.customUserAgent?.takeIf { it.isNotBlank() }?.let { ua ->
                         requestHeaders["User-Agent"] = ua
-                        ClientHints.fromUserAgent(ua).forEach { (chKey, chVal) ->
+                        ClientHints.fromUserAgent(
+                            ua,
+                            productBrandOverride = UserApiKeyAuthManager.androidWebViewClientHintsBrand
+                        ).forEach { (chKey, chVal) ->
                             requestHeaders.putIfAbsent(chKey, chVal)
                         }
                     }
