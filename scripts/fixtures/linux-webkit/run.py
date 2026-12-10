@@ -356,7 +356,7 @@ def run_connect_veto_flip_test(port):
         connect_css,
         WebKit2.UserContentInjectedFrames.TOP_FRAME,
         WebKit2.UserStyleLevel.USER,
-        [f"http://127.0.0.1:{port}/*"],
+        ["http://127.0.0.1/*"],
         [],
     )
     manager.add_style_sheet(sheet)
