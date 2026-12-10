@@ -162,6 +162,7 @@ export interface DiagRuntimeSnapshot {
   mediaCacheBytes: number;
   memoryDiag?: string | null;
   echState?: EchDesktopSnapshot;
+  nativeDiagRing?: string[];
 }
 
 export interface SiteHttpResponse {

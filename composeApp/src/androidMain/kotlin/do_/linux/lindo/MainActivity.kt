@@ -5373,6 +5373,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        LinDoDiagnosticLogger.recordBreadcrumb(
+            "Lifecycle",
+            "onResume(bgSec=${if (lastPausedAtEpochMs > 0L) (System.currentTimeMillis() - lastPausedAtEpochMs) / 1000L else 0L})"
+        )
         sampleRuntimeCookie("resume")
         tryResumePendingApkInstall()
         pauseWebViewJob?.cancel()
@@ -5489,6 +5493,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onPause() {
+        LinDoDiagnosticLogger.recordBreadcrumb("Lifecycle", "onPause")
         sampleRuntimeCookie("pause")
         lastPausedAtEpochMs = System.currentTimeMillis()
         val firstPoppedBatch = ScreenTrackEngine.flushCurrentTopic()
@@ -6118,6 +6123,8 @@ internal fun AndroidWebLoginModal(
                                 "Visible verification WebView created (seq=$createSeq, viewId=${System.identityHashCode(view)}, webViewPkg=${webViewPkg?.packageName}, webViewVer=${webViewPkg?.versionName}, xrwSupported=$xrwSupported, xrwApplied=$xrwApplied, darkening=$darkeningEnabled, profile=${MainActivity.currentProfileName()}, suffix=${BrowserEnvironmentReset.activeDataDirectorySuffix})"
                             )
                         }
+                        val modalConsoleErrorCount = java.util.concurrent.atomic.AtomicInteger(0)
+                        val modalSubresourceHttpErrCount = java.util.concurrent.atomic.AtomicInteger(0)
                         downloadListener?.let(view::setDownloadListener)
                         view.webChromeClient = object : WebChromeClient() {
                             override fun onProgressChanged(v: WebView?, newProgress: Int) {
@@ -6125,6 +6132,28 @@ internal fun AndroidWebLoginModal(
                                     progress = newProgress.coerceIn(0, 100)
                                     if (newProgress >= 100) isLoading = false
                                 }
+                            }
+
+                            override fun onConsoleMessage(consoleMessage: android.webkit.ConsoleMessage?): Boolean {
+                                if (consoleMessage != null &&
+                                    consoleMessage.messageLevel() == android.webkit.ConsoleMessage.MessageLevel.ERROR &&
+                                    modalConsoleErrorCount.incrementAndGet() <= 12
+                                ) {
+                                    val srcHost = runCatching { Uri.parse(consoleMessage.sourceId().orEmpty()).host.orEmpty() }
+                                        .getOrDefault("")
+                                        .ifBlank { "inline" }
+                                    val safeMsg = LinDoDiagnosticLogger.redactSecrets(
+                                        consoleMessage.message().orEmpty()
+                                            .replace('\n', ' ')
+                                            .replace('\r', ' ')
+                                    ).take(200)
+                                    LinDoDiagnosticLogger.warn(
+                                        if (verifying) DiagnosticCategory.NETWORK else DiagnosticCategory.AUTH,
+                                        if (verifying) "SiteVerifyConsole" else "WebLoginConsole",
+                                        "JS ERROR ($srcHost:${consoleMessage.lineNumber()}): $safeMsg"
+                                    )
+                                }
+                                return super.onConsoleMessage(consoleMessage)
                             }
 
                             override fun onShowFileChooser(
@@ -6227,6 +6256,29 @@ internal fun AndroidWebLoginModal(
                                 request: WebResourceRequest,
                                 response: android.webkit.WebResourceResponse
                             ) {
+                                if (webViewRef === v && response.statusCode >= 400 && (login || verifying)) {
+                                    val reqHost = request.url.host.orEmpty().lowercase()
+                                    val isRelevantHost = request.isForMainFrame ||
+                                        reqHost.contains("cloudflare.com") ||
+                                        reqHost.contains("hcaptcha.com") ||
+                                        reqHost.contains("recaptcha.net") ||
+                                        reqHost.contains("google.com") ||
+                                        reqHost.contains("github.com") ||
+                                        reqHost.endsWith("linux.do")
+                                    if (isRelevantHost && (!verifying || !request.isForMainFrame || reqHost != "linux.do")) {
+                                        if (modalSubresourceHttpErrCount.incrementAndGet() <= 12) {
+                                            val ray = response.responseHeaders.orEmpty().entries
+                                                .firstOrNull { it.key.equals("cf-ray", true) }?.value
+                                                ?.takeIf { it.matches(Regex("[a-fA-F0-9]{12,24}(?:-[A-Za-z0-9]{2,8})?")) }
+                                            val normPath = LinDoDiagnosticLogger.normalizePathForTelemetry(request.url.toString())
+                                            LinDoDiagnosticLogger.warn(
+                                                if (verifying) DiagnosticCategory.NETWORK else DiagnosticCategory.AUTH,
+                                                if (verifying) "SiteVerify" else "WebLogin",
+                                                "Modal HTTP ${response.statusCode} (main=${request.isForMainFrame}, path=$normPath, ray=${ray ?: "none"})"
+                                            )
+                                        }
+                                    }
+                                }
                                 if (!verifying || webViewRef !== v || !request.isForMainFrame ||
                                     request.url.scheme != "https" || request.url.host != "linux.do"
                                 ) return

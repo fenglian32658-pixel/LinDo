@@ -2882,6 +2882,10 @@ internal fun LinDoApp(
                         initialFloor = cachedEntry.second.lastReadPostNumber ?: 0
                     )
                 }
+                LinDoDiagnosticLogger.recordBreadcrumb(
+                    "Nav",
+                    "openTopic(cacheHit=true, resumed=$resumedFromHistory, hasTargetFloor=${destinationFloor != null})"
+                )
                 targetFloorJumpNonce++
                 activeTopicSummary = topic
                 activeTargetPostNumber = destinationFloor
@@ -2903,6 +2907,10 @@ internal fun LinDoApp(
         activeTargetPostNumber = destinationFloor
         activeResumedFromHistory = resumedFromHistory
         activeTargetFocusFooter = focusPostFooter
+        LinDoDiagnosticLogger.recordBreadcrumb(
+            "Nav",
+            "openTopic(cacheHit=false, resumed=$resumedFromHistory, hasTargetFloor=${destinationFloor != null}, retry=$isManualRetry)"
+        )
         if (isWideLayout) currentTab = MainTab.HOME
         mobileShowingDetail = true
         val prevOpenMs = lastTopicOpenDispatchedAtMs

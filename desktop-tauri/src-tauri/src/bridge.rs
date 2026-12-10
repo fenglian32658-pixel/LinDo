@@ -835,6 +835,8 @@ pub struct DiagRuntimeSnapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memory_diag: Option<String>,
     pub ech_state: crate::ech_desktop::EchDesktopSnapshot,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub native_diag_ring: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -990,6 +992,80 @@ impl Drop for VerifyingFlagGuard<'_> {
     }
 }
 
+const MAX_NATIVE_DIAG_RING_ENTRIES: usize = 300;
+static NATIVE_DIAG_RING: OnceLock<StdMutex<VecDeque<String>>> = OnceLock::new();
+
+fn redact_native_diag_fragment(raw: &str) -> String {
+    let mut out = raw.replace('\r', " ").replace('\n', " ");
+    for key in [
+        "_t=",
+        "_rt=",
+        "_forum_session=",
+        "cf_clearance=",
+        "__cf_bm=",
+        "authentication_data=",
+        "User-Api-Key:",
+        "X-CSRF-Token:",
+        "Authorization:",
+        "Cookie:",
+        "Set-Cookie:",
+    ] {
+        if let Some(pos) = out.find(key) {
+            let prefix = &out[..pos + key.len()];
+            let rest = &out[pos + key.len()..];
+            let end = rest
+                .find(|c: char| c == ';' || c == '&' || c == ' ' || c == '"' || c == '\'')
+                .unwrap_or(rest.len());
+            out = format!("{prefix}<REDACTED>{}", &rest[end..]);
+        }
+    }
+    out
+}
+
+pub(crate) fn record_native_diag_ring(
+    level: &str,
+    category: &str,
+    tag: &str,
+    summary: &str,
+    detail: Option<&str>,
+) {
+    let ring = NATIVE_DIAG_RING
+        .get_or_init(|| StdMutex::new(VecDeque::with_capacity(MAX_NATIVE_DIAG_RING_ENTRIES)));
+    let ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let safe_summary = redact_native_diag_fragment(summary);
+    let mut line = format!("[{ts}] [{level}] [{category}/{tag}] {safe_summary}");
+    if let Some(d) = detail.map(str::trim).filter(|s| !s.is_empty()) {
+        let safe_detail = redact_native_diag_fragment(d);
+        line.push_str(" | ");
+        line.push_str(&safe_detail);
+    }
+    if line.chars().count() > 600 {
+        line = line.chars().take(600).collect::<String>() + "…";
+    }
+    if let Ok(mut guard) = ring.lock() {
+        while guard.len() >= MAX_NATIVE_DIAG_RING_ENTRIES {
+            guard.pop_front();
+        }
+        guard.push_back(line);
+    }
+}
+
+pub(crate) fn snapshot_native_diag_ring() -> Vec<String> {
+    NATIVE_DIAG_RING
+        .get()
+        .and_then(|ring| ring.lock().ok())
+        .map(|guard| guard.iter().cloned().collect())
+        .unwrap_or_default()
+}
+
+pub(crate) fn clear_native_diag_ring() {
+    if let Some(ring) = NATIVE_DIAG_RING.get() {
+        if let Ok(mut guard) = ring.lock() {
+            guard.clear();
+        }
+    }
+}
+
 fn emit_diag(
     app: &AppHandle,
     level: &str,
@@ -998,6 +1074,7 @@ fn emit_diag(
     summary: &str,
     detail: Option<&str>,
 ) {
+    record_native_diag_ring(level, category, tag, summary, detail);
     let mut payload = json!({
         "level": level,
         "category": category,
@@ -4175,6 +4252,7 @@ impl BridgeEngine {
             media_cache_bytes,
             memory_diag: None,
             ech_state,
+            native_diag_ring: snapshot_native_diag_ring(),
         }
     }
 
@@ -6837,5 +6915,27 @@ mod tests {
             .unwrap_err();
         assert!(media_err.contains("verification"));
         eng.inner.lock().unwrap().verifying = false;
+    }
+
+    #[test]
+    fn native_diag_ring_buffers_early_events_redacts_secrets_and_clears() {
+        clear_native_diag_ring();
+        record_native_diag_ring(
+            "INFO",
+            "SYSTEM",
+            "EchBoot",
+            "Gateway started before frontend mounted",
+            Some("Cookie: _t=super_secret_t; cf_clearance=cf_secret_val"),
+        );
+        let snap = snapshot_native_diag_ring();
+        assert_eq!(snap.len(), 1);
+        assert!(snap[0].contains("[SYSTEM/EchBoot]"));
+        assert!(snap[0].contains("Gateway started before frontend mounted"));
+        assert!(!snap[0].contains("super_secret_t"));
+        assert!(!snap[0].contains("cf_secret_val"));
+        assert!(snap[0].contains("<REDACTED>"));
+
+        clear_native_diag_ring();
+        assert!(snapshot_native_diag_ring().is_empty());
     }
 }

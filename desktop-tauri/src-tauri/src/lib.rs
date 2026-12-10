@@ -1776,6 +1776,7 @@ fn record_startup(stage: &str) {
 
 #[tauri::command]
 fn clear_startup_log() -> Result<(), String> {
+    bridge::clear_native_diag_ring();
     match std::fs::remove_file(legacy::lindo_home_dir().join("startup.log")) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),

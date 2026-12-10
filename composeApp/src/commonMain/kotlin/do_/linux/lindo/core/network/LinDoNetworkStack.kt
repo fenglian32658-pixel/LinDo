@@ -4345,6 +4345,16 @@ object LinuxDoRepository {
                             retryAfter = diagSink.retryAfter,
                             server = diagSink.server
                         )
+                    } else if (!isSilentTiming && !isLocalSyntheticPause && result != null) {
+                        LinDoDiagnosticLogger.recordHttpObservation(
+                            method = method,
+                            url = url,
+                            statusCode = result.first,
+                            elapsedMs = elapsedMs,
+                            transport = "WebView",
+                            isChallenge = diagSink.challengeHeader,
+                            background = overrideHeaders["Discourse-Background"].equals("true", ignoreCase = true)
+                        )
                     }
                     result
                 } catch (cancelled: CancellationException) {
@@ -4658,6 +4668,17 @@ object LinuxDoRepository {
                         lastResponse = status to text
                     }
                     if (isSuccessfulApiResponse(status, text)) {
+                        if (!isSilentTiming) {
+                            LinDoDiagnosticLogger.recordHttpObservation(
+                                method = method,
+                                url = url,
+                                statusCode = status,
+                                elapsedMs = System.currentTimeMillis() - attemptStartMs,
+                                transport = "OkHttp#${attempt + 1}",
+                                isChallenge = false,
+                                background = !isForegroundRequest
+                            )
+                        }
                         challenge429Streak.set(0)
                         NetworkPolicyEngine.cf429Classifier.noteHealthy2xx()
                         if (isForegroundRequest) {

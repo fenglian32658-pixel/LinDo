@@ -46,7 +46,7 @@ import type {
 } from "./types";
 import { clearCookedMemoryCaches, parseInternalTopicLink } from "./cooked";
 import { extractUsernameFromAvatarUrl, resolveForumAssetUrl } from "./palette";
-import { diagLog, registerDiagMemoryCollector } from "./diagnostics";
+import { diagLog, formatLast10sApiTraffic, recordApiTraffic, registerDiagMemoryCollector } from "./diagnostics";
 import { FORUM_CONNECTION_PENDING } from "./verificationStatus";
 import { parseForumTemplates } from "./composerTemplates";
 import {
@@ -249,6 +249,11 @@ export async function siteRequest(
     try {
       const res = await invoke<SiteHttpResponse>("site_request", { url, method, form, headers });
       const ms = Math.round(performance.now() - t0);
+      recordApiTraffic(method, url, res.status, ms, bgKey, Boolean(res.isChallenge));
+      const withTrafficTrail = (baseDetail: string): string => {
+        const trail = formatLast10sApiTraffic();
+        return trail ? `${baseDetail}\nlast10s_requests: ${trail}` : baseDetail;
+      };
       if (res.isChallenge) {
         const isLocalGuardShortCircuit =
           Boolean(res.diag?.localCooldown) ||
@@ -261,7 +266,7 @@ export async function siteRequest(
             "NETWORK",
             "Cloudflare",
             `${method} ${url} -> HTTP ${res.status} (站点验证挑战, ${ms}ms)`,
-            formatHttpDiagDetail(url, method, res, ms, bgKey, true),
+            withTrafficTrail(formatHttpDiagDetail(url, method, res, ms, bgKey, true)),
             { method, path: diagPath, status: res.status, durationMs: ms, note: "需站点验证挑战" }
           );
         }
@@ -294,18 +299,19 @@ export async function siteRequest(
             "NETWORK",
             isLocalCooldown ? "LocalCooldown" : isActionOnly429 ? "ActionRateLimit" : "RateLimit",
             `${method} ${url} -> HTTP 429 (${sourceNote}, ${ms}ms)`,
-            formatHttpDiagDetail(url, method, res, ms, bgKey, true),
+            withTrafficTrail(formatHttpDiagDetail(url, method, res, ms, bgKey, true)),
             { method, path: diagPath, status: 429, durationMs: ms, note: sourceNote }
           );
         }
       } else if ((res.status < 200 || res.status >= 300) && !silent) {
         const errHint = extractDiscourseError(safeJson(res.body));
+        const rawDetail = formatHttpDiagDetail(url, method, res, ms, bgKey, true);
         diagLog(
           res.status >= 500 ? "ERROR" : "WARN",
           "NETWORK",
           "HttpStatus",
           `${method} ${url} -> HTTP ${res.status} (${ms}ms)`,
-          formatHttpDiagDetail(url, method, res, ms, bgKey, true),
+          res.status >= 500 || res.status === 403 ? withTrafficTrail(rawDetail) : rawDetail,
           {
             method,
             path: diagPath,
@@ -360,6 +366,7 @@ export async function siteRequest(
       return res;
     } catch (err: any) {
       const ms = Math.round(performance.now() - t0);
+      recordApiTraffic(method, url, 0, ms, bgKey, false);
       if (err === FORUM_CONNECTION_PENDING) throw new SiteError(FORUM_CONNECTION_PENDING);
       if (!silent) {
         const errMsg = String(err?.message || err || "未知异常");
