@@ -96,6 +96,8 @@ object EchGatewayManager {
     )
 
     private val initialized = AtomicBoolean(false)
+    private val lastStickyRotateAtMs = java.util.concurrent.atomic.AtomicLong(0L)
+    private const val STICKY_ROTATE_COOLDOWN_MS = 4_000L
     private val reconcileExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "lindo-ech-ctrl").apply { isDaemon = true }
     }
@@ -209,6 +211,10 @@ object EchGatewayManager {
 
     fun rotateStickyIpAsync() {
         if (!initialized.get() || !NativeEchBridge.loaded) return
+        val now = System.currentTimeMillis()
+        val prev = lastStickyRotateAtMs.get()
+        if (prev > 0L && now - prev < STICKY_ROTATE_COOLDOWN_MS) return
+        if (!lastStickyRotateAtMs.compareAndSet(prev, now)) return
         reconcileExecutor.execute {
             runCatching {
                 NativeEchBridge.nativeRotateStickyIp()

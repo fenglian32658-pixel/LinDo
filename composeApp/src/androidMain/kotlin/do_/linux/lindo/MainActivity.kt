@@ -3678,13 +3678,17 @@ class MainActivity : ComponentActivity() {
         val isLocalGateway502 = bridgeResult != null &&
             do_.linux.lindo.core.network.isLocalGatewayTransportFailure502(bridgeResult!!.first, bridgeResult!!.second)
         if (isLocalGateway502) {
-            if (do_.linux.lindo.core.network.EchRoutingPolicy.snapshot.active) {
+            val needsExternalRotate = do_.linux.lindo.core.network.requiresExternalStickyRotateForLocal502(
+                bridgeResult!!.first,
+                bridgeResult!!.second
+            )
+            if (needsExternalRotate && do_.linux.lindo.core.network.EchRoutingPolicy.snapshot.active) {
                 do_.linux.lindo.ech.EchGatewayManager.rotateStickyIpAsync()
             }
             LinDoDiagnosticLogger.warn(
                 DiagnosticCategory.NETWORK,
                 "WebViewBridge",
-                "Local ECH gateway returned 502 transport failure -> rotating sticky IP (body=${bridgeResult!!.second.take(120)})"
+                "Local ECH gateway returned 502 transport failure (externalRotate=$needsExternalRotate, body=${bridgeResult!!.second.take(120)})"
             )
         } else if (bridgeResult != null && bridgeResult!!.first > 0) {
             consecutiveBridgeFailures.set(0)

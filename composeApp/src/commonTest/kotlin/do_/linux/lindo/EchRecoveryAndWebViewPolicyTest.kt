@@ -5,6 +5,7 @@ import do_.linux.lindo.core.network.ApiReadException
 import do_.linux.lindo.core.network.ApiWebViewRecyclePolicy
 import do_.linux.lindo.core.network.checkedApiBody
 import do_.linux.lindo.core.network.isLocalGatewayTransportFailure502
+import do_.linux.lindo.core.network.requiresExternalStickyRotateForLocal502
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -45,6 +46,29 @@ class EchRecoveryAndWebViewPolicyTest {
             checkedApiBody(502 to "<!DOCTYPE html><html><title>502 Bad Gateway</title></html>")
         }
         assertEquals(ApiFailureKind.Server, htmlErr.kind)
+
+        // Upstream boringssl/TCP errors are already rotated idempotently inside native-ech;
+        // external Kotlin rotation MUST stay false to avoid double-rotating onto an untried IP.
+        assertFalse(
+            requiresExternalStickyRotateForLocal502(
+                502,
+                "upstream boringssl connect linux.do: Connection reset by peer (os error 104)"
+            )
+        )
+        assertFalse(
+            requiresExternalStickyRotateForLocal502(
+                502,
+                "upstream tcp connect 104.18.11.118:443: connection refused"
+            )
+        )
+        // DoH bootstrap failure & dead pooled H2 sends still benefit from external sticky rotation.
+        assertTrue(
+            requiresExternalStickyRotateForLocal502(
+                502,
+                "DoH unavailable and OS DNS failed for linux.do: offline"
+            )
+        )
+        assertTrue(requiresExternalStickyRotateForLocal502(502, "pooled h2 send timeout"))
     }
 
     @Test

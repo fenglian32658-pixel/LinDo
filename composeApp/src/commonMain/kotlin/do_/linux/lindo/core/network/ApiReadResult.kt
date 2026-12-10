@@ -169,6 +169,16 @@ private val LOCAL_GATEWAY_502_PREFIXES = listOf(
     "system http1 "
 )
 
+private val LOCAL_GATEWAY_502_NEEDS_EXTERNAL_ROTATE_PREFIXES = listOf(
+    "DoH unavailable and OS DNS failed for ",
+    "DoH unavailable under bypass_vpn for ",
+    "OS DNS yielded no clean public addresses for ",
+    "pooled h2 send ",
+    "h2 coalesced send ",
+    "h2 send timeout",
+    "http1 send timeout"
+)
+
 /**
  * Returns true when an HTTP 502 response was synthesized locally by the in-app ECH / TLS gateway
  * before reaching `linux.do` (plain-text error prefix, never HTML or Discourse JSON).
@@ -178,6 +188,17 @@ internal fun isLocalGatewayTransportFailure502(status: Int, rawBody: String?): B
     val trimmed = rawBody.trimStart()
     if (trimmed.startsWith("<") || trimmed.startsWith("{") || trimmed.startsWith("[")) return false
     return LOCAL_GATEWAY_502_PREFIXES.any { trimmed.startsWith(it) }
+}
+
+/**
+ * Returns true only for local 502 errors where `native-ech` has NOT already rotated off the exact
+ * failing Cloudflare edge IP inside `establish_tls_ech()`. Avoids double-rotating onto and
+ * blacklisting an innocent next candidate IP or thrashing H2 pools under concurrent 502 bursts.
+ */
+internal fun requiresExternalStickyRotateForLocal502(status: Int, rawBody: String?): Boolean {
+    if (!isLocalGatewayTransportFailure502(status, rawBody)) return false
+    val trimmed = rawBody!!.trimStart()
+    return LOCAL_GATEWAY_502_NEEDS_EXTERNAL_ROTATE_PREFIXES.any { trimmed.startsWith(it) }
 }
 
 internal fun checkedApiBody(response: Pair<Int, String>?, retryAfterHeader: String? = null): String {

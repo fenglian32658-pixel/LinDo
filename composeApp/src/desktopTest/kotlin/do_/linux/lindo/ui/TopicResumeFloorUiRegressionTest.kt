@@ -160,6 +160,27 @@ class TopicResumeFloorUiRegressionTest {
             edt {
                 onNodeWithTag("topic_resume_floor_pill").assertIsDisplayed()
                 onNodeWithText("已定位到上次查看的第 42 楼").assertIsDisplayed()
+            }
+
+            // Re-entering the same topic at Floor #42 within 90s must hit topicDetailUiCache
+            // with ZERO extra HTTP fetches (preventing 429 regression from repeat opens).
+            val fetchesBeforeBack = requestedPaths.count { it.startsWith("/t/9901") }
+            edt { onNodeWithContentDescription("返回").performClick() }
+            waitUntil(timeoutMillis = 5_000L) {
+                edt { onAllNodesWithText("历史楼层恢复验证长帖", substring = true).fetchSemanticsNodes().isNotEmpty() }
+            }
+            edt { onNodeWithText("历史楼层恢复验证长帖").performClick() }
+            waitUntil(timeoutMillis = 5_000L) {
+                edt { onAllNodesWithText("第 42 楼核心讨论回复", substring = true).fetchSemanticsNodes().isNotEmpty() }
+            }
+            assertEquals(
+                fetchesBeforeBack,
+                requestedPaths.count { it.startsWith("/t/9901") },
+                "Re-opening topic at remembered floor #42 within 90s must reuse topicDetailUiCache without extra HTTP requests"
+            )
+
+            edt {
+                onNodeWithTag("topic_resume_floor_pill").assertIsDisplayed()
                 onNodeWithTag("topic_resume_back_to_top_btn").assertIsDisplayed().performClick()
             }
 

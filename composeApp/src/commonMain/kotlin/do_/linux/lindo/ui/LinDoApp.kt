@@ -2864,9 +2864,11 @@ internal fun LinDoApp(
         if (!isManualRetry && !bypassCache && !hadDetailError && !focusPostFooter) {
             val cachedEntry = topicDetailUiCache[topic.id]
             val cacheSatisfiesTarget = cachedEntry != null && (
-                destinationFloor == null ||
-                    destinationFloor <= 1 ||
+                if (destinationFloor == null || destinationFloor <= 1) {
+                    cachedEntry.second.posts.any { it.postNumber == 1 }
+                } else {
                     cachedEntry.second.posts.any { it.postNumber == destinationFloor }
+                }
                 )
             if (cachedEntry != null &&
                 cacheSatisfiesTarget &&
@@ -2934,8 +2936,19 @@ internal fun LinDoApp(
                     activeResumedFromHistory = false
                     do_.linux.lindo.core.site.TopicLastViewedFloorStore.remove(topic.id, persistNow = true)
                 }
-                if (!loaded.unavailable && loaded.loadError == null && loaded.posts.isNotEmpty() && destinationFloor == null) {
-                    topicDetailUiCache[topic.id] = System.currentTimeMillis() to loaded
+                if (!loaded.unavailable && loaded.loadError == null && loaded.posts.isNotEmpty()) {
+                    val nowCacheMs = System.currentTimeMillis()
+                    val existingCache = topicDetailUiCache[topic.id]
+                    val mergedToCache = if (existingCache != null &&
+                        nowCacheMs - existingCache.first <= 90_000L &&
+                        existingCache.second.loadError == null &&
+                        existingCache.second.posts.isNotEmpty()
+                    ) {
+                        loaded.copy(posts = mergeTopicPosts(existingCache.second.posts, loaded.posts))
+                    } else {
+                        loaded
+                    }
+                    topicDetailUiCache[topic.id] = nowCacheMs to mergedToCache
                     while (topicDetailUiCache.size > 28) {
                         val eldestKey = topicDetailUiCache.keys.firstOrNull() ?: break
                         topicDetailUiCache.remove(eldestKey)
