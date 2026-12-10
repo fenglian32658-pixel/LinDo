@@ -16,6 +16,7 @@ import do_.linux.lindo.core.network.EchRoutingPolicy
 import do_.linux.lindo.core.network.EchRuntimeSnapshot
 import do_.linux.lindo.core.network.LinuxDoRepository
 import do_.linux.lindo.core.network.NetworkPolicyEngine
+import do_.linux.lindo.core.network.NetworkRecoveryPolicy
 import do_.linux.lindo.core.network.SilentVerifyPolicy
 import do_.linux.lindo.core.network.UserApiKeyAuthManager
 import do_.linux.lindo.core.network.decideEchGatewayRoute
@@ -461,5 +462,134 @@ class EchRoutingAndVerifyFixTest {
         )
         assertTrue(imported)
         assertEquals(nativeWebViewUa, UserApiKeyAuthManager.customUserAgent)
+    }
+
+    @Test
+    fun challengeLoopNetworkEnvClassifiesDirectVpnSystemProxyAndSideRouter() {
+        val prevProvider = NetworkPolicyEngine.liveRuntimeMetaProvider
+        try {
+            NetworkPolicyEngine.liveRuntimeMetaProvider = { Triple("Default", 1, "wifi|wlan0|192.168.0.2") }
+            EchRoutingPolicy.publishSnapshot(EchRuntimeSnapshot(supported = true, vpnActive = false, upstreamFakeIpDetected = false))
+            assertEquals(
+                do_.linux.lindo.core.network.ChallengeLoopNetworkEnv.DIRECT,
+                NetworkPolicyEngine.currentChallengeLoopNetworkEnv()
+            )
+
+            EchRoutingPolicy.publishSnapshot(EchRuntimeSnapshot(supported = true, vpnActive = true, upstreamFakeIpDetected = true))
+            assertEquals(
+                do_.linux.lindo.core.network.ChallengeLoopNetworkEnv.SIDE_ROUTER_FAKE_IP,
+                NetworkPolicyEngine.currentChallengeLoopNetworkEnv()
+            )
+
+            EchRoutingPolicy.publishSnapshot(EchRuntimeSnapshot(supported = true, vpnActive = true, upstreamFakeIpDetected = false))
+            assertEquals(
+                do_.linux.lindo.core.network.ChallengeLoopNetworkEnv.SYSTEM_PROXY,
+                NetworkPolicyEngine.currentChallengeLoopNetworkEnv()
+            )
+
+            NetworkPolicyEngine.liveRuntimeMetaProvider = { Triple("Default", 1, "wifi,vpn|tun0|198.18.0.2") }
+            assertEquals(
+                do_.linux.lindo.core.network.ChallengeLoopNetworkEnv.LOCAL_VPN,
+                NetworkPolicyEngine.currentChallengeLoopNetworkEnv()
+            )
+        } finally {
+            NetworkPolicyEngine.liveRuntimeMetaProvider = prevProvider
+            EchRoutingPolicy.resetForTest()
+        }
+    }
+
+    @Test
+    fun challengeLoopDetectorReplaysDiagnosticTimelineAndRespectsPerNetworkDismiss() {
+        val detector = do_.linux.lindo.core.network.ChallengeLoopDetector()
+        val t0 = 1_765_324_734_000L // 23:58:54
+        // Verify #1 passed at 23:58:54
+        detector.noteVerifyPassed(t0)
+        // 44s later challenge 429 -> only 1 pass so far, not yet a loop
+        assertFalse(detector.noteChallenge429(t0 + 44_000L))
+        // Verify #2 passed at 00:00:03 (+69s)
+        detector.noteVerifyPassed(t0 + 69_000L)
+        assertFalse(detector.isLoopDetected(t0 + 70_000L))
+        // 00:08:17 (+563s, within 10min of pass #2 and 15min of pass #1) -> loop detected!
+        assertTrue(detector.noteChallenge429(t0 + 563_000L))
+        assertTrue(detector.shouldShowHint("wifi|wlan0|192.168.0.2", t0 + 564_000L))
+        assertEquals(2, detector.recentChallenge429Count(t0 + 564_000L))
+        assertEquals(495L, detector.lastPassAgeSecs(t0 + 564_000L))
+
+        // Dismiss suppresses hint on same network for 24h, but re-enables on a different network
+        detector.dismissHint("wifi|wlan0|192.168.0.2", t0 + 565_000L)
+        assertFalse(detector.shouldShowHint("wifi|wlan0|192.168.0.2", t0 + 566_000L))
+        assertTrue(detector.shouldShowHint("cellular|rmnet0|10.0.0.1", t0 + 566_000L))
+    }
+
+    @Test
+    fun backgroundChallengeCooldownBlocksOnlyBackgroundReadsAndClearsOnForeground2xxOrVerifyPass() = runTest {
+        NetworkRecoveryPolicy.androidEnabled = true
+        UserApiKeyAuthManager.requireBrowserTransportOnly = true
+        UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit = true
+        var networkCalls = 0
+        UserApiKeyAuthManager.webViewHttpExecutor = { _, _, _, headers ->
+            networkCalls++
+            if (headers["Discourse-Background"] == "true") {
+                429 to "${CF_MITIGATED_CHALLENGE_PREFIX}<html><head><title>Just a moment...</title></head></html>"
+            } else {
+                200 to """{"topic_list":{"topics":[]},"users":[]}"""
+            }
+        }
+        try {
+            // 1. Background challenge-429 triggers background challenge cooldown
+            assertFailsWith<ApiReadException> {
+                LinuxDoRepository.fetchTopics(background = true)
+            }
+            assertEquals(1, networkCalls)
+            assertTrue(LinuxDoRepository.isBackgroundChallengeCooldownActive())
+
+            // 2. Subsequent background GET and MessageBus poll are short-circuited locally without hitting network
+            assertFailsWith<ApiReadException> {
+                LinuxDoRepository.fetchTopics(background = true)
+            }
+            val mb = LinuxDoRepository.pollMessageBus("client1", mapOf("/latest" to 1L))
+            assertEquals(403, mb?.first)
+            assertEquals(1, networkCalls, "Background reads must stay paused during background challenge cooldown")
+
+            // 3. Foreground request is NEVER blocked, and its healthy 2xx clears the cooldown immediately
+            val fgTopics = LinuxDoRepository.fetchTopics(background = false)
+            assertEquals(emptyList(), fgTopics)
+            assertEquals(2, networkCalls)
+            assertFalse(LinuxDoRepository.isBackgroundChallengeCooldownActive())
+
+            // 4. Re-arm cooldown and verify clearLocalChallengeRateLimitCooldown (verify pass) clears it too
+            LinuxDoRepository.noteBackgroundChallengeCooldown(isWrite = false)
+            assertTrue(LinuxDoRepository.isBackgroundChallengeCooldownActive())
+            LinuxDoRepository.clearLocalChallengeRateLimitCooldown()
+            assertFalse(LinuxDoRepository.isBackgroundChallengeCooldownActive())
+        } finally {
+            NetworkRecoveryPolicy.androidEnabled = false
+            UserApiKeyAuthManager.platformHandlesChallengeAndRateLimit = false
+            LinuxDoRepository.clearTransientRateLimit()
+        }
+    }
+
+    @Test
+    fun fetchTopicsRecognizesBothPinnedAndPinnedGloballyFlags() = runTest {
+        UserApiKeyAuthManager.requireBrowserTransportOnly = true
+        UserApiKeyAuthManager.webViewHttpExecutor = { _, _, _, _ ->
+            200 to """
+                {
+                  "users": [{"id": 1, "username": "neo", "avatar_template": "/a/{size}.png"}],
+                  "topic_list": {
+                    "topics": [
+                      {"id": 101, "title": "本地置顶", "posts_count": 10, "reply_count": 9, "pinned": true, "pinned_globally": false, "posters": [{"user_id": 1, "description": "Original Poster"}]},
+                      {"id": 102, "title": "全局已读置顶", "posts_count": 20, "reply_count": 19, "pinned": false, "pinned_globally": true, "posters": [{"user_id": 1, "description": "Original Poster"}]},
+                      {"id": 103, "title": "普通话题", "posts_count": 3, "reply_count": 2, "pinned": false, "pinned_globally": false, "posters": [{"user_id": 1, "description": "Original Poster"}]}
+                    ]
+                  }
+                }
+            """.trimIndent()
+        }
+        val topics = LinuxDoRepository.fetchTopics(background = false)
+        assertEquals(3, topics.size)
+        assertTrue(topics.first { it.id == 101 }.pinned)
+        assertTrue(topics.first { it.id == 102 }.pinned, "pinned_globally=true must be recognized as pinned even after Discourse auto-unpins")
+        assertFalse(topics.first { it.id == 103 }.pinned)
     }
 }

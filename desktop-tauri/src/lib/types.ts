@@ -124,6 +124,12 @@ export interface EchDesktopSnapshot {
   diagLine: string;
 }
 
+export interface ChallengeLoopHintEvent {
+  visible: boolean;
+  env: "tun" | "system_proxy" | "direct";
+  echMode: string;
+}
+
 export interface DiagRuntimeSnapshot {
   startupLog?: string;
   os: string;
@@ -143,6 +149,8 @@ export interface DiagRuntimeSnapshot {
   bgChallengeRemainMs: number;
   mediaCooldownRemainMs: number;
   challenge429Streak: number;
+  chl429RecentCount?: number;
+  lastPassAgeSecs?: number | null;
   verifyRound?: number;
   pendingConnectionRound?: number | null;
   verifyConsecutiveFailures?: number;
