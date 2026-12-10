@@ -436,7 +436,16 @@ jobs:
           IS_PRE: ${{ github.event.inputs.prerelease }}
         run: |
           TARGET_TAG="${INPUT_TAG:-$REF_NAME}"
-          PREV_TAG=$(git tag --list 'v*' --sort=-version:refname | grep -Fxv "$TARGET_TAG" | head -n1 || true)
+          IS_PRERELEASE="false"
+          if [ "$IS_PRE" = "true" ] || [[ "$TARGET_TAG" == *-* ]]; then
+            IS_PRERELEASE="true"
+          fi
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            PREV_TAG=$(git tag --list 'v*' --sort=-version:refname | grep -Fxv "$TARGET_TAG" | head -n1 || true)
+          else
+            # Formal releases diff against the previous stable release tag so beta commits stay in release notes.
+            PREV_TAG=$(git tag --list 'v*' --sort=-version:refname | grep -Fxv "$TARGET_TAG" | grep -v -- '-' | head -n1 || true)
+          fi
           RAW_NOTES_FILE="${RUNNER_TEMP}/raw-notes.md"
           NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
           # An annotated release tag can carry the exact user-facing notes used by both updaters.
@@ -471,23 +480,27 @@ jobs:
           mv ../SHA256SUMS.txt ./SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-          PRE_FLAG=""
-          if [ "$IS_PRE" = "true" ]; then
-            PRE_FLAG="--prerelease"
+          PRE_CREATE_FLAG=""
+          PRE_EDIT_FLAG=""
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            PRE_CREATE_FLAG="--prerelease"
+            PRE_EDIT_FLAG="--prerelease=true"
           fi
 
           if ! gh release view "$TARGET_TAG" --repo "$REPO" >/dev/null 2>&1; then
             gh release create "$TARGET_TAG" * \
               --repo "$REPO" \
+              --target "$GITHUB_SHA" \
               --title "Lindo ${TARGET_TAG}" \
               --notes-file "$NOTES_FILE" \
-              $PRE_FLAG
+              $PRE_CREATE_FLAG
           else
             gh release upload "$TARGET_TAG" * --repo "$REPO" --clobber
             gh release edit "$TARGET_TAG" \
               --repo "$REPO" \
               --title "Lindo ${TARGET_TAG}" \
-              --notes-file "$NOTES_FILE"
+              --notes-file "$NOTES_FILE" \
+              $PRE_EDIT_FLAG
           fi
 
   refresh-website:
