@@ -9916,7 +9916,9 @@ internal fun CommunityTopicReaderPane(
     val visibleFloorState = remember(readerListState, floorByPostId) {
         derivedStateOf {
             if (readerListState.firstVisibleItemIndex == 0) {
-                1
+                readerListState.layoutInfo.visibleItemsInfo.firstNotNullOfOrNull {
+                    floorByPostId[it.key as? Int]
+                } ?: 1
             } else {
                 readerListState.layoutInfo.visibleItemsInfo.asReversed().firstNotNullOfOrNull {
                     floorByPostId[it.key as? Int]
@@ -9946,7 +9948,7 @@ internal fun CommunityTopicReaderPane(
         val number = pendingJumpFloor ?: return@LaunchedEffect
         val index = resolveJumpPostIndex(posts, number)
         if (index != null) {
-            val itemIndex = index + 1
+            val itemIndex = if (index == 0 && posts[index].postNumber == 1) 0 else index + 1
             if (kotlin.math.abs(itemIndex - readerListState.firstVisibleItemIndex) <= 4) {
                 readerListState.animateScrollToItem(itemIndex)
             } else {

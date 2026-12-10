@@ -62,7 +62,11 @@ class VerificationModalLoginLayoutTest {
             waitForIdle()
             edt {
                 onNodeWithTag(VerificationModalTestTags.TOP_BAR).assertIsDisplayed()
-                onNodeWithTag(VerificationModalTestTags.HIDE_KEYBOARD_BUTTON).assertIsDisplayed().performClick()
+                onNodeWithTag(VerificationModalTestTags.HIDE_KEYBOARD_BUTTON).assertIsDisplayed()
+            }
+            captureVerificationScreenshot("mobile-login-topbar-hide-keyboard")
+            edt {
+                onNodeWithTag(VerificationModalTestTags.HIDE_KEYBOARD_BUTTON).performClick()
             }
             waitForIdle()
             assertEquals(1, hideClicks)

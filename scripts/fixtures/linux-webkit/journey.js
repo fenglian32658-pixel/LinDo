@@ -55,6 +55,22 @@
   };
 
   const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+  async function captureShot(name) {
+    const handler = window.webkit?.messageHandlers?.captureShot;
+    if (!handler) return;
+    await new Promise(resolve => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        window.__lindoResolveCapture = null;
+        resolve();
+      };
+      window.__lindoResolveCapture = done;
+      setTimeout(done, 4000);
+      requestAnimationFrame(() => requestAnimationFrame(() => handler.postMessage(name)));
+    });
+  }
   async function until(description, find) {
     for (let attempt = 0; attempt < 100; attempt++) {
       const found = find();
@@ -135,6 +151,7 @@
       assertNoGlyphOverlap(child, "dark nested reply");
       return true;
     });
+    await captureShot("linux-typography-dark");
 
     for (let i = 1; i <= 12; i++) {
       const dark = i % 2 === 0;
@@ -150,6 +167,7 @@
           assertNoGlyphOverlap(child, "light nested reply");
           return true;
         });
+        await captureShot("linux-typography-light");
       }
     }
     await until("reader interactive after switching", () => !document.documentElement.classList.contains("lindo-theme-switching") && childReply());

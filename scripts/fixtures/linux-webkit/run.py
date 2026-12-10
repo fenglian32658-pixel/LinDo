@@ -1,6 +1,7 @@
 """Drive the shipped frontend and Connect UserStyleSheet fix in Ubuntu's real WebKitGTK."""
 import functools
 import json
+import os
 import re
 import sys
 import threading
@@ -171,6 +172,33 @@ class FixtureHandler(SimpleHTTPRequestHandler):
         super().do_GET()
 
 
+def get_screenshot_dir():
+    raw = os.environ.get("UI_SCREENSHOT_DIR", "").strip()
+    if not raw:
+        return None
+    out_dir = Path(raw)
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        probe = out_dir / ".write-probe"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink(missing_ok=True)
+        return out_dir
+    except OSError as exc:
+        print(f"screenshot dir not writable ({out_dir}): {exc}", file=sys.stderr, flush=True)
+        return None
+
+
+def save_surface_png(surface, filename):
+    out_dir = get_screenshot_dir()
+    if out_dir is None or not HAS_CAIRO:
+        return None
+    out_path = out_dir / filename
+    surface.flush()
+    surface.write_to_png(str(out_path))
+    print(f"screenshot saved: {out_path}", flush=True)
+    return out_path
+
+
 def run_main_frontend_journey(port):
     manager = WebKit2.UserContentManager()
     manager.add_script(WebKit2.UserScript.new(
@@ -178,6 +206,7 @@ def run_main_frontend_journey(port):
         WebKit2.UserContentInjectedFrames.TOP_FRAME,
         WebKit2.UserScriptInjectionTime.START, None, None))
     manager.register_script_message_handler("testResult")
+    manager.register_script_message_handler("captureShot")
     view = WebKit2.WebView.new_with_user_content_manager(manager)
     window = Gtk.Window()
     window.set_default_size(1240, 820)
@@ -191,6 +220,31 @@ def run_main_frontend_journey(port):
 
     passed = False
     timed_out = False
+
+    def resolve_capture_in_js():
+        view.run_javascript("window.__lindoResolveCapture && window.__lindoResolveCapture()", None, None, None)
+
+    def on_shot_snapshot(web_view, async_result, shot_name):
+        try:
+            surface = web_view.get_snapshot_finish(async_result)
+            save_surface_png(surface, f"{shot_name}.png")
+        except Exception as exc:
+            print(f"WebKitGTK screenshot '{shot_name}' skipped: {exc}", file=sys.stderr, flush=True)
+        finally:
+            resolve_capture_in_js()
+
+    def handle_capture(_manager, message):
+        shot_name = re.sub(r"[^a-zA-Z0-9._-]", "_", message.get_js_value().to_string())
+        if HAS_CAIRO and get_screenshot_dir() is not None:
+            view.get_snapshot(
+                WebKit2.SnapshotRegion.VISIBLE,
+                WebKit2.SnapshotOptions.NONE,
+                None,
+                on_shot_snapshot,
+                shot_name,
+            )
+        else:
+            resolve_capture_in_js()
 
     def finish(_manager, message):
         nonlocal passed
@@ -209,6 +263,7 @@ def run_main_frontend_journey(port):
         Gtk.main_quit()
         return False
 
+    manager.connect("script-message-received::captureShot", handle_capture)
     manager.connect("script-message-received::testResult", finish)
     view.connect("web-process-terminated", lambda _, reason: fail(reason.value_nick))
     timeout_id = GLib.timeout_add_seconds(75, lambda: fail("no completion signal within 75 seconds", True))
@@ -229,7 +284,58 @@ def sample_rgb(surface, x, y):
     return int(r), int(g), int(b)
 
 
+def capture_connect_before_screenshot(port):
+    """Capture the unfixed Connect 3D flip-card fixture in real WebKitGTK for visual Before/After diff."""
+    if not HAS_CAIRO or get_screenshot_dir() is None:
+        return
+    view = WebKit2.WebView()
+    window = Gtk.Window()
+    window.set_default_size(1000, 320)
+    window.add(view)
+    window.show_all()
+    timed_out = False
+
+    def close_window(from_timeout=False):
+        nonlocal timed_out
+        if from_timeout:
+            timed_out = True
+        window.destroy()
+        Gtk.main_quit()
+        return False
+
+    def on_snapshot(web_view, async_result):
+        try:
+            surface = web_view.get_snapshot_finish(async_result)
+            save_surface_png(surface, "connect-before-no-fix.png")
+        except Exception as exc:
+            print(f"WebKitGTK Connect before-screenshot skipped: {exc}", file=sys.stderr, flush=True)
+        finally:
+            close_window()
+
+    def trigger_snapshot():
+        view.get_snapshot(
+            WebKit2.SnapshotRegion.VISIBLE,
+            WebKit2.SnapshotOptions.NONE,
+            None,
+            on_snapshot,
+        )
+        return False
+
+    def on_load_changed(_web_view, load_event):
+        if load_event == WebKit2.LoadEvent.FINISHED:
+            GLib.timeout_add(750, trigger_snapshot)
+
+    view.connect("load-changed", on_load_changed)
+    view.connect("web-process-terminated", lambda _, _reason: close_window())
+    timeout_id = GLib.timeout_add_seconds(20, lambda: close_window(True))
+    view.load_uri(f"http://127.0.0.1:{port}/__connect_veto_fixture__.html")
+    Gtk.main()
+    if not timed_out:
+        GLib.source_remove(timeout_id)
+
+
 def run_connect_veto_flip_test(port):
+    capture_connect_before_screenshot(port)
     connect_css = load_connect_fix_from_rust()
     manager = WebKit2.UserContentManager()
     sheet = WebKit2.UserStyleSheet.new(
@@ -267,6 +373,7 @@ def run_connect_veto_flip_test(port):
         nonlocal passed
         try:
             surface = web_view.get_snapshot_finish(async_result)
+            save_surface_png(surface, "connect-after-fix.png")
             px, py = coords["passCenter"]
             fx, fy = coords["failCenter"]
             pass_samples = [sample_rgb(surface, px + dx, py) for dx in (-20, 0, 20)]

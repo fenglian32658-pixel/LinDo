@@ -2,13 +2,15 @@
 # Lindo one-command local pre-release acceptance gate.
 # Usage:
 #   scripts/pre-release-check.sh                      # Full local acceptance suite
-#   scripts/pre-release-check.sh --quick              # Faster targeted Compose UI suite
-#   scripts/pre-release-check.sh --with-linux-webkit  # Also run Ubuntu 26.04 WebKitGTK Docker tests
-#   scripts/pre-release-check.sh --with-android-smoke # Also run adb UIAutomator smoke on connected device
+#   scripts/pre-release-check.sh --quick                    # Faster targeted Compose UI suite
+#   scripts/pre-release-check.sh --with-desktop-screenshots # Also capture Retina desktop UI screenshots via Chrome
+#   scripts/pre-release-check.sh --with-linux-webkit        # Also run Ubuntu 26.04 WebKitGTK Docker tests
+#   scripts/pre-release-check.sh --with-android-smoke       # Also run adb UIAutomator smoke on connected device
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 QUICK_MODE=false
+WITH_DESKTOP_SCREENSHOTS=false
 WITH_LINUX_WEBKIT=false
 WITH_ANDROID_SMOKE=false
 ANDROID_DEVICE=""
@@ -17,6 +19,10 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --quick)
       QUICK_MODE=true
+      shift
+      ;;
+    --with-desktop-screenshots)
+      WITH_DESKTOP_SCREENSHOTS=true
       shift
       ;;
     --with-linux-webkit)
@@ -122,6 +128,7 @@ check_linux_webkit_scripts() {
   bash -n scripts/test-linux-webkit.sh
   python3 -m py_compile scripts/fixtures/linux-webkit/run.py
   node --check scripts/fixtures/linux-webkit/journey.js
+  node --check scripts/capture-desktop-ui-screenshots.mjs
 }
 
 check_desktop_rust() {
@@ -164,6 +171,10 @@ run_gate "Desktop Rust unit tests (cargo test --locked --lib)" check_desktop_rus
 run_gate "native-ech Rust gateway tests (cargo test --locked)" check_native_ech_rust
 run_gate "Android Debug JVM unit tests (:composeApp:testDebugUnitTest)" check_android_unit
 run_gate "Compose UI E2E regressions (:composeApp:desktopTest)" check_compose_ui_e2e
+
+if [[ "$WITH_DESKTOP_SCREENSHOTS" == "true" ]]; then
+  run_gate "Desktop UI Retina screenshots (Chrome CDP)" node "$ROOT_DIR/scripts/capture-desktop-ui-screenshots.mjs"
+fi
 
 if [[ "$WITH_LINUX_WEBKIT" == "true" ]]; then
   run_gate "Real Ubuntu 26.04 WebKitGTK Docker regression" "$ROOT_DIR/scripts/test-linux-webkit.sh"

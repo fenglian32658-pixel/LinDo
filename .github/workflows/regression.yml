@@ -84,6 +84,13 @@ jobs:
       - name: Ubuntu 26.04 WebKitGTK reader, appearance, Connect and search
         if: runner.os == 'Linux'
         run: scripts/test-linux-webkit.sh
+      - name: Upload Linux WebKitGTK UI verification screenshots
+        if: always() && runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-verify-linux-webkit
+          path: build/ui-verify/linux-webkit/*.png
+          if-no-files-found: ignore
 
   android:
     name: Android unit and shared UI tests
@@ -118,6 +125,15 @@ jobs:
           java-version: "21"
           cache: gradle
       - name: Run Android unit tests and shared UI regressions on a virtual display
+        env:
+          LINDO_UI_SCREENSHOT_DIR: ${{ github.workspace }}/build/ui-verify/compose
         run: >
           xvfb-run -a ./gradlew --max-workers=1 -Pkotlin.compiler.execution.strategy=in-process
           :composeApp:testDebugUnitTest :composeApp:desktopTest --console=plain
+      - name: Upload Compose UI verification screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-verify-compose-mobile
+          path: build/ui-verify/compose/*.png
+          if-no-files-found: ignore

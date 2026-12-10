@@ -160,7 +160,9 @@ class TopicResumeFloorUiRegressionTest {
             edt {
                 onNodeWithTag("topic_resume_floor_pill").assertIsDisplayed()
                 onNodeWithText("已定位到上次查看的第 42 楼").assertIsDisplayed()
+                onNodeWithText("42 / 60 楼").assertIsDisplayed()
             }
+            captureVerificationScreenshot("mobile-issue3-resume-floor-42")
 
             // Re-entering the same topic at Floor #42 within 90s must hit topicDetailUiCache
             // with ZERO extra HTTP fetches (preventing 429 regression from repeat opens).
@@ -188,7 +190,11 @@ class TopicResumeFloorUiRegressionTest {
             waitUntil(timeoutMillis = 10_000L) {
                 edt { onAllNodesWithText("第 1 楼主楼正文内容", substring = true).fetchSemanticsNodes().isNotEmpty() }
             }
-            edt { onAllNodesWithTag("topic_resume_floor_pill").assertCountEquals(0) }
+            edt {
+                onAllNodesWithTag("topic_resume_floor_pill").assertCountEquals(0)
+                onNodeWithText("1 / 60 楼").assertIsDisplayed()
+            }
+            captureVerificationScreenshot("mobile-issue3-back-to-top-floor-1")
             waitUntil(timeoutMillis = 5_000L) {
                 TopicLastViewedFloorStore.get(9901) == 1
             }
