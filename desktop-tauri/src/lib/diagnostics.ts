@@ -54,6 +54,51 @@ let nextId = Date.now();
 let memoryEntries: DiagEntry[] | null = null;
 const listeners = new Set<() => void>();
 let persistTimer: ReturnType<typeof setTimeout> | null = null;
+const memoryCollectors = new Map<string, () => Record<string, number>>();
+
+export function registerDiagMemoryCollector(
+  name: string,
+  collector: () => Record<string, number>
+): void {
+  if (!name) return;
+  memoryCollectors.set(name, collector);
+}
+
+export function collectClientMemorySummary(): string {
+  const parts: string[] = [];
+  if (typeof performance !== "undefined") {
+    const mem = (performance as any).memory;
+    if (mem && typeof mem.usedJSHeapSize === "number" && typeof mem.totalJSHeapSize === "number") {
+      const usedMb = (mem.usedJSHeapSize / (1024 * 1024)).toFixed(1);
+      const totalMb = (mem.totalJSHeapSize / (1024 * 1024)).toFixed(1);
+      parts.push(`jsHeap=${usedMb}/${totalMb}MB`);
+    }
+  }
+  if (typeof document !== "undefined") {
+    const domNodes = document.getElementsByTagName("*").length;
+    const imgs = document.getElementsByTagName("img").length;
+    const videos = document.getElementsByTagName("video").length;
+    parts.push(`dom=${domNodes}(imgs=${imgs},videos=${videos})`);
+  }
+  for (const [name, fn] of memoryCollectors.entries()) {
+    try {
+      const metrics = fn();
+      const kv = Object.entries(metrics)
+        .filter(([, v]) => Number.isFinite(v))
+        .map(([k, v]) => {
+          if (k.toLowerCase().endsWith("bytes")) {
+            return `${k.slice(0, -5)}MB=${(v / (1024 * 1024)).toFixed(1)}`;
+          }
+          return `${k}=${v}`;
+        })
+        .join(",");
+      if (kv) parts.push(`${name}[${kv}]`);
+    } catch {
+      // isolate collector errors
+    }
+  }
+  return parts.join(" | ");
+}
 
 function ensureLoaded(): DiagEntry[] {
   if (memoryEntries !== null) return memoryEntries;
@@ -200,8 +245,13 @@ export function buildDiagReport(
       `CookieFlags  : _t=${snapshot.hasCookieT}, _forum_session=${snapshot.hasForumSession}, cf_clearance=${snapshot.hasCfClearance}${snapshot.cfClearanceAgeSecs != null ? ` (age=${snapshot.cfClearanceAgeSecs}s)` : ""}`,
       `VerifyPolicy : round=${snapshot.verifyRound ?? 0}, pendingConnectionRound=${snapshot.pendingConnectionRound ?? "-"}, fails=${snapshot.verifyConsecutiveFailures ?? 0}, cooldownRemainMs=${snapshot.verifyCooldownRemainMs ?? 0}, ineffectiveBreaker=${Boolean(snapshot.verifyIneffectiveBreaker)}, chl429=${snapshot.chl429RecentCount ?? 0}, lastPassAge=${snapshot.lastPassAgeSecs != null ? `${snapshot.lastPassAgeSecs}s` : "none"}`,
       `GuardState   : rateLimitRemainMs=${snapshot.rateLimitRemainMs}, fgChallengeRemainMs=${snapshot.fgChallengeRemainMs}, bgChallengeRemainMs=${snapshot.bgChallengeRemainMs}, mediaCooldownRemainMs=${snapshot.mediaCooldownRemainMs}, pacer=${snapshot.pacerRatePerSec ?? 0}/s, gen=${snapshot.sessionGeneration ?? 1}`,
-      `MediaCache   : entries=${snapshot.mediaCacheEntries}, bytes=${snapshot.mediaCacheBytes}`
+      `MediaCache   : entries=${snapshot.mediaCacheEntries}, bytes=${snapshot.mediaCacheBytes}`,
+      ...(snapshot.memoryDiag ? [`WindowsMem   : ${snapshot.memoryDiag}`] : [])
     );
+  }
+  const clientMem = collectClientMemorySummary();
+  if (clientMem) {
+    headerLines.push(`ClientMemory : ${clientMem}`);
   }
   headerLines.push(
     `Entries      : ${entries.length} (filter=${category || "ALL"}, errors=${errCount}, warns=${warnCount})`,

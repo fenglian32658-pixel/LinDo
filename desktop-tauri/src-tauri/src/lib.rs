@@ -456,9 +456,13 @@ async fn clear_read_history(engine: State<'_, Arc<BridgeEngine>>) -> Result<(), 
 
 #[tauri::command]
 async fn clear_local_caches(
+    #[cfg_attr(not(target_os = "windows"), allow(unused_variables))] app: AppHandle,
     engine: State<'_, Arc<BridgeEngine>>,
 ) -> Result<ClearLocalCachesResult, String> {
-    Ok(engine.clear_local_caches())
+    let result = engine.clear_local_caches();
+    #[cfg(target_os = "windows")]
+    win_webview_bridge::trim_webview_memory(&app);
+    Ok(result)
 }
 
 #[tauri::command]
@@ -1370,10 +1374,15 @@ async fn check_app_update() -> Result<DesktopUpdateInfo, String> {
 
 #[tauri::command]
 async fn get_diag_runtime_snapshot(
+    #[cfg_attr(not(target_os = "windows"), allow(unused_variables))] app: AppHandle,
     engine: State<'_, Arc<BridgeEngine>>,
 ) -> Result<DiagRuntimeSnapshot, String> {
     let mut snapshot = engine.diag_runtime_snapshot();
     snapshot.startup_log = std::fs::read_to_string(legacy::lindo_home_dir().join("startup.log")).unwrap_or_default();
+    #[cfg(target_os = "windows")]
+    {
+        snapshot.memory_diag = win_webview_bridge::collect_windows_memory_diag(&app).await;
+    }
     Ok(snapshot)
 }
 
@@ -1693,6 +1702,8 @@ fn focus_main_window(app: &AppHandle) {
     {
         let _ = app.show();
     }
+    #[cfg(target_os = "windows")]
+    win_webview_bridge::set_main_window_memory_low(app, false);
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.unminimize();
         let _ = w.show();
@@ -1862,6 +1873,10 @@ pub fn run() {
                     WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. }) => {
                         record_os_dropped_paths(paths);
                     }
+                    WindowEvent::Focused(true) => {
+                        #[cfg(target_os = "windows")]
+                        win_webview_bridge::set_main_window_memory_low(window.app_handle(), false);
+                    }
                     WindowEvent::CloseRequested { api, .. } => {
                         if platform_bridge::CAPS.close_main_exits_app {
                             let _ = api;
@@ -1880,6 +1895,8 @@ pub fn run() {
                                 return;
                             }
                             let _ = window.hide();
+                            #[cfg(target_os = "windows")]
+                            win_webview_bridge::set_main_window_memory_low(window.app_handle(), true);
                         }
                     }
                     _ => {}

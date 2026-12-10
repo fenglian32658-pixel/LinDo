@@ -160,6 +160,7 @@ export interface DiagRuntimeSnapshot {
   sessionGeneration?: number;
   mediaCacheEntries: number;
   mediaCacheBytes: number;
+  memoryDiag?: string | null;
   echState?: EchDesktopSnapshot;
 }
 

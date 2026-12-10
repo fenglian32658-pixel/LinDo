@@ -428,7 +428,14 @@ export const App: React.FC = () => {
       tabViews.delete(visibleTopic.id);
     } else if (visibleDetail?.id === visibleTopic.id && !visibleBusy && visibleDetail.posts.length) {
       const scrollTop = tabViews.get(visibleDetail.id)?.scrollTop;
+      tabViews.delete(visibleDetail.id);
       tabViews.set(visibleDetail.id, { detail: visibleDetail, onlyOp: visibleOnlyOp, summaryFilter: visibleFilteredSummary, scrollTop });
+      // Bound retained full TopicDetailModel snapshots in open-tab cache to cap heap growth.
+      while (tabViews.size > 12) {
+        const oldestTabId = tabViews.keys().next().value;
+        if (oldestTabId === undefined || oldestTabId === visibleDetail.id) break;
+        tabViews.delete(oldestTabId);
+      }
     }
   }, [preferences.keepOpenTopics, tabViews, visibleTopic?.id, visibleDetail, visibleError, visibleBusy, visibleOnlyOp, visibleFilteredSummary]);
   useEffect(() => {

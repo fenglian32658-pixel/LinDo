@@ -44,9 +44,9 @@ import type {
   UserPreferences,
   UserProfile,
 } from "./types";
-import { parseInternalTopicLink } from "./cooked";
+import { clearCookedMemoryCaches, parseInternalTopicLink } from "./cooked";
 import { extractUsernameFromAvatarUrl, resolveForumAssetUrl } from "./palette";
-import { diagLog } from "./diagnostics";
+import { diagLog, registerDiagMemoryCollector } from "./diagnostics";
 import { FORUM_CONNECTION_PENDING } from "./verificationStatus";
 import { parseForumTemplates } from "./composerTemplates";
 import {
@@ -560,6 +560,7 @@ export async function clearReadHistoryInRust(): Promise<void> {
 
 export async function clearLocalCachesInRust(): Promise<ClearLocalCachesResult> {
   clearTopicDetailCache();
+  clearCookedMemoryCaches();
   clearCachedConnectReport();
   userAvatarMemoryCache.clear();
   knownBadgesCache.clear();
@@ -941,8 +942,42 @@ const CANONICAL_NAME_BY_ID = new Map<number, string>([
 
 let categoryCatalog: CategoryMeta[] = [...CANONICAL_TOP_CATEGORIES, ...CANONICAL_DEFAULT_SUBS];
 let siteCanCreateTag = false;
+const MAX_USER_AVATAR_MEMORY_CACHE = 600;
+const MAX_FOLLOW_FEED_CURSORS = 24;
+const MAX_KNOWN_BADGES_CACHE = 400;
+const MAX_SHORT_FEED_CACHE = 20;
 const userAvatarMemoryCache = new Map<string, string>();
 const followFeedCursors = new Map<string, string>();
+
+function setBoundedMapEntry<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void {
+  if (map.has(key)) {
+    map.delete(key);
+  }
+  map.set(key, value);
+  while (map.size > maxSize) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
+export function getApiMemoryCacheStats(): {
+  topicDetails: number;
+  shortFeeds: number;
+  avatars: number;
+  badges: number;
+  followCursors: number;
+} {
+  return {
+    topicDetails: topicDetailMemoryCache.size,
+    shortFeeds: shortFeedCache.size,
+    avatars: userAvatarMemoryCache.size,
+    badges: knownBadgesCache.size,
+    followCursors: followFeedCursors.size,
+  };
+}
+
+registerDiagMemoryCollector("apiCache", () => getApiMemoryCacheStats());
 
 export function getCachedCategories(): CategoryMeta[] {
   return categoryCatalog;
@@ -1267,7 +1302,7 @@ export async function refreshCurrentUserSession(): Promise<{ profile: UserProfil
     moderator: Boolean(cu.moderator),
   };
   if (profile.avatarTemplate) {
-    userAvatarMemoryCache.set(profile.username.toLowerCase(), profile.avatarTemplate);
+    setBoundedMapEntry(userAvatarMemoryCache, profile.username.toLowerCase(), profile.avatarTemplate, MAX_USER_AVATAR_MEMORY_CACHE);
   }
   ensureNotificationOwner(profile.username);
   const rawUnread = Number(cu.all_unread_notifications_count ?? cu.unread_notifications ?? 0);
@@ -1336,7 +1371,7 @@ export function parseGrantedBadgeObj(
     isEarned: true,
   };
   if (badge.id > 0 && (target.name || obj.badge_name) && !isFirstGrant) {
-    knownBadgesCache.set(badge.id, badge);
+    setBoundedMapEntry(knownBadgesCache, badge.id, badge, MAX_KNOWN_BADGES_CACHE);
   }
   return badge;
 }
@@ -1466,7 +1501,7 @@ function mapTopicListEntry(t: any, usersMap: Map<number, any>): TopicSummary {
   const opUsername = String(opUser.username || t.last_poster_username || "linuxdo");
   const opTpl = String(opUser.avatar_template || "");
   if (opUsername && opTpl) {
-    userAvatarMemoryCache.set(opUsername.toLowerCase(), opTpl);
+    setBoundedMapEntry(userAvatarMemoryCache, opUsername.toLowerCase(), opTpl, MAX_USER_AVATAR_MEMORY_CACHE);
   }
 
   return {
@@ -1549,7 +1584,7 @@ export async function fetchTopicFeed(params: {
       const hasMore = Boolean(data?.extras?.has_more);
       const lastIso = postsArr.length > 0 ? String(postsArr[postsArr.length - 1]?.created_at || "") : "";
       if (!params.background && hasMore && lastIso) {
-        followFeedCursors.set(`${cursorKeyPrefix}${page + 1}`, lastIso);
+        setBoundedMapEntry(followFeedCursors, `${cursorKeyPrefix}${page + 1}`, lastIso, MAX_FOLLOW_FEED_CURSORS);
       }
       const seenTopics = new Set<number>();
       const mapped: TopicSummary[] = postsArr
@@ -1666,7 +1701,11 @@ export async function fetchTopicFeed(params: {
       : rawTopics.length >= (Number(data?.topic_list?.per_page) || 15),
   };
   if (page === 0 && topics.length > 0) {
-    shortFeedCache.set(url, { ts: Date.now(), data: result });
+    const nowMs = Date.now();
+    for (const [k, v] of shortFeedCache.entries()) {
+      if (nowMs - v.ts > SHORT_LIST_CACHE_TTL_MS) shortFeedCache.delete(k);
+    }
+    setBoundedMapEntry(shortFeedCache, url, { ts: nowMs, data: result }, MAX_SHORT_FEED_CACHE);
   }
   return result;
 }
@@ -1769,7 +1808,7 @@ export function parsePostModel(
   const username = String(p.username || "");
   const avatarTemplate = String(p.avatar_template || "");
   if (username && avatarTemplate) {
-    userAvatarMemoryCache.set(username.toLowerCase(), avatarTemplate);
+    setBoundedMapEntry(userAvatarMemoryCache, username.toLowerCase(), avatarTemplate, MAX_USER_AVATAR_MEMORY_CACHE);
   }
 
   const postNumber = Number(p.post_number || 1);
@@ -1883,7 +1922,7 @@ export function parsePostModel(
 }
 
 const TOPIC_DETAIL_CACHE_TTL_MS = 90_000;
-const TOPIC_DETAIL_CACHE_MAX = 28;
+const TOPIC_DETAIL_CACHE_MAX = 16;
 const topicDetailMemoryCache = new Map<number, { ts: number; detail: TopicDetailModel }>();
 let lastTopicTrackVisitAtMs = 0;
 
@@ -2068,8 +2107,12 @@ export function getCachedTopicDetail(topicId: number): TopicDetailModel | null {
 
 export function putCachedTopicDetail(detail: TopicDetailModel): void {
   if (!detail || detail.id <= 0 || detail.posts.length === 0) return;
+  const nowMs = Date.now();
+  for (const [k, v] of topicDetailMemoryCache.entries()) {
+    if (nowMs - v.ts > TOPIC_DETAIL_CACHE_TTL_MS) topicDetailMemoryCache.delete(k);
+  }
   topicDetailMemoryCache.delete(detail.id);
-  topicDetailMemoryCache.set(detail.id, { ts: Date.now(), detail });
+  topicDetailMemoryCache.set(detail.id, { ts: nowMs, detail });
   while (topicDetailMemoryCache.size > TOPIC_DETAIL_CACHE_MAX) {
     const oldestKey = topicDetailMemoryCache.keys().next().value;
     if (oldestKey === undefined) break;
@@ -3090,7 +3133,7 @@ export async function fetchNotificationsPage(
     for (const cand of candidates) {
       const s = String(cand || "").trim();
       if (s && s !== "系统" && !CONSOLIDATED_COUNT_RE.test(s)) {
-        userAvatarMemoryCache.set(s.toLowerCase(), tpl);
+        setBoundedMapEntry(userAvatarMemoryCache, s.toLowerCase(), tpl, MAX_USER_AVATAR_MEMORY_CACHE);
         break;
       }
     }
@@ -4038,7 +4081,7 @@ export async function fetchPublicUserProfile(username: string): Promise<PublicUs
   const resolvedUsername = String(u.username || clean);
   const avatarTemplate = String(u.avatar_template || "");
   if (avatarTemplate) {
-    userAvatarMemoryCache.set(resolvedUsername.toLowerCase(), avatarTemplate);
+    setBoundedMapEntry(userAvatarMemoryCache, resolvedUsername.toLowerCase(), avatarTemplate, MAX_USER_AVATAR_MEMORY_CACHE);
   }
 
   const websiteUrl = String(u.website || "").trim();

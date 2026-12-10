@@ -244,7 +244,7 @@ select:disabled {
   }
 }
 .lindo-avatar-halo {
-  will-change: transform, opacity;
+  /* Promote only while animating instead of pinning permanent GPU backing textures for offscreen avatars */
 }
 .lindo-avatar-halo-blue {
   box-shadow: 0 0 9px 1.5px rgba(0, 174, 255, 0.52), 0 0 3.5px 0.5px rgba(0, 174, 255, 0.34);
@@ -260,11 +260,16 @@ html.lindo-scrolling .lindo-avatar-anim,
 html.lindo-pane-animating .lindo-avatar-anim {
   visibility: hidden !important;
 }
-html.lindo-reduce-motion .lindo-avatar-anim {
+html.lindo-reduce-motion .lindo-avatar-anim,
+html.lindo-page-hidden .lindo-avatar-anim {
   display: none !important;
 }
 html.lindo-scrolling .lindo-avatar-halo,
-html.lindo-pane-animating .lindo-avatar-halo {
+html.lindo-pane-animating .lindo-avatar-halo,
+html.lindo-page-hidden .lindo-avatar-halo,
+html.lindo-page-hidden .lindo-title-holo,
+html.lindo-page-hidden .lindo-shimmer::after,
+html.lindo-page-hidden .lindo-spin-concentric {
   animation-play-state: paused;
 }
 html.lindo-reduce-motion .lindo-avatar-halo {
@@ -286,9 +291,9 @@ html.lindo-reduce-motion .lindo-title-holo {
   }
 }
 
-/* Skip layout/paint of offscreen post floors ONLY during the 200ms split-pane collapse/expand animation
-   (keeps normal scroll offsetTop 100% exact while making collapse/expand <0.3ms/frame at 144Hz) */
-html.lindo-pane-animating .lindo-offscreen-floor {
+/* Skip layout/paint & GPU tile allocation for far-offscreen floors on Windows WebView2 and during split-pane transitions */
+html.lindo-pane-animating .lindo-offscreen-floor,
+html[data-platform="windows"] .lindo-offscreen-floor {
   content-visibility: auto;
   contain-intrinsic-size: auto 220px;
 }
@@ -871,6 +876,29 @@ html:not(.dark) .lindo-cooked ins {
   max-width: 100%;
   height: auto;
   max-height: 440px;
+}
+
+.lindo-media-load-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-primary);
+  background-color: var(--subtle-surface);
+  border: 0.5px solid var(--hairline);
+  cursor: pointer;
+  transition: background-color 120ms ease, opacity 120ms ease;
+}
+.lindo-media-load-btn:hover:not(:disabled) {
+  background-color: var(--hover-overlay);
+}
+.lindo-media-load-btn:disabled {
+  opacity: 0.65;
+  cursor: default;
 }
 
 @keyframes lindo-img-skeleton-shimmer {
