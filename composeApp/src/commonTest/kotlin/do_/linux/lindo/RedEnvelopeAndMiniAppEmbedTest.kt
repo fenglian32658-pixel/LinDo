@@ -92,4 +92,43 @@ class RedEnvelopeAndMiniAppEmbedTest {
             )
         )
     }
+
+    @Test
+    fun oneboxExtractsCoverPreviewImageAndIgnoresSiteIcon() {
+        val withCover = DiscourseAstParser.parseCookedHtml(
+            """
+            <aside class="onebox allowlistedgeneric" data-onebox-src="https://fm.example.com/">
+              <header class="source">
+                <img src="https://fm.example.com/favicon.ico" class="site-icon" width="32" height="32">
+                <a href="https://fm.example.com/">李志 FM</a>
+              </header>
+              <article class="onebox-body">
+                <div class="aspect-image-full-size"><img src="https://fm.example.com/og-cover.jpg" class="thumbnail"></div>
+                <h3><a href="https://fm.example.com/">李志 FM</a></h3>
+                <p>李志 黑胶在线播放器</p>
+              </article>
+            </aside>
+            """.trimIndent()
+        )
+        val cardWithCover = withCover.filterIsInstance<do_.linux.lindo.core.render.PostBlockNode.OneboxCard>().single()
+        assertEquals("https://fm.example.com/og-cover.jpg", cardWithCover.imageUrl)
+
+        val faviconOnly = DiscourseAstParser.parseCookedHtml(
+            """
+            <aside class="onebox allowlistedgeneric" data-onebox-src="https://example.com/article">
+              <header class="source">
+                <img src="https://example.com/favicon.ico" class="site-icon" width="32" height="32">
+                <a href="https://example.com/article">example.com</a>
+              </header>
+              <article class="onebox-body">
+                <img src="https://example.com/small-icon.png" class="site-icon">
+                <h3><a href="https://example.com/article">仅文字卡片</a></h3>
+                <p>没有 OG 大图</p>
+              </article>
+            </aside>
+            """.trimIndent()
+        )
+        val cardNoCover = faviconOnly.filterIsInstance<do_.linux.lindo.core.render.PostBlockNode.OneboxCard>().single()
+        kotlin.test.assertNull(cardNoCover.imageUrl)
+    }
 }

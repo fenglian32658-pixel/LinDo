@@ -925,13 +925,19 @@ html:not(.dark) .lindo-cooked ins {
   margin: 0 0.06em;
 }
 
-.lindo-cooked img.site-icon {
+.lindo-cooked img.site-icon,
+.lindo-cooked aside.onebox header.source img {
   display: inline-block;
   width: 15px;
   height: 15px;
+  max-width: 15px;
+  max-height: 15px;
+  min-width: 0;
+  min-height: 0;
   border-radius: 3px;
   border: none;
   margin: 0 5px 0 0;
+  padding: 0;
   vertical-align: -2px;
   background: transparent;
   cursor: inherit;
@@ -1008,7 +1014,7 @@ html:not(.dark) .lindo-cooked ins {
   max-width: 100%;
 }
 
-.lindo-cooked img.lindo-img-loading {
+.lindo-cooked img.lindo-img-loading:where(:not(.emoji):not(.avatar):not(.site-icon):not(.onebox-avatar):not(.favicon)) {
   display: block;
   width: min(100%, var(--lindo-img-w, 100%), calc(440px * var(--lindo-img-ar, 100)));
   max-width: 100%;
@@ -1052,7 +1058,7 @@ html:not(.dark) .lindo-cooked img.lindo-img-loading {
   animation: lindo-img-fade-in 180ms ease-out;
 }
 
-.lindo-cooked img.lindo-img-error {
+.lindo-cooked img.lindo-img-error:where(:not(.emoji):not(.avatar):not(.site-icon):not(.onebox-avatar):not(.favicon)) {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1066,6 +1072,10 @@ html:not(.dark) .lindo-cooked img.lindo-img-loading {
   font-size: 12px;
   line-height: 1.4;
   animation: none;
+}
+
+.lindo-cooked img[data-lindo-icon-error="1"] {
+  display: none !important;
 }
 
 html.lindo-reduce-motion .lindo-cooked img.lindo-img-loading {
@@ -1522,6 +1532,10 @@ html:not(.dark) .lindo-cooked aside.onebox[data-special-kind="cdk"] {
   font-size: 0.9em;
   color: var(--ink-secondary);
   margin: 0.25em 0 0;
+}
+.lindo-cooked aside.onebox .onebox-body img:not(.site-icon):not(.emoji):not(.avatar):not(.favicon) {
+  max-height: 320px;
+  border-radius: 8px;
 }
 
 .lindo-cooked .lindo-table-wrap,

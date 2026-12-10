@@ -1178,6 +1178,21 @@ export function prepareCookedHtml(
     const titleHint = onebox.querySelector("h3, h4")?.textContent || "";
     const spec = classifyForumSpecialEmbed(rawSrc, { hintTitle: titleHint });
     if (spec) {
+      // Upgrade thumbnail-less special oneboxes (e.g. cdk.linux.do / credit.linux.do / mini-apps)
+      // into our native interactive card (matching Mobile PostRichContent) so missing favicons
+      // or sparse Discourse onebox markup never render as awkward oversized blocks.
+      const hasCoverThumb = Boolean(
+        onebox.querySelector(".onebox-body img:not(.site-icon):not(.emoji):not(.avatar):not(.favicon)")
+      );
+      if (!hasCoverThumb) {
+        const rawDesc = (onebox.querySelector(".onebox-body p")?.textContent || "")
+          .replace(/\s+/g, " ")
+          .trim();
+        const effectiveSpec =
+          rawDesc && rawDesc.length <= 64 ? { ...spec, subtitle: rawDesc } : spec;
+        onebox.replaceWith(buildSpecialEmbedCard(doc, rawSrc, effectiveSpec));
+        return;
+      }
       onebox.setAttribute("data-special-kind", spec.kind);
       if (spec.compactPanel) {
         onebox.setAttribute("data-compact-panel", "1");

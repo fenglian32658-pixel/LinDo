@@ -456,6 +456,26 @@ export function markCookedImageLoaded(img: HTMLImageElement): void {
   img.classList.add("lindo-img-loaded");
 }
 
+function isSmallDecorativeCookedImage(img: HTMLImageElement): boolean {
+  const cls = img.classList;
+  if (
+    cls.contains("site-icon") ||
+    cls.contains("favicon") ||
+    cls.contains("emoji") ||
+    cls.contains("avatar") ||
+    cls.contains("onebox-avatar") ||
+    cls.contains("badge-icon") ||
+    cls.contains("flair-icon") ||
+    cls.contains("user-flair") ||
+    cls.contains("d-icon")
+  ) {
+    return true;
+  }
+  return Boolean(
+    img.closest("aside.onebox header.source, aside.quote .title, .badge-category__wrapper, .hashtag-cooked")
+  );
+}
+
 export function markCookedImageError(img: HTMLImageElement): void {
   img.classList.remove(
     "lindo-img-loading",
@@ -469,6 +489,16 @@ export function markCookedImageError(img: HTMLImageElement): void {
   img.style.removeProperty("aspect-ratio");
   img.style.removeProperty("--lindo-img-w");
   img.style.removeProperty("--lindo-img-ar");
+  // Decorative icons (onebox site-icon/favicon, emoji, avatars) and onebox thumbnails must NEVER
+  // blow up into a 160x72 dashed error slab when a remote icon fails to load — hide cleanly instead.
+  if (
+    isSmallDecorativeCookedImage(img) ||
+    (img.classList.contains("thumbnail") && Boolean(img.closest("aside.onebox")))
+  ) {
+    img.classList.remove("lindo-img-error");
+    img.setAttribute("data-lindo-icon-error", "1");
+    return;
+  }
   img.classList.add("lindo-img-error");
 }
 
@@ -595,6 +625,26 @@ export function observeCookedForumImages(container: HTMLElement | null): () => v
         externalSkeletonObserver.observe(img);
         observedExternal.push(img);
       }
+    }
+  }
+
+  // 1b. Hide broken external onebox favicons/site-icons cleanly so broken images never clutter onebox headers
+  const decorativeIcons = Array.from(
+    container.querySelectorAll<HTMLImageElement>(
+      "aside.onebox header.source img:not([data-lindo-src]), img.site-icon:not([data-lindo-src])"
+    )
+  );
+  for (const icon of decorativeIcons) {
+    const srcAttr = icon.getAttribute("src") || "";
+    if (!srcAttr || srcAttr.startsWith("data:image/gif")) continue;
+    if (icon.complete && icon.naturalWidth === 0) {
+      icon.setAttribute("data-lindo-icon-error", "1");
+    } else if (!icon.complete) {
+      const onIconError = () => {
+        icon.setAttribute("data-lindo-icon-error", "1");
+      };
+      icon.addEventListener("error", onIconError, { once: true });
+      cleanups.push(() => icon.removeEventListener("error", onIconError));
     }
   }
 

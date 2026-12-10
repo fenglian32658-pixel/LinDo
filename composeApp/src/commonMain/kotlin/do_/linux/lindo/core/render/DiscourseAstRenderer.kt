@@ -502,8 +502,19 @@ object DiscourseAstParser {
                         .ifBlank { node.text().removePrefix(title).trim().take(180) }
                     val domain = node.selectFirst("header .source, header a")?.text().orEmpty()
                         .ifBlank { runCatching { URI(safeLink).host.orEmpty() }.getOrDefault("") }
-                    val thumb = node.selectFirst("img.thumbnail, .onebox-body img")?.let {
-                        safeUrl(it.attr("src").ifBlank { it.attr("data-src") }, allowMailto = false)
+                    val thumb = node.selectFirst(
+                        ".onebox-body .aspect-image-full-size img, .onebox-body .aspect-image img, .onebox-body img.onebox-full-image, .onebox-body img.thumbnail, .onebox-body img:not(.site-icon):not(.emoji):not(.avatar):not(.onebox-avatar):not(.favicon)"
+                    )?.let { imgEl ->
+                        val cls = imgEl.classNames()
+                        val isDecorative = cls.any {
+                            it.equals("site-icon", ignoreCase = true) ||
+                                it.equals("avatar", ignoreCase = true) ||
+                                it.equals("onebox-avatar", ignoreCase = true) ||
+                                it.equals("emoji", ignoreCase = true) ||
+                                it.equals("favicon", ignoreCase = true)
+                        }
+                        if (isDecorative) null
+                        else safeUrl(imgEl.attr("src").ifBlank { imgEl.attr("data-src") }, allowMailto = false)
                     }
                     if (safeLink.isNotBlank()) {
                         result += PostBlockNode.OneboxCard(

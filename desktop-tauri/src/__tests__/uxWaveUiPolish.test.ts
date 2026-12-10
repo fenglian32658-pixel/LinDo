@@ -569,6 +569,7 @@ describe("Desktop UX Wave Polish (Items 3, 4, 5, 7)", () => {
       ],
     };
     const onToggleFeedCollapse = vi.fn();
+    const onCloseTopic = vi.fn();
     const el = mount(
       React.createElement(TopicReaderPane, {
         summary,
@@ -584,6 +585,7 @@ describe("Desktop UX Wave Polish (Items 3, 4, 5, 7)", () => {
         feedCollapsed: false,
         onToggleFeedCollapse,
         onBack: vi.fn(),
+        onCloseTopic,
         onRefresh: vi.fn(),
         onToggleOnlyOp: vi.fn(),
         onAppendPosts: vi.fn(),
@@ -600,10 +602,25 @@ describe("Desktop UX Wave Polish (Items 3, 4, 5, 7)", () => {
     const header = el.querySelector("header")!;
     expect(header.textContent).toBe("话题");
     const toggleBtn = header.querySelector<HTMLButtonElement>('button[aria-label="收起左侧列表"]')!;
+    const titleRegion = header.querySelector<HTMLElement>('[data-reader-title-region="1"]')!;
+    const closeBtn = header.querySelector<HTMLButtonElement>('button[aria-label="关闭当前帖子"]')!;
     expect(toggleBtn).not.toBeNull();
+    expect(titleRegion).not.toBeNull();
+    expect(closeBtn).not.toBeNull();
+    // Collapse-left button matches the clean transparent close icon button (no circular hover bg)
+    expect(toggleBtn.className).toContain("lindo-reader-close");
+    expect(toggleBtn.className).not.toContain("lindo-interactive");
+    expect(toggleBtn.className).not.toContain("rounded-full");
+    // Close button sits on the right end of the title pill, after the flex-1 min-w-0 title region
+    expect(titleRegion.className).toContain("flex-1");
+    expect(titleRegion.className).toContain("min-w-0");
+    expect(Boolean(toggleBtn.compareDocumentPosition(titleRegion) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+    expect(Boolean(titleRegion.compareDocumentPosition(closeBtn) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
     act(() => {
       toggleBtn.click();
+      closeBtn.click();
     });
     expect(onToggleFeedCollapse).toHaveBeenCalledOnce();
+    expect(onCloseTopic).toHaveBeenCalledOnce();
   });
 });

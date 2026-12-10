@@ -1220,7 +1220,7 @@ private fun PostRichContentBody(
                     .border(0.5.dp, palette.hairline, RoundedCornerShape(12.dp))
                     .clickable { onOpenLink(node.url) }
                     .padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 if (node.domain.isNotBlank()) {
                     Text(
@@ -1230,6 +1230,45 @@ private fun PostRichContentBody(
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1
                     )
+                }
+                val coverUrl = node.imageUrl?.trim().orEmpty()
+                if (coverUrl.isNotEmpty()) {
+                    var coverFailed by remember(coverUrl) { mutableStateOf(false) }
+                    var coverAspectRatio by remember(coverUrl) { mutableStateOf<Float?>(null) }
+                    if (!coverFailed) {
+                        val platformCtx = LocalPlatformContext.current
+                        val densityVal = androidx.compose.ui.platform.LocalDensity.current.density
+                        val coverReq = remember(platformCtx, coverUrl, densityVal) {
+                            ImageRequest.Builder(platformCtx)
+                                .data(coverUrl)
+                                .size(coil3.size.Size((560 * densityVal).toInt(), (260 * densityVal).toInt()))
+                                .precision(coil3.size.Precision.INEXACT)
+                                .build()
+                        }
+                        val effectiveRatio = (coverAspectRatio ?: (16f / 9f)).coerceIn(1.1f, 2.4f)
+                        AsyncImage(
+                            model = coverReq,
+                            contentDescription = node.title,
+                            contentScale = ContentScale.Crop,
+                            filterQuality = FilterQuality.Medium,
+                            onSuccess = { success ->
+                                val w = success.result.image.width
+                                val h = success.result.image.height
+                                if (w > 0 && h > 0) {
+                                    coverAspectRatio = w.toFloat() / h.toFloat()
+                                }
+                            },
+                            onError = { coverFailed = true },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .aspectRatio(effectiveRatio)
+                                .heightIn(max = 220.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(palette.cardSurface.copy(alpha = 0.45f))
+                                .border(0.5.dp, palette.hairline, RoundedCornerShape(8.dp))
+                                .testTag("onebox_cover_image")
+                        )
+                    }
                 }
                 Text(
                     text = node.title,

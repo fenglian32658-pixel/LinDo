@@ -499,7 +499,7 @@ function ToolbarTopicTitle({ title }: { title: string }) {
       aria-expanded={expanded}
       title={title}
       onClick={() => setExpanded(!expanded)}
-      className="min-w-0 text-left text-[13px] font-semibold leading-5 text-[var(--ink-primary)]"
+      className="min-w-0 max-w-full shrink text-left text-[13px] font-semibold leading-5 text-[var(--ink-primary)]"
     >
       <span className={expanded ? "line-clamp-6 whitespace-normal [overflow-wrap:anywhere] py-1" : "block truncate"}>
         {title}
@@ -2329,7 +2329,7 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
         className="lindo-reader-header-track flex items-center justify-between gap-2 px-3 py-1.5"
         style={{ maxWidth: "940px" }}
       >
-        <div className="lindo-glass-pill no-scrollbar flex min-h-9 min-w-0 flex-1 items-center gap-2 overflow-x-auto whitespace-nowrap px-3" style={{ borderRadius: 18 }}>
+        <div className="lindo-glass-pill flex min-h-9 min-w-0 flex-1 items-center gap-2 px-3" style={{ borderRadius: 18 }}>
           {onToggleFeedCollapse && (
             <button
               type="button"
@@ -2337,8 +2337,8 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
               title={feedCollapsed ? "展开左侧列表 (⌘\\)" : "收起左侧列表，居中阅读 (⌘\\)"}
               aria-label={feedCollapsed ? "展开左侧列表" : "收起左侧列表"}
               aria-pressed={feedCollapsed}
-              className="lindo-no-drag lindo-interactive -ml-1.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-full"
-              style={{ color: feedCollapsed ? "var(--brand-gold)" : "var(--ink-secondary)" }}
+              className="lindo-no-drag lindo-reader-close -ml-1 flex h-8 w-8 shrink-0 items-center justify-center"
+              style={feedCollapsed ? { color: "var(--brand-gold)" } : undefined}
             >
               {feedCollapsed ? (
                 <LinDoIcons.PanelLeftOpen size={16} />
@@ -2373,63 +2373,74 @@ export const TopicReaderPane: React.FC<TopicReaderPaneProps> = ({
             </button>
           ) : null}
 
-          {onCloseTopic && (
-            <button type="button" aria-label="关闭当前帖子" title="关闭当前帖子" onClick={onCloseTopic}
-              className="lindo-no-drag lindo-reader-close -ml-1.5 flex h-8 w-8 shrink-0 items-center justify-center">
-              <LinDoIcons.Close size={16} />
-            </button>
-          )}
-          {headlineAboveToolbar && topicTitle && topicTitle !== `话题 #${summary.id}` ? (
-            <ToolbarTopicTitle key={summary.id} title={topicTitle} />
-          ) : !onlyOpFilter && !(summaryFilter && onToggleSummaryFilter) && (
-            <span className="inline-flex items-center gap-1.5 text-[13px] font-semibold text-[var(--ink-primary)]">
-              {isPrivateMessage && <LinDoIcons.Mail size={13.5} />}
-              {readerLabel}
-            </span>
-          )}
-
-          {onlyOpFilter && (
-            <button
-              type="button"
-              onClick={onToggleOnlyOp}
-              className="lindo-no-drag ml-1 rounded-full px-2 py-0.5 text-[11px] font-semibold cursor-pointer"
-              style={{
-                backgroundColor: "var(--active-chip-bg)",
-                color: "var(--active-chip-text)",
-              }}
-            >
-              只看楼主 ×
-            </button>
-          )}
-          {summaryFilter && onToggleSummaryFilter && (
-            <button
-              type="button"
-              onClick={onToggleSummaryFilter}
-              className="lindo-no-drag ml-1 rounded-full px-2 py-0.5 text-[11px] font-semibold cursor-pointer"
-              style={{
-                backgroundColor: "var(--active-chip-bg)",
-                color: "var(--active-chip-text)",
-              }}
-            >
-              热门回复 ×
-            </button>
-          )}
-          {detail?.acceptedAnswerPostNumber && (
-            <button
-              type="button"
-              onClick={() => jumpToFloor(detail.acceptedAnswerPostNumber!)}
-              title={`跳转到最佳解答 #${detail.acceptedAnswerPostNumber}`}
-              className="lindo-no-drag ml-1 inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium tabular-nums transition-opacity hover:opacity-85 cursor-pointer"
-              style={{
-                backgroundColor: "var(--solved-bg)",
-                color: "var(--solved-fg)",
-              }}
-            >
-              <LinDoIcons.CheckCircleFilled size={11.5} />
-              <span>已解答 · #{detail.acceptedAnswerPostNumber}</span>
-              <span className="text-[10px] leading-none opacity-70" aria-hidden="true">
-                ↓
+          <div
+            data-reader-title-region="1"
+            className="no-scrollbar flex min-w-0 flex-1 items-center gap-2 overflow-x-auto whitespace-nowrap pr-2"
+          >
+            {headlineAboveToolbar && topicTitle && topicTitle !== `话题 #${summary.id}` ? (
+              <ToolbarTopicTitle key={summary.id} title={topicTitle} />
+            ) : !onlyOpFilter && !(summaryFilter && onToggleSummaryFilter) && (
+              <span className="inline-flex shrink-0 items-center gap-1.5 text-[13px] font-semibold text-[var(--ink-primary)]">
+                {isPrivateMessage && <LinDoIcons.Mail size={13.5} />}
+                {readerLabel}
               </span>
+            )}
+
+            {onlyOpFilter && (
+              <button
+                type="button"
+                onClick={onToggleOnlyOp}
+                className="lindo-no-drag ml-1 shrink-0 rounded-full px-2 py-0.5 text-[11px] font-semibold cursor-pointer"
+                style={{
+                  backgroundColor: "var(--active-chip-bg)",
+                  color: "var(--active-chip-text)",
+                }}
+              >
+                只看楼主 ×
+              </button>
+            )}
+            {summaryFilter && onToggleSummaryFilter && (
+              <button
+                type="button"
+                onClick={onToggleSummaryFilter}
+                className="lindo-no-drag ml-1 shrink-0 rounded-full px-2 py-0.5 text-[11px] font-semibold cursor-pointer"
+                style={{
+                  backgroundColor: "var(--active-chip-bg)",
+                  color: "var(--active-chip-text)",
+                }}
+              >
+                热门回复 ×
+              </button>
+            )}
+            {detail?.acceptedAnswerPostNumber && (
+              <button
+                type="button"
+                onClick={() => jumpToFloor(detail.acceptedAnswerPostNumber!)}
+                title={`跳转到最佳解答 #${detail.acceptedAnswerPostNumber}`}
+                className="lindo-no-drag ml-1 inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium tabular-nums transition-opacity hover:opacity-85 cursor-pointer"
+                style={{
+                  backgroundColor: "var(--solved-bg)",
+                  color: "var(--solved-fg)",
+                }}
+              >
+                <LinDoIcons.CheckCircleFilled size={11.5} />
+                <span>已解答 · #{detail.acceptedAnswerPostNumber}</span>
+                <span className="text-[10px] leading-none opacity-70" aria-hidden="true">
+                  ↓
+                </span>
+              </button>
+            )}
+          </div>
+
+          {onCloseTopic && (
+            <button
+              type="button"
+              aria-label="关闭当前帖子"
+              title="关闭当前帖子"
+              onClick={onCloseTopic}
+              className="lindo-no-drag lindo-reader-close -mr-1 flex h-8 w-8 shrink-0 items-center justify-center"
+            >
+              <LinDoIcons.Close size={16} />
             </button>
           )}
         </div>

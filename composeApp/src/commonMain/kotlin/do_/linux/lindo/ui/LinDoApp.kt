@@ -9534,11 +9534,7 @@ internal fun CommunityTopicReaderPane(
                     FeedPaneCollapseHeaderButton(
                         isFeedPaneCollapsed = isFeedPaneCollapsed,
                         onClick = onToggleFeedPaneCollapse,
-                        modifier = if (isAndroidRuntime) {
-                            Modifier.size(42.dp).floatingGlass(palette, CircleShape)
-                        } else {
-                            Modifier.size(48.dp)
-                        }
+                        modifier = Modifier.size(if (isAndroidRuntime) 42.dp else 48.dp)
                     )
                 }
             }
@@ -11338,10 +11334,6 @@ internal fun CommunityTopicReaderPane(
                     Spacer(modifier = Modifier.width(8.dp))
                 }
 
-                if (onCloseTopic != null) {
-                    ReaderCloseButton(size = 36.dp, onClick = onCloseTopic)
-                    Spacer(modifier = Modifier.width(6.dp))
-                }
                 if (showCollapsedTitleInTopBar) {
                     Box(
                         modifier = Modifier
@@ -11370,6 +11362,11 @@ internal fun CommunityTopicReaderPane(
                         fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = palette.inkPrimary,
                         modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis
                     )
+                }
+
+                if (onCloseTopic != null) {
+                    Spacer(modifier = Modifier.width(8.dp))
+                    ReaderCloseButton(size = 36.dp, onClick = onCloseTopic)
                 }
 
                 Spacer(modifier = Modifier.width(6.dp))
@@ -12479,21 +12476,16 @@ internal fun CommunityTopicReaderPane(
                     FeedPaneCollapseHeaderButton(
                         isFeedPaneCollapsed = isFeedPaneCollapsed,
                         onClick = onToggleFeedPaneCollapse,
-                        modifier = Modifier
-                            .size(42.dp)
-                            .floatingGlass(palette, CircleShape)
+                        modifier = Modifier.size(42.dp)
                     )
                 }
 
-                if (onCloseTopic != null) {
-                    ReaderCloseButton(size = 42.dp, onClick = onCloseTopic)
-                }
                 val centerGlassShape = if (showCollapsedTitleInTopBar && expandTopBarTitle) {
                     RoundedCornerShape(20.dp)
                 } else {
                     CircleShape
                 }
-                Box(
+                Row(
                     modifier = Modifier
                         .weight(1f)
                         .heightIn(min = 42.dp)
@@ -12507,10 +12499,12 @@ internal fun CommunityTopicReaderPane(
                             }
                         }
                         .padding(
-                            horizontal = 14.dp,
-                            vertical = if (showCollapsedTitleInTopBar && expandTopBarTitle) 9.dp else 0.dp
+                            start = 14.dp,
+                            end = if (onCloseTopic != null) 6.dp else 14.dp,
+                            top = if (showCollapsedTitleInTopBar && expandTopBarTitle) 9.dp else 0.dp,
+                            bottom = if (showCollapsedTitleInTopBar && expandTopBarTitle) 9.dp else 0.dp
                         ),
-                    contentAlignment = Alignment.CenterStart
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
                     if (showCollapsedTitleInTopBar) {
                         Text(
@@ -12520,7 +12514,8 @@ internal fun CommunityTopicReaderPane(
                             fontWeight = FontWeight.Bold,
                             color = palette.inkPrimary,
                             maxLines = if (expandTopBarTitle) 6 else 1,
-                            overflow = TextOverflow.Ellipsis
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
                         )
                     } else {
                         Text(
@@ -12533,8 +12528,13 @@ internal fun CommunityTopicReaderPane(
                             fontWeight = FontWeight.SemiBold,
                             color = palette.inkPrimary,
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
                         )
+                    }
+                    if (onCloseTopic != null) {
+                        Spacer(modifier = Modifier.width(8.dp))
+                        ReaderCloseButton(size = 32.dp, onClick = onCloseTopic)
                     }
                 }
 
@@ -13153,12 +13153,28 @@ private fun FeedPaneCollapseHeaderButton(
     modifier: Modifier = Modifier.size(48.dp)
 ) {
     val palette = LocalPalette.current
-    IconButton(onClick = onClick, modifier = modifier.testTag("reader_toggle_feed_pane_btn")) {
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val pressed by interaction.collectIsPressedAsState()
+    val focused by interaction.collectIsFocusedAsState()
+    val tint = when {
+        isFeedPaneCollapsed -> palette.brandGold
+        pressed || focused -> palette.inkPrimary
+        hovered -> androidx.compose.ui.graphics.lerp(palette.inkSecondary, palette.inkPrimary, 0.6f)
+        else -> palette.inkSecondary
+    }
+    Box(
+        modifier = modifier
+            .testTag("reader_toggle_feed_pane_btn")
+            .pointerHoverIcon(PointerIcon.Hand)
+            .clickable(interactionSource = interaction, indication = null, role = Role.Button, onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
         Icon(
             imageVector = if (isFeedPaneCollapsed) LinDoIcons.PanelLeftOpen else LinDoIcons.PanelLeftClose,
             contentDescription = if (isFeedPaneCollapsed) "展开话题列表" else "收起话题列表",
             modifier = Modifier.size(21.dp),
-            tint = palette.inkPrimary
+            tint = tint
         )
     }
 }

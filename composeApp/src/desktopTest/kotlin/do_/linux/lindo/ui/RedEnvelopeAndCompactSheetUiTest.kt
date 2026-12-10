@@ -82,4 +82,55 @@ class RedEnvelopeAndCompactSheetUiTest {
             assertEquals(1, backClicks)
             assertEquals(1, externalClicks)
         }
+
+    @Test
+    fun externalOneboxRendersCoverPreviewImageAndRoutesClickToLink() =
+        runDesktopComposeUiTest(width = 412, height = 840) {
+            val pngBytes = java.io.ByteArrayOutputStream().also { out ->
+                val img = java.awt.image.BufferedImage(160, 90, java.awt.image.BufferedImage.TYPE_INT_ARGB)
+                javax.imageio.ImageIO.write(img, "png", out)
+            }.toByteArray()
+            val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+            server.createContext("/og-cover.png") { ex ->
+                ex.responseHeaders.add("Content-Type", "image/png")
+                ex.sendResponseHeaders(200, pngBytes.size.toLong())
+                ex.responseBody.use { it.write(pngBytes) }
+            }
+            server.start()
+            val coverUrl = "http://127.0.0.1:${server.address.port}/og-cover.png"
+            try {
+                val opened = mutableListOf<String>()
+                val nodes = DiscourseAstParser.parseCookedHtml(
+                    """
+                    <aside class="onebox allowlistedgeneric" data-onebox-src="https://fm.example.com/">
+                      <header class="source">
+                        <img src="https://fm.example.com/favicon.ico" class="site-icon" width="32" height="32">
+                        <a href="https://fm.example.com/">李志 FM</a>
+                      </header>
+                      <article class="onebox-body">
+                        <div class="aspect-image-full-size"><img src="$coverUrl" class="thumbnail"></div>
+                        <h3><a href="https://fm.example.com/">李志 FM</a></h3>
+                        <p>李志 黑胶在线播放器</p>
+                      </article>
+                    </aside>
+                    """.trimIndent()
+                )
+                setContent {
+                    PostRichContent(
+                        nodes = nodes,
+                        palette = LocalPalette.current,
+                        onOpenLink = { opened += it }
+                    )
+                }
+                waitForIdle()
+                edt {
+                    onNodeWithTag("onebox_cover_image", useUnmergedTree = true).assertIsDisplayed()
+                    onNodeWithText("李志 黑胶在线播放器", useUnmergedTree = true).assertIsDisplayed()
+                    onNodeWithText("李志 FM", substring = true).performClick()
+                }
+                assertEquals(listOf("https://fm.example.com/"), opened)
+            } finally {
+                server.stop(0)
+            }
+        }
 }

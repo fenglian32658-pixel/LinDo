@@ -8,6 +8,7 @@ import {
   isCompactForumPanelUrl,
   prepareCookedHtml,
 } from "../lib/cooked";
+import { markCookedImageError } from "../lib/forumMedia";
 import { TopicReaderPane } from "../components/TopicReaderPane";
 import type { TopicDetailModel, TopicSummary } from "../lib/types";
 
@@ -301,6 +302,58 @@ describe("Red envelope, CDK & LINUX DO mini-app rendering and click routing", ()
       container.remove();
       vi.unstubAllGlobals();
     }
+  });
+
+  it("upgrades thumbnail-less CDK oneboxes into native cards and never blows up failed onebox site-icons", () => {
+    const html = `
+      <aside class="onebox allowlistedgeneric" data-onebox-src="https://cdk.linux.do/receive/abc123">
+        <header class="source">
+          <img src="https://linux.do/uploads/default/original/1X/favicon.ico" class="site-icon" width="32" height="32">
+          <a href="https://cdk.linux.do/receive/abc123">cdk.linux.do</a>
+        </header>
+        <article class="onebox-body">
+          <h3><a href="https://cdk.linux.do/receive/abc123">LINUX DO CDK</a></h3>
+          <p>Linux Do 社区 CDK 快速分享平台 - 让分享变得更简单</p>
+        </article>
+      </aside>
+      <aside class="onebox allowlistedgeneric" data-onebox-src="https://example.com/post">
+        <header class="source">
+          <img src="https://linux.do/uploads/default/original/1X/other-favicon.ico" class="site-icon" width="32" height="32">
+          <a href="https://example.com/post">example.com</a>
+        </header>
+        <article class="onebox-body">
+          <h3><a href="https://example.com/post">普通外部链接卡片</a></h3>
+          <p>普通站点描述</p>
+        </article>
+      </aside>
+    `;
+    const out = prepareCookedHtml(html);
+    const doc = new DOMParser().parseFromString(out, "text/html");
+
+    // 1. Thumbnail-less CDK onebox upgrades into native CDK card (matching Mobile)
+    const cdkCard = doc.querySelector<HTMLAnchorElement>('a.lindo-special-card[data-special-kind="cdk"]');
+    expect(cdkCard).not.toBeNull();
+    expect(cdkCard?.getAttribute("href")).toBe("https://cdk.linux.do/receive/abc123");
+    expect(cdkCard?.getAttribute("data-compact-panel")).toBe("1");
+    expect(cdkCard?.textContent).toContain("LINUX DO CDK");
+    expect(cdkCard?.textContent).toContain("Linux Do 社区 CDK 快速分享平台");
+    expect(cdkCard?.textContent).toContain("领取");
+
+    // 2. Ordinary onebox stays as aside.onebox, and failed site-icon hides cleanly instead of getting 160x72 lindo-img-error
+    const normalOnebox = doc.querySelector<HTMLElement>('aside.onebox[data-onebox-href="https://example.com/post"]');
+    expect(normalOnebox).not.toBeNull();
+    const siteIcon = normalOnebox!.querySelector<HTMLImageElement>("img.site-icon")!;
+    expect(siteIcon).not.toBeNull();
+    markCookedImageError(siteIcon);
+    expect(siteIcon.classList.contains("lindo-img-error")).toBe(false);
+    expect(siteIcon.getAttribute("data-lindo-icon-error")).toBe("1");
+
+    // 3. Regular content images still receive lindo-img-error on load failure
+    const contentImg = doc.createElement("img");
+    contentImg.src = "https://cdn.example.com/photo.png";
+    markCookedImageError(contentImg);
+    expect(contentImg.classList.contains("lindo-img-error")).toBe(true);
+    expect(contentImg.getAttribute("data-lindo-icon-error")).toBeNull();
   });
 
   it("keeps compact window mode, new-window handling, and ecosystem cookie cleanup aligned across macOS, Windows, and Linux", () => {
