@@ -79,6 +79,32 @@ const MAX_MEDIA_CACHE_TOTAL_BYTES: usize = 36 * 1024 * 1024;
 /// Prevents huge uploaded videos/GIFs from multiplying 6-8x across WebView2 + Rust IPC heaps.
 pub(crate) const MAX_MEDIA_BRIDGE_FETCH_BYTES: usize = 12 * 1024 * 1024;
 
+static MAIN_WINDOW_ACTIVE: AtomicBool = AtomicBool::new(true);
+static NET_ENV_WAKE: OnceLock<tokio::sync::Notify> = OnceLock::new();
+
+fn net_env_wake() -> &'static tokio::sync::Notify {
+    NET_ENV_WAKE.get_or_init(tokio::sync::Notify::new)
+}
+
+pub fn set_main_window_active(active: bool) {
+    let prev = MAIN_WINDOW_ACTIVE.swap(active, Ordering::AcqRel);
+    if active && !prev {
+        net_env_wake().notify_one();
+    }
+}
+
+pub(crate) fn net_env_poll_interval(
+    window_active: bool,
+    has_native_path_monitor: bool,
+) -> Duration {
+    match (window_active, has_native_path_monitor) {
+        (true, true) => Duration::from_secs(20),
+        (true, false) => Duration::from_secs(15),
+        (false, true) => Duration::from_secs(60),
+        (false, false) => Duration::from_secs(45),
+    }
+}
+
 /// Stops Discourse's internal MessageBus on hidden bridge pages immediately and re-checks for 12s
 /// in case deferred Ember bundles boot after initial DOM ready. Never runs on `/challenge`.
 const QUIET_DISCOURSE_MESSAGE_BUS_JS: &str = r#"try {
@@ -1445,13 +1471,25 @@ impl BridgeEngine {
             let _ = eng.ensure_ready(false).await;
         });
 
-        // Adaptive network / proxy / VPN watcher (3s poll, zero-cost when idle) for macOS & Windows:
-        // heals stale rate-limit / challenge cooldowns across ALL routing modes (including `system_default`)!
+        // Adaptive network / proxy / VPN watcher (backed off: 15–20s active, 45–60s hidden/unfocused;
+        // macOS also receives instant `nw_path_monitor_t` interface/VPN callbacks).
         let eng_net = Arc::clone(self);
         tauri::async_runtime::spawn(async move {
+            let has_native_path_monitor = cfg!(target_os = "macos");
             let mut last_sig = crate::ech_desktop::detect_net_env().signature();
+            let mut last_probe_at = Instant::now();
             loop {
-                tokio::time::sleep(Duration::from_secs(3)).await;
+                let active = MAIN_WINDOW_ACTIVE.load(Ordering::Acquire);
+                let delay = net_env_poll_interval(active, has_native_path_monitor);
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    _ = net_env_wake().notified() => {
+                        if last_probe_at.elapsed() < Duration::from_secs(5) {
+                            continue;
+                        }
+                    }
+                }
+                last_probe_at = Instant::now();
                 let new_sig = crate::ech_desktop::detect_net_env().signature();
                 if new_sig != last_sig {
                     last_sig = new_sig.clone();
@@ -6082,7 +6120,7 @@ impl BridgeEngine {
         self.verify_internal(app, SiteWindow::ImportedAccount(&cookie_str), is_dark).await
     }
 
-    pub async fn open_forum_web_panel(&self, url: &str, is_dark: bool) -> Result<(), String> {
+    pub async fn open_forum_web_panel(&self, url: &str, is_dark: bool, compact: bool) -> Result<(), String> {
         let generation = self.session_generation.load(Ordering::Acquire);
         let initialized = self.inner.lock().unwrap().initialized;
         if !initialized {
@@ -6095,7 +6133,7 @@ impl BridgeEngine {
         if generation != self.session_generation.load(Ordering::Acquire) {
             return Err("账号已变更，请重新打开网页".into());
         }
-        native_call("openBrowser", json!({ "url": url, "dark": is_dark }), 10).await?;
+        native_call("openBrowser", json!({ "url": url, "dark": is_dark, "compact": compact }), 10).await?;
         Ok(())
     }
 }
@@ -7086,5 +7124,13 @@ mod tests {
             BridgeEngine::decide_login_probe_recovery(Some("denied"), false, false, false, 0),
             LoginProbeRecoveryAction::Fail(_)
         ));
+    }
+
+    #[test]
+    fn net_env_poll_interval_backs_off_when_hidden_or_using_native_path_monitor() {
+        assert_eq!(net_env_poll_interval(true, false), Duration::from_secs(15));
+        assert_eq!(net_env_poll_interval(true, true), Duration::from_secs(20));
+        assert_eq!(net_env_poll_interval(false, false), Duration::from_secs(45));
+        assert_eq!(net_env_poll_interval(false, true), Duration::from_secs(60));
     }
 }

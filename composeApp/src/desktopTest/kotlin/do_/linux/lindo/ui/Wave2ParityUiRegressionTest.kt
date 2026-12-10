@@ -1132,7 +1132,7 @@ class Wave2ParityUiRegressionTest {
                 assertEquals("https://connect.linux.do/", actions.last())
                 list.performScrollToNode(hasText("账号管理"))
                 onNodeWithText("账号与偏好设置").assertDoesNotExist()
-                val support = listOf("问题与建议反馈", "诊断与崩溃日志", "检查更新", "关于 Lindo")
+                val support = listOf("问题与建议反馈", "诊断与崩溃日志", "检查更新", "Beta 版本", "关于 Lindo")
                 list.performScrollToNode(hasText(support.last()))
                 val positions = support.map { onNodeWithText(it).fetchSemanticsNode().boundsInRoot.top }
                 assertTrue(positions.zipWithNext().all { (a, b) -> a < b })

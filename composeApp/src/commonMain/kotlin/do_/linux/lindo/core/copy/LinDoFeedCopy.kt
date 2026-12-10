@@ -23,7 +23,7 @@ enum class LinDoFeedCopy(override val text: String) : LinDoCopyEntry {
     SWITCH_TO_DARK_MODE_DESC("切换至深色模式"),
 
     // 话题排序与热门周期
-    SORT_LATEST("最新"),
+    SORT_LATEST("动态"),
     SORT_TOP("热门"),
     SORT_NEW("新帖"),
     SORT_UNREAD("未读"),
@@ -48,6 +48,8 @@ enum class LinDoFeedCopy(override val text: String) : LinDoCopyEntry {
     CLEAR_CATEGORY_FILTER_LABEL("清除分类筛选"),
     CLEAR_TAG_FILTER_LABEL("清除标签筛选"),
     NEW_ACTIVITY_BANNER("{0} 条新动态"),
+    NEW_TOPICS_BANNER("{0} 篇新帖"),
+    NEW_UNREAD_BANNER("{0} 条未读更新"),
     EMPTY_TOPICS("暂无话题"),
     PINNED_BADGE("置顶"),
 
