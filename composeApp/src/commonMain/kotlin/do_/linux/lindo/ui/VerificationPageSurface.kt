@@ -52,6 +52,7 @@ internal object VerificationModalTestTags {
     const val PROGRESS = "verify_modal_progress"
     const val REFRESH_BUTTON = "verify_modal_refresh_button"
     const val CLOSE_BUTTON = "verify_modal_close_button"
+    const val HIDE_KEYBOARD_BUTTON = "verify_modal_hide_keyboard_button"
     const val RECOVERY_FOOTER = "verify_modal_recovery_footer"
     const val RECOVERY_RELOAD_BUTTON = "verify_modal_recovery_reload_button"
     const val ERROR_OVERLAY = "verify_modal_error_overlay"
@@ -194,6 +195,7 @@ internal fun VerificationModalScaffold(
     onErrorSecondaryAction: (() -> Unit)? = null,
     onReload: () -> Unit,
     onDismiss: () -> Unit,
+    topBarAction: (@Composable RowScope.() -> Unit)? = null,
     headerExtraContent: (@Composable ColumnScope.() -> Unit)? = null,
     content: @Composable () -> Unit
 ) {
@@ -218,7 +220,8 @@ internal fun VerificationModalScaffold(
                 host = host,
                 surfaceBg = surfaceBg,
                 onReload = onReload,
-                onDismiss = onDismiss
+                onDismiss = onDismiss,
+                extraAction = topBarAction
             )
             if (!verifying) {
                 HorizontalDivider(thickness = 0.5.dp, color = palette.hairline)
@@ -308,7 +311,8 @@ internal fun WebModalTopBar(
     host: String,
     surfaceBg: Color,
     onReload: () -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    extraAction: (@Composable RowScope.() -> Unit)? = null
 ) {
     val palette = LocalPalette.current
     val resolvedTitle = title.trim().ifBlank { if (verifying) "安全确认" else host.trim() }
@@ -417,6 +421,7 @@ internal fun WebModalTopBar(
                     .weight(1f)
                     .padding(horizontal = 4.dp)
             )
+            extraAction?.invoke(this)
             IconButton(
                 onClick = onReload,
                 modifier = Modifier

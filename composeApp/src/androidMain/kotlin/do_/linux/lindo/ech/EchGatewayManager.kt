@@ -1348,7 +1348,7 @@ object EchGatewayManager {
         )
         val prevActiveCount = if (EchRoutingPolicy.snapshot.active) EchRoutingPolicy.snapshot.echHandshakeCount else 0L
         EchRoutingPolicy.publishSnapshot(snap)
-        if (snap.active && prevActiveCount == 0L && snap.echHandshakeCount > 0L) {
+        if (snap.active && snap.stickyIp.isNotBlank() && prevActiveCount == 0L && snap.echHandshakeCount > 0L) {
             LinDoDiagnosticLogger.info(
                 DiagnosticCategory.NETWORK,
                 "EchGateway",

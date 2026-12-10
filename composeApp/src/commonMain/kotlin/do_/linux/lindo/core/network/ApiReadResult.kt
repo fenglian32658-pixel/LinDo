@@ -147,11 +147,44 @@ private fun normalizeGuestAuthMessage(serverMsg: String?): String? {
     return if (isGenericDiscourseDenial) LinDoNetworkCopy.GUEST_CONTENT_LOGIN_REQUIRED.text else trimmed
 }
 
+private val LOCAL_GATEWAY_502_PREFIXES = listOf(
+    "DoH unavailable and OS DNS failed for ",
+    "DoH unavailable under bypass_vpn for ",
+    "OS DNS yielded no clean public addresses for ",
+    "upstream boringssl connect ",
+    "upstream boringssl ECH rejected for ",
+    "upstream tcp connect ",
+    "upstream tls handshake timeout for ",
+    "upstream ECH connect exhausted retries for ",
+    "pooled h2 send ",
+    "h2 coalesced send ",
+    "h2 handshake: ",
+    "h2 sender ready: ",
+    "h2 send",
+    "http1 handshake: ",
+    "http1 ready: ",
+    "http1 send",
+    "system bridge ",
+    "system h2 ",
+    "system http1 "
+)
+
+/**
+ * Returns true when an HTTP 502 response was synthesized locally by the in-app ECH / TLS gateway
+ * before reaching `linux.do` (plain-text error prefix, never HTML or Discourse JSON).
+ */
+internal fun isLocalGatewayTransportFailure502(status: Int, rawBody: String?): Boolean {
+    if (status != 502 || rawBody.isNullOrBlank()) return false
+    val trimmed = rawBody.trimStart()
+    if (trimmed.startsWith("<") || trimmed.startsWith("{") || trimmed.startsWith("[")) return false
+    return LOCAL_GATEWAY_502_PREFIXES.any { trimmed.startsWith(it) }
+}
+
 internal fun checkedApiBody(response: Pair<Int, String>?, retryAfterHeader: String? = null): String {
     if (response == null || response.first == 0) throw ApiReadException(ApiFailureKind.Connection)
     val (status, rawBody) = response
-    // The in-app gateway wraps a local DNS failure in HTTP 502 before it reaches the site.
-    if (status == 502 && rawBody.startsWith("DoH unavailable and OS DNS failed for ")) {
+    // The in-app gateway wraps local DNS/TLS/ECH transport failures in HTTP 502 before reaching the site.
+    if (isLocalGatewayTransportFailure502(status, rawBody)) {
         throw ApiReadException(ApiFailureKind.Connection)
     }
     val body = rawBody.removePrefix(CF_MITIGATED_CHALLENGE_PREFIX)

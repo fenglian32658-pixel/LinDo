@@ -54,6 +54,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -710,7 +711,19 @@ class MainActivity : ComponentActivity() {
     @Volatile
     private var lastApiWebViewRebuildAtMs: Long = 0L
     @Volatile
+    private var lastApiWebViewRouteSignature: String = ""
+    @Volatile
     private var pendingTransportRecycleOnNextUse: Boolean = false
+
+    private fun currentApiWebViewRouteSignature(): String {
+        val snap = do_.linux.lindo.core.network.EchRoutingPolicy.snapshot
+        return do_.linux.lindo.core.network.ApiWebViewRecyclePolicy.buildRouteSignature(
+            echActive = snap.active,
+            echListenPort = snap.listenPort,
+            echBridgePort = snap.okhttpBridgePort,
+            networkSignature = activeTransportSignature
+        )
+    }
     private data class PendingHttpMeta(
         val isBackground: Boolean,
         val isRead: Boolean,
@@ -2450,10 +2463,25 @@ class MainActivity : ComponentActivity() {
                 return@withLock true
             }
             val now = System.currentTimeMillis()
+            val routeSigNow = currentApiWebViewRouteSignature()
+            val hasReadyHealthy = apiWebView != null && apiWebViewReady.isCompleted && apiWebViewOriginHealthy
+            if (do_.linux.lindo.core.network.ApiWebViewRecyclePolicy.shouldSkipRedundantNetworkRecycle(
+                    reason = reason,
+                    hasReadyHealthyWebView = hasReadyHealthy,
+                    currentRouteSignature = routeSigNow,
+                    lastBuiltRouteSignature = lastApiWebViewRouteSignature,
+                    lastRebuildAtMs = lastApiWebViewRebuildAtMs,
+                    nowMs = now
+                )
+            ) {
+                pendingTransportRecycleOnNextUse = false
+                return@withLock true
+            }
             if (!force && apiWebView != null && apiWebViewReady.isCompleted && now - lastApiWebViewRebuildAtMs < 2_500L) {
                 return@withLock true
             }
             lastApiWebViewRebuildAtMs = now
+            lastApiWebViewRouteSignature = routeSigNow
             pendingTransportRecycleOnNextUse = false
             consecutiveBridgeFailures.set(0)
             val pendingHttpCount = pendingHttpCallbacks.size
@@ -2553,6 +2581,7 @@ class MainActivity : ComponentActivity() {
                     activeProfileCookieManager = newCm
                     lastProfileRotateAtMs = now
                     lastApiWebViewRebuildAtMs = now
+                    lastApiWebViewRouteSignature = currentApiWebViewRouteSignature()
                     pendingTransportRecycleOnNextUse = false
                     consecutiveBridgeFailures.set(0)
                     consecutiveTimeoutBlackholeCount.set(0)
@@ -2990,6 +3019,7 @@ class MainActivity : ComponentActivity() {
             }
             apiWebView = wv
             apiWebViewGeneration = nextWebViewGeneration
+            lastApiWebViewRouteSignature = currentApiWebViewRouteSignature()
             attachApiWebViewInTinyHost(wv)
             val dm = resources.displayMetrics
             val viewportW = dm.widthPixels.coerceAtLeast(360)
@@ -3645,7 +3675,18 @@ class MainActivity : ComponentActivity() {
             return 0 to "[BRIDGE_DIAG:rebuild_aborted] ${buildKotlinDiagContext()}"
         }
 
-        if (bridgeResult != null && bridgeResult!!.first > 0) {
+        val isLocalGateway502 = bridgeResult != null &&
+            do_.linux.lindo.core.network.isLocalGatewayTransportFailure502(bridgeResult!!.first, bridgeResult!!.second)
+        if (isLocalGateway502) {
+            if (do_.linux.lindo.core.network.EchRoutingPolicy.snapshot.active) {
+                do_.linux.lindo.ech.EchGatewayManager.rotateStickyIpAsync()
+            }
+            LinDoDiagnosticLogger.warn(
+                DiagnosticCategory.NETWORK,
+                "WebViewBridge",
+                "Local ECH gateway returned 502 transport failure -> rotating sticky IP (body=${bridgeResult!!.second.take(120)})"
+            )
+        } else if (bridgeResult != null && bridgeResult!!.first > 0) {
             consecutiveBridgeFailures.set(0)
             consecutiveTimeoutBlackholeCount.set(0)
             if (bridgeResult!!.first in 200..299 && !isChallengeResponse(bridgeResult)) {
@@ -5370,8 +5411,15 @@ class MainActivity : ComponentActivity() {
                 "App resumed after ${pausedMs / 1000L}s (reapedStale=$reapedStale, pendingHttp=${pendingHttpCallbacks.size}, net=${activeTransportSignature.ifBlank { "none" }}, gen=$apiWebViewGeneration)"
             )
         }
-        if (pausedMs >= 300_000L) {
-            // 深度休眠满 5 分钟：标记在下次发请求前内存级无损刷新常驻 apiWebView（保留 CookieManager 全部票据），防止复用僵尸连接超时
+        val nowResumeMs = System.currentTimeMillis()
+        if (do_.linux.lindo.core.network.ApiWebViewRecyclePolicy.shouldArmLongResumeRecycle(
+                pausedAtMs = pausedAt,
+                pausedMs = pausedMs,
+                lastRebuildAtMs = lastApiWebViewRebuildAtMs,
+                nowMs = nowResumeMs
+            )
+        ) {
+            // 深度休眠满 5 分钟且唤醒期间尚未因切网完成重建：标记在下次发请求前无损刷新常驻 apiWebView，防止复用僵尸连接超时
             pendingTransportRecycleOnNextUse = true
         }
         if (pausedMs >= 60_000L) {
@@ -5571,6 +5619,17 @@ internal fun AndroidWebLoginModal(
     val palette = LocalPalette.current
     val surfaceColorArgb = verificationModalSurfaceColor(palette, verifying).toArgb()
     val isDark = palette.isDark
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    val imeVisible = androidx.compose.foundation.layout.WindowInsets.ime.getBottom(density) > 0
+    val imeVisibleLatest by androidx.compose.runtime.rememberUpdatedState(imeVisible)
+
+    fun dismissSoftKeyboard(targetView: android.view.View?) {
+        val v = targetView ?: return
+        runCatching {
+            val imm = v.context.getSystemService(Context.INPUT_METHOD_SERVICE) as? android.view.inputmethod.InputMethodManager
+            imm?.hideSoftInputFromWindow(v.windowToken, 0)
+        }
+    }
 
     var webViewRecreationKey by remember(initialUrl) { androidx.compose.runtime.mutableIntStateOf(0) }
     var loadTrigger by remember(initialUrl) { androidx.compose.runtime.mutableIntStateOf(0) }
@@ -5819,6 +5878,13 @@ internal fun AndroidWebLoginModal(
                 "SiteVerify",
                 "Visible verification page opened (webViewPkg=${webViewPkg?.packageName}, webViewVer=${webViewPkg?.versionName}, profile=${MainActivity.currentProfileName()}, suffix=${BrowserEnvironmentReset.activeDataDirectorySuffix}, target=${LinDoDiagnosticLogger.sanitizeUrl(startUrl)})"
             )
+        } else if (login) {
+            val webViewPkg = androidx.webkit.WebViewCompat.getCurrentWebViewPackage(context)
+            LinDoDiagnosticLogger.info(
+                DiagnosticCategory.AUTH,
+                "WebLogin",
+                "Visible login page opened (host=$host, webViewPkg=${webViewPkg?.packageName}, webViewVer=${webViewPkg?.versionName}, sdk=${android.os.Build.VERSION.SDK_INT})"
+            )
         }
         onDispose {
             probeEvents.close()
@@ -5828,6 +5894,12 @@ internal fun AndroidWebLoginModal(
                     DiagnosticCategory.NETWORK,
                     "SiteVerify",
                     "Visible verification page closed (visibleMs=${android.os.SystemClock.elapsedRealtime() - openedAtMs}, forumReached=$completed, challengeObserved=$sawChallenge, circuitBroken=$circuitBroken, challengeEscalated=$challengeFallbackAttempted, noChallengePrompted=$noChallengePrompted)"
+                )
+            } else if (login) {
+                LinDoDiagnosticLogger.info(
+                    DiagnosticCategory.AUTH,
+                    "WebLogin",
+                    "Visible login page closed (visibleMs=${android.os.SystemClock.elapsedRealtime() - openedAtMs}, authenticated=$completed, host=$host, viewportPx=${webViewRef?.width ?: 0}x${webViewRef?.height ?: 0}, imeVisible=$imeVisibleLatest)"
                 )
             }
         }
@@ -5927,6 +5999,30 @@ internal fun AndroidWebLoginModal(
         onErrorSecondaryAction = effectiveErrorSecondaryAction,
         onReload = ::triggerReload,
         onDismiss = ::closePage,
+        topBarAction = if (login && imeVisible) {
+            {
+                androidx.compose.material3.TextButton(
+                    onClick = {
+                        webViewRef?.let { v ->
+                            dismissSoftKeyboard(v)
+                            runCatching { v.clearFocus() }
+                        }
+                    },
+                    modifier = Modifier
+                        .heightIn(min = 36.dp)
+                        .testTag(do_.linux.lindo.ui.VerificationModalTestTags.HIDE_KEYBOARD_BUTTON),
+                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                ) {
+                    androidx.compose.material3.Text(
+                        text = "收起键盘",
+                        fontSize = 12.5.sp,
+                        fontWeight = androidx.compose.ui.text.font.FontWeight.Medium,
+                        color = palette.brandGold,
+                        maxLines = 1
+                    )
+                }
+            }
+        } else null,
         headerExtraContent = {
             if (verifying && do_.linux.lindo.core.network.NetworkPolicyEngine.challengeLoopHintVisible) {
                 do_.linux.lindo.ui.ChallengeLoopGuidanceNotice(compact = true)
@@ -5965,6 +6061,13 @@ internal fun AndroidWebLoginModal(
                             ViewGroup.LayoutParams.MATCH_PARENT,
                             ViewGroup.LayoutParams.MATCH_PARENT
                         )
+                        // VerificationPageSurface already applies Compose WindowInsets.safeDrawing
+                        // (statusBars + navigationBars + displayCutout + ime). Consume raw platform
+                        // WindowInsets on the embedded WebView so Android 15/16 (SDK 35/36) Chromium
+                        // WebView does not apply a second inset pass that double-squishes the viewport.
+                        androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(view) { _, _ ->
+                            androidx.core.view.WindowInsetsCompat.CONSUMED
+                        }
                         MainActivity.bindWebViewToActiveProfile(view)
                         var xrwSupported = false
                         var xrwApplied = false
@@ -5989,6 +6092,12 @@ internal fun AndroidWebLoginModal(
                             if (verifying) {
                                 setSupportZoom(false)
                                 builtInZoomControls = false
+                                displayZoomControls = false
+                            } else {
+                                // Enable pinch-to-zoom without legacy zoom buttons on login/general web
+                                // modals so oversized third-party verification/OAuth dialogs remain reachable.
+                                setSupportZoom(true)
+                                builtInZoomControls = true
                                 displayZoomControls = false
                             }
                         }
@@ -6050,6 +6159,15 @@ internal fun AndroidWebLoginModal(
                                     if (epochGate.isEpochChallenged(epoch)) {
                                         reportPageState("challenge", v)
                                     }
+                                } else if (login) {
+                                    // Dismiss lingering IME across login/OAuth page transitions so any
+                                    // newly loaded modal/verification page lays out against full viewport height.
+                                    dismissSoftKeyboard(v)
+                                    LinDoDiagnosticLogger.info(
+                                        DiagnosticCategory.AUTH,
+                                        "WebLogin",
+                                        "Login navigation started (host=$host, viewportPx=${v?.width ?: 0}x${v?.height ?: 0}, imeVisible=$imeVisibleLatest)"
+                                    )
                                 }
                             }
 
@@ -6091,6 +6209,12 @@ internal fun AndroidWebLoginModal(
                                     } else if (epochGate.isEpochChallenged(epoch)) {
                                         reportPageState("challenge", v)
                                     }
+                                } else if (login) {
+                                    LinDoDiagnosticLogger.info(
+                                        DiagnosticCategory.AUTH,
+                                        "WebLogin",
+                                        "Login page finished (host=$host, viewportPx=${v.width}x${v.height}, imeVisible=$imeVisibleLatest)"
+                                    )
                                 }
                             }
 

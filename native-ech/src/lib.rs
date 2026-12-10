@@ -151,6 +151,7 @@ pub fn start_gateway_with_mode(
     if let Some(mut old) = guard.take() {
         old.server.stop();
     }
+    tls_upstream::reset_ech_handshake_stats();
     let port = server.listen_port;
 
     // Warm up DoH ECH + sticky Cloudflare IP asynchronously ONLY when starting in `EchDirect` mode.
@@ -177,6 +178,7 @@ pub fn stop_gateway() {
     if let Some(mut old) = gateway_lock().lock().take() {
         old.server.stop();
     }
+    tls_upstream::reset_ech_handshake_stats();
 }
 
 pub fn update_network(net_handle: u64, bypass_vpn: bool) {
@@ -187,6 +189,9 @@ pub fn update_network(net_handle: u64, bypass_vpn: bool) {
             state.net_handle = net_handle;
             state.bypass_vpn = bypass_vpn;
             state.upstream.clear_h2_pool();
+            if changed {
+                state.doh.clear_degraded_ips();
+            }
             if changed && state.server.route_mode() == proxy::GatewayRouteMode::EchDirect {
                 Some(Arc::clone(&state.doh))
             } else {
@@ -2948,5 +2953,158 @@ mod tests {
             "expected ech_direct in status JSON, got: {status_ech}"
         );
         stop_gateway();
+    }
+
+    #[tokio::test]
+    async fn test_doh_rotation_prefers_distinct_prefix16_and_remembers_multiple_degraded_ips() {
+        let _serial = global_test_lock().lock().await;
+        net_bind::update_network(0, false);
+
+        let ip_a1 = Ipv4Addr::new(104, 18, 10, 118);
+        let ip_a2 = Ipv4Addr::new(104, 18, 11, 118);
+        let ip_b1 = Ipv4Addr::new(172, 66, 166, 61);
+        let ip_c1 = Ipv4Addr::new(104, 20, 16, 234);
+
+        let doh = DohResolver::new().unwrap();
+        doh.seed_ech_cache_for_test(vec![0x00, 0x06, 0xfe, 0x0d, 0x00, 0x02, 0x01, 0x02], vec![ip_a1, ip_a2, ip_b1, ip_c1])
+            .await;
+
+        // Rotating off 104.18.10.118 MUST skip same-/16 sibling 104.18.11.118 and jump to 172.66.166.61.
+        let next1 = doh.rotate_sticky_ip(ip_a1).await;
+        assert_eq!(next1, Some(ip_b1), "rotation must prefer distinct /16 prefix over same-/16 sibling");
+
+        // Rotating again off 172.66.166.61 must remember ip_a1 is STILL degraded and jump to 104.20.16.234.
+        let next2 = doh.rotate_sticky_ip(ip_b1).await;
+        assert_eq!(next2, Some(ip_c1), "rotation must not bounce back to previously degraded ip_a1");
+
+        // Hedged backup peek for ip_a1 should also prefer a non-degraded distinct-/16 candidate.
+        assert_eq!(doh.peek_alternate_sticky_ip(ip_a1).await, Some(ip_c1));
+
+        // Diversity ordering leads with healthy distinct-/16 IPs and pushes all degraded IPs to tail.
+        let mut degraded = std::collections::HashMap::new();
+        degraded.insert(ip_a1, std::time::Instant::now());
+        degraded.insert(ip_b1, std::time::Instant::now());
+        let ordered = doh::order_candidates_by_diversity(&[ip_a1, ip_a2, ip_b1, ip_c1], &degraded);
+        assert_eq!(&ordered[..2], &[ip_a2, ip_c1]);
+        assert!(ordered[2..].contains(&ip_a1) && ordered[2..].contains(&ip_b1));
+    }
+
+    #[tokio::test]
+    async fn test_establish_tls_ech_rotates_away_on_final_attempt_rst_instead_of_pinning_bad_ip() {
+        let _serial = global_test_lock().lock().await;
+        net_bind::update_network(0, false);
+
+        // Two TCP listeners that accept and immediately close/reset the connection (simulating TLS RST).
+        let rst1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rst1_addr = rst1.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = rst1.accept().await {
+                drop(stream);
+            }
+        });
+        let rst2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rst2_addr = rst2.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = rst2.accept().await {
+                drop(stream);
+            }
+        });
+
+        let ip1 = Ipv4Addr::new(104, 18, 10, 118);
+        let ip2 = Ipv4Addr::new(172, 66, 166, 61);
+        let ip3 = Ipv4Addr::new(104, 20, 16, 234);
+
+        let doh = DohResolver::new().unwrap();
+        let ech_cfg = base64::engine::general_purpose::STANDARD
+            .decode("AD7+DQA6AAAgACC7Lynj4wV+BBnVL8X0QRh3b422HOpP33YHm5NgbFpiSAAIAAEAAQABAAMAB2VjaC5jb20AAA==")
+            .unwrap();
+        doh.seed_ech_cache_for_test(ech_cfg, vec![ip1, ip2, ip3]).await;
+
+        let mut ip_map = std::collections::HashMap::new();
+        ip_map.insert(ip1, rst1_addr);
+        ip_map.insert(ip2, rst2_addr);
+
+        let (gw_ca_pem, gw_ca_key) = ca::generate_root_ca_pem().unwrap();
+        let gw_ca = CaAuthority::from_pem(&gw_ca_pem, &gw_ca_key).unwrap();
+        let gw_ca_cert = boring2::x509::X509::from_pem(gw_ca_pem.as_bytes()).unwrap();
+        let upstream = UpstreamPool::new_for_doh_rotation_test(
+            Arc::clone(&doh),
+            &gw_ca_cert,
+            ip_map,
+            std::time::Duration::from_millis(500),
+        )
+        .unwrap();
+
+        let mut server = GatewayServer::start(Arc::clone(&gw_ca), Arc::clone(&doh), upstream)
+            .await
+            .unwrap();
+        let proxy_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), server.listen_port);
+
+        let mut client_tcp = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+        client_tcp
+            .write_all(b"CONNECT linux.do:443 HTTP/1.1\r\nHost: linux.do:443\r\n\r\n")
+            .await
+            .unwrap();
+        let mut conn_resp = [0u8; 64];
+        let n = client_tcp.read(&mut conn_resp).await.unwrap();
+        assert!(std::str::from_utf8(&conn_resp[..n]).unwrap().contains("200 Connection Established"));
+
+        let mut cli_builder = SslConnector::builder(SslMethod::tls_client()).unwrap();
+        cli_builder.set_verify(SslVerifyMode::PEER);
+        let mut cli_store = X509StoreBuilder::new().unwrap();
+        cli_store.add_cert(gw_ca_cert).unwrap();
+        cli_builder.set_verify_cert_store(cli_store.build()).unwrap();
+        let _ = cli_builder.set_alpn_protos(b"\x08http/1.1");
+        let ssl = cli_builder.build().configure().unwrap().into_ssl("linux.do").unwrap();
+        let mut cli_tls = SslStream::new(ssl, client_tcp).unwrap();
+        Pin::new(&mut cli_tls).connect().await.unwrap();
+
+        cli_tls
+            .write_all(b"GET /latest.json HTTP/1.1\r\nHost: linux.do\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = Vec::new();
+        cli_tls.read_to_end(&mut buf).await.unwrap();
+        let resp_text = String::from_utf8_lossy(&buf);
+        assert!(
+            resp_text.contains("502 Bad Gateway") && resp_text.contains("upstream boringssl connect linux.do:"),
+            "expected local 502 boringssl error body, got: {resp_text}"
+        );
+        // Critical regression check: BOTH attempt 0 (ip1) and attempt 1 (ip2) failed; sticky_ip MUST
+        // have rotated away from ip2 onto ip3 instead of staying pinned to failing ip2 forever.
+        assert_eq!(
+            doh.cached_sticky_ip_sync(),
+            Some(ip3),
+            "final-attempt TLS RST must rotate sticky_ip off ip2 onto ip3"
+        );
+
+        server.stop();
+    }
+
+    #[tokio::test]
+    async fn test_gateway_restart_and_stop_reset_ech_handshake_count() {
+        let _serial = global_test_lock().lock().await;
+        stop_gateway();
+        assert_eq!(tls_upstream::ech_handshake_count(), 0);
+        assert!(!tls_upstream::last_ech_accepted());
+
+        let (cert_pem, key_pem) = ca::generate_root_ca_pem().unwrap();
+        let port = start_gateway_with_mode(
+            &cert_pem,
+            &key_pem,
+            0,
+            false,
+            proxy::GatewayRouteMode::SystemTlsBridge { http_proxy: None },
+        )
+        .unwrap();
+        assert!(port > 0);
+        let status = get_status_json();
+        assert!(
+            status.contains("\"echHandshakeCount\":0"),
+            "fresh gateway must start with echHandshakeCount=0, got: {status}"
+        );
+        stop_gateway();
+        assert_eq!(tls_upstream::ech_handshake_count(), 0);
+        assert!(!tls_upstream::last_ech_accepted());
     }
 }
