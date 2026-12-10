@@ -78,6 +78,8 @@ struct GatewayStatusPayload {
     active: bool,
     #[serde(rename = "listenPort")]
     listen_port: u16,
+    #[serde(rename = "routeMode")]
+    route_mode: String,
     #[serde(rename = "stickyIp")]
     sticky_ip: String,
     #[serde(rename = "bypassVpnRequested")]
@@ -251,11 +253,11 @@ pub fn verify_leaf_der(leaf_der: &[u8], expected_host: &str) -> bool {
     ca.verify_leaf_der(leaf_der, expected_host)
 }
 
-pub fn set_gateway_route_mode(mode: proxy::GatewayRouteMode) {
-    let updated = {
+pub fn set_gateway_route_mode(mode: proxy::GatewayRouteMode) -> bool {
+    let (has_gateway, updated) = {
         let guard = gateway_lock().lock();
         if let Some(ref state) = *guard {
-            if state.server.route_mode() != mode {
+            let upd = if state.server.route_mode() != mode {
                 let warm_doh = if mode == proxy::GatewayRouteMode::EchDirect {
                     Some(Arc::clone(&state.doh))
                 } else {
@@ -266,9 +268,10 @@ pub fn set_gateway_route_mode(mode: proxy::GatewayRouteMode) {
                 Some((state.net_handle, state.bypass_vpn, warm_doh))
             } else {
                 None
-            }
+            };
+            (true, upd)
         } else {
-            None
+            (false, None)
         }
     };
     if let Some((handle, bypass, warm_doh)) = updated {
@@ -281,6 +284,7 @@ pub fn set_gateway_route_mode(mode: proxy::GatewayRouteMode) {
             }
         }
     }
+    has_gateway
 }
 
 pub fn current_ca_spki_sha256() -> String {
@@ -355,18 +359,64 @@ pub fn rotate_sticky_ip() {
     }
 }
 
+fn route_mode_status_name(mode: &proxy::GatewayRouteMode) -> &'static str {
+    match mode {
+        proxy::GatewayRouteMode::EchDirect => "ech_direct",
+        proxy::GatewayRouteMode::SystemTlsBridge { .. } => "system_tls_bridge",
+        proxy::GatewayRouteMode::SystemPassThrough { .. }
+        | proxy::GatewayRouteMode::SystemPassThroughSpec { .. } => "system_passthrough",
+    }
+}
+
+pub fn parse_jni_route_mode(
+    mode_code: i32,
+    proxy_host: &str,
+    proxy_port: i32,
+) -> Result<proxy::GatewayRouteMode, String> {
+    match mode_code {
+        0 => Ok(proxy::GatewayRouteMode::EchDirect),
+        1 => {
+            let trimmed_host = proxy_host.trim();
+            let http_proxy = if !trimmed_host.is_empty() {
+                if !(1..=65535).contains(&proxy_port) {
+                    return Err(format!("invalid bridge proxy port: {proxy_port}"));
+                }
+                let port_u16 = proxy_port as u16;
+                let ip: std::net::IpAddr = if trimmed_host.eq_ignore_ascii_case("localhost") {
+                    std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+                } else {
+                    trimmed_host
+                        .trim_start_matches('[')
+                        .trim_end_matches(']')
+                        .parse::<std::net::IpAddr>()
+                        .map_err(|e| format!("invalid bridge proxy ip '{trimmed_host}': {e}"))?
+                };
+                Some(std::net::SocketAddr::new(ip, port_u16))
+            } else {
+                None
+            };
+            Ok(proxy::GatewayRouteMode::SystemTlsBridge { http_proxy })
+        }
+        other => Err(format!("unsupported JNI route mode code: {other}")),
+    }
+}
+
 pub fn get_status_json() -> String {
     let snap_meta = gateway_lock().lock().as_ref().map(|g| {
+        let mode = g.server.route_mode();
         (
             g.server.listen_port,
-            g.server.route_mode() == proxy::GatewayRouteMode::EchDirect,
+            mode == proxy::GatewayRouteMode::EchDirect,
+            route_mode_status_name(&mode),
             Arc::clone(&g.doh),
             g.bypass_vpn,
             g.net_handle,
         )
     });
 
-    let payload = if let Some((listen_port, is_ech_direct, doh, bypass_req, net_handle)) = snap_meta {
+    let payload = if let Some((listen_port, is_ech_direct, route_mode_name, doh, bypass_req, net_handle)) =
+        snap_meta
+    {
         let sticky_ip = if is_ech_direct {
             doh.cached_sticky_ip_sync()
                 .map(|ip| ip.to_string())
@@ -377,6 +427,7 @@ pub fn get_status_json() -> String {
         GatewayStatusPayload {
             active: true,
             listen_port,
+            route_mode: route_mode_name.to_string(),
             sticky_ip,
             bypass_vpn_requested: bypass_req,
             bypass_vpn_bound: bypass_req && net_handle != 0 && net_bind::last_bound_physical(),
@@ -391,6 +442,7 @@ pub fn get_status_json() -> String {
         GatewayStatusPayload {
             active: false,
             listen_port: 0,
+            route_mode: "stopped".to_string(),
             sticky_ip: String::new(),
             bypass_vpn_requested: false,
             bypass_vpn_bound: false,
@@ -452,6 +504,88 @@ pub extern "system" fn Java_do_1_linux_lindo_ech_NativeEchBridge_nativeStartGate
             set_last_error(err);
             -1
         }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_do_1_linux_lindo_ech_NativeEchBridge_nativeStartGatewayWithMode<'local>(
+    mut env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    cert_pem: JString<'local>,
+    key_pem: JString<'local>,
+    net_handle: jlong,
+    bypass_vpn: jboolean,
+    route_mode: jint,
+    proxy_host: JString<'local>,
+    proxy_port: jint,
+) -> jint {
+    let Ok(cert) = env.get_string(&cert_pem).map(|s| s.to_string_lossy().into_owned()) else {
+        set_last_error("invalid certPem JNI string");
+        return -1;
+    };
+    let Ok(key) = env.get_string(&key_pem).map(|s| s.to_string_lossy().into_owned()) else {
+        set_last_error("invalid keyPem JNI string");
+        return -1;
+    };
+    let host_str = if proxy_host.is_null() {
+        String::new()
+    } else {
+        match env.get_string(&proxy_host) {
+            Ok(s) => s.to_string_lossy().into_owned(),
+            Err(_) => {
+                set_last_error("invalid proxyHost JNI string");
+                return -1;
+            }
+        }
+    };
+    let initial_mode = match parse_jni_route_mode(route_mode as i32, &host_str, proxy_port as i32) {
+        Ok(m) => m,
+        Err(err) => {
+            set_last_error(err);
+            return -1;
+        }
+    };
+    let handle_u64 = net_handle as u64;
+    let bypass = bypass_vpn == JNI_TRUE;
+    match start_gateway_with_mode(&cert, &key, handle_u64, bypass, initial_mode) {
+        Ok(port) => port as jint,
+        Err(err) => {
+            set_last_error(err);
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_do_1_linux_lindo_ech_NativeEchBridge_nativeSetRouteMode<'local>(
+    mut env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    route_mode: jint,
+    proxy_host: JString<'local>,
+    proxy_port: jint,
+) -> jboolean {
+    let host_str = if proxy_host.is_null() {
+        String::new()
+    } else {
+        match env.get_string(&proxy_host) {
+            Ok(s) => s.to_string_lossy().into_owned(),
+            Err(_) => {
+                set_last_error("invalid proxyHost JNI string");
+                return 0;
+            }
+        }
+    };
+    let parsed_mode = match parse_jni_route_mode(route_mode as i32, &host_str, proxy_port as i32) {
+        Ok(m) => m,
+        Err(err) => {
+            set_last_error(err);
+            return 0;
+        }
+    };
+    if set_gateway_route_mode(parsed_mode) {
+        JNI_TRUE
+    } else {
+        0
     }
 }
 
@@ -2747,5 +2881,72 @@ mod tests {
         );
 
         server.stop();
+    }
+
+    #[tokio::test]
+    async fn test_parse_jni_route_mode_and_status_payload() {
+        let _serial = global_test_lock().lock().await;
+        assert_eq!(
+            parse_jni_route_mode(0, "", 0).unwrap(),
+            proxy::GatewayRouteMode::EchDirect
+        );
+        assert_eq!(
+            parse_jni_route_mode(1, "", 0).unwrap(),
+            proxy::GatewayRouteMode::SystemTlsBridge { http_proxy: None }
+        );
+        assert_eq!(
+            parse_jni_route_mode(1, "127.0.0.1", 7890).unwrap(),
+            proxy::GatewayRouteMode::SystemTlsBridge {
+                http_proxy: Some("127.0.0.1:7890".parse().unwrap())
+            }
+        );
+        assert_eq!(
+            parse_jni_route_mode(1, "localhost", 10809).unwrap(),
+            proxy::GatewayRouteMode::SystemTlsBridge {
+                http_proxy: Some("127.0.0.1:10809".parse().unwrap())
+            }
+        );
+        assert_eq!(
+            parse_jni_route_mode(1, "[::1]", 7890).unwrap(),
+            proxy::GatewayRouteMode::SystemTlsBridge {
+                http_proxy: Some("[::1]:7890".parse().unwrap())
+            }
+        );
+        assert!(parse_jni_route_mode(1, "127.0.0.1", 0).is_err());
+        assert!(parse_jni_route_mode(1, "proxy.example.com", 8080).is_err());
+        assert!(parse_jni_route_mode(99, "", 0).is_err());
+
+        stop_gateway();
+        assert!(
+            !set_gateway_route_mode(proxy::GatewayRouteMode::SystemTlsBridge { http_proxy: None }),
+            "set_gateway_route_mode must return false when no gateway is running"
+        );
+
+        let (cert_pem, key_pem) = ca::generate_root_ca_pem().unwrap();
+        let port = start_gateway_with_mode(
+            &cert_pem,
+            &key_pem,
+            0,
+            false,
+            proxy::GatewayRouteMode::SystemTlsBridge { http_proxy: None },
+        )
+        .unwrap();
+        assert!(port > 0);
+        let status_bridge = get_status_json();
+        assert!(
+            status_bridge.contains("\"routeMode\":\"system_tls_bridge\""),
+            "expected system_tls_bridge in status JSON, got: {status_bridge}"
+        );
+        assert_eq!(
+            current_gateway_route_mode(),
+            Some(proxy::GatewayRouteMode::SystemTlsBridge { http_proxy: None })
+        );
+        assert!(set_gateway_route_mode(proxy::GatewayRouteMode::EchDirect));
+        let status_ech = get_status_json();
+        assert!(
+            status_ech.contains("\"routeMode\":\"ech_direct\""),
+            "expected ech_direct in status JSON, got: {status_ech}"
+        );
+        stop_gateway();
     }
 }

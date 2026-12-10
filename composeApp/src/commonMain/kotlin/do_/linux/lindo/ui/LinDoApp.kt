@@ -2024,6 +2024,7 @@ internal fun LinDoApp(
     var activeTopicDetail by remember { mutableStateOf<TopicDetailModel?>(null) }
     var activeTargetPostNumber by remember { mutableStateOf<Int?>(null) }
     var activeResumedFromHistory by remember { mutableStateOf(false) }
+    var activeTargetFocusFooter by remember { mutableStateOf(false) }
     var targetFloorJumpNonce by remember { mutableIntStateOf(0) }
     var pendingReplyDraft by remember { mutableStateOf<CloudDraftItem?>(null) }
     var pendingNewTopicDraft by remember { mutableStateOf<CloudDraftItem?>(null) }
@@ -2775,7 +2776,8 @@ internal fun LinDoApp(
         bypassCache: Boolean = false,
         bypassComposerGuard: Boolean = false,
         returnSheet: MobileDetailReturnSheet? = null,
-        resumeTab: Boolean = false
+        resumeTab: Boolean = false,
+        focusPostFooter: Boolean = false
     ) {
         if (topic.id <= 0) return
         if (!isAuthorized && topic.categoryId > 0) {
@@ -2811,13 +2813,15 @@ internal fun LinDoApp(
                     bypassCache = bypassCache,
                     bypassComposerGuard = true,
                     returnSheet = returnSheet,
-                    resumeTab = resumeTab
+                    resumeTab = resumeTab,
+                    focusPostFooter = focusPostFooter
                 )
             }
             return
         }
+        val effectiveTargetFloor = targetPostNumber?.takeIf { it > 0 } ?: if (focusPostFooter) 1 else null
         val openFloorPlan = do_.linux.lindo.core.site.resolveTopicOpenFloor(
-            explicitTargetFloor = targetPostNumber,
+            explicitTargetFloor = effectiveTargetFloor,
             isManualRetry = isManualRetry,
             bypassCache = bypassCache,
             openTabFloor = openTabs?.floor(topic.id),
@@ -2827,7 +2831,7 @@ internal fun LinDoApp(
             topicHighestPostNumber = maxOf(topic.highestPostNumber, topic.postsCount)
         )
         val destinationFloor = openFloorPlan.targetFloor
-        val resumedFromHistory = openFloorPlan.resumedFromHistory && destinationFloor != null && destinationFloor > 1
+        val resumedFromHistory = openFloorPlan.resumedFromHistory && !focusPostFooter && destinationFloor != null && destinationFloor > 1
         readerClosed = false
         openTabs?.open(topic)
         val hadDetailError = activeTopicSummary?.id == topic.id && activeTopicDetail?.loadError != null
@@ -2849,6 +2853,7 @@ internal fun LinDoApp(
             activeTopicSummary = topic
             activeTargetPostNumber = null
             activeResumedFromHistory = false
+            activeTargetFocusFooter = false
             activeTopicDetail = savedView.detail
             isLoadingDetail = false
             if (isWideLayout) currentTab = MainTab.HOME
@@ -2856,7 +2861,7 @@ internal fun LinDoApp(
             return
         }
         val nowOpenMs = System.currentTimeMillis()
-        if (!isManualRetry && !bypassCache && !hadDetailError) {
+        if (!isManualRetry && !bypassCache && !hadDetailError && !focusPostFooter) {
             val cachedEntry = topicDetailUiCache[topic.id]
             val cacheSatisfiesTarget = cachedEntry != null && (
                 destinationFloor == null ||
@@ -2879,6 +2884,7 @@ internal fun LinDoApp(
                 activeTopicSummary = topic
                 activeTargetPostNumber = destinationFloor
                 activeResumedFromHistory = resumedFromHistory
+                activeTargetFocusFooter = false
                 activeTopicDetail = cachedEntry.second
                 isLoadingDetail = false
                 if (isWideLayout) currentTab = MainTab.HOME
@@ -2894,6 +2900,7 @@ internal fun LinDoApp(
         activeTopicSummary = topic
         activeTargetPostNumber = destinationFloor
         activeResumedFromHistory = resumedFromHistory
+        activeTargetFocusFooter = focusPostFooter
         if (isWideLayout) currentTab = MainTab.HOME
         mobileShowingDetail = true
         val prevOpenMs = lastTopicOpenDispatchedAtMs
@@ -3612,13 +3619,15 @@ internal fun LinDoApp(
         categoryName: String = "",
         categoryColorHex: String = "",
         forceRefresh: Boolean = false,
-        returnSheet: MobileDetailReturnSheet? = null
+        returnSheet: MobileDetailReturnSheet? = null,
+        focusPostFooter: Boolean = false
     ) {
         if (topicId <= 0) return
+        val effectiveTargetFloor = targetPostNumber?.takeIf { it > 0 } ?: if (focusPostFooter) 1 else null
         val currentSummary = activeTopicSummary?.takeIf { it.id == topicId }
         val currentDetail = activeTopicDetail?.takeIf { currentSummary != null && !it.unavailable && it.loadError == null }
-        if (!forceRefresh && currentSummary != null && currentDetail != null && targetPostNumber != null &&
-            currentDetail.posts.any { it.postNumber == targetPostNumber }
+        if (!forceRefresh && currentSummary != null && currentDetail != null && effectiveTargetFloor != null &&
+            currentDetail.posts.any { it.postNumber == effectiveTargetFloor }
         ) {
             val wasMobileShowingDetail = mobileShowingDetail
             dismissCoveringSheets()
@@ -3631,8 +3640,9 @@ internal fun LinDoApp(
                 mobileDetailReturnSheet = null
             }
             mobileShowingDetail = true
-            activeTargetPostNumber = targetPostNumber
+            activeTargetPostNumber = effectiveTargetFloor
             activeResumedFromHistory = false
+            activeTargetFocusFooter = focusPostFooter
             targetFloorJumpNonce++
             return
         }
@@ -3669,7 +3679,13 @@ internal fun LinDoApp(
                 originalPoster = TopicUser(id = 0, username = "linuxdo")
             )
         }
-        openTopic(existing, targetPostNumber, bypassCache = forceRefresh, returnSheet = returnSheet)
+        openTopic(
+            existing,
+            effectiveTargetFloor,
+            bypassCache = forceRefresh,
+            returnSheet = returnSheet,
+            focusPostFooter = focusPostFooter
+        )
     }
 
     fun selectCategoryWithGuestGuard(cid: Int?, navigateToHome: Boolean = false) {
@@ -3987,11 +4003,11 @@ internal fun LinDoApp(
         }
     }
 
-    // 实时新帖子推送检测（LIST-024：75s 稳定定时器，不因进出详情页或上滑分页重置；从详情或后台返回首页超过 65s 时温和补检一次）
+    // 实时新帖子推送检测（180s 稳定定时器，不因进出详情页或上滑分页重置；从详情或后台返回首页超过 180s 时延迟 3.2s 温和补检，避开前台突发期）
     LaunchedEffect(isAuthorized, isGuestMode, currentSort, selectedCategoryId, selectedTag, currentTopPeriod) {
         if (!isAuthorized && !isGuestMode) return@LaunchedEffect
         while (true) {
-            delay(75_000L)
+            delay(180_000L)
             checkPendingNewTopicsOnce()
         }
     }
@@ -4000,9 +4016,9 @@ internal fun LinDoApp(
         if (isAppForeground &&
             currentTab == MainTab.HOME &&
             (!mobileShowingDetail || isWideLayout) &&
-            System.currentTimeMillis() - latestSyncOrPollMs >= 65_000L
+            System.currentTimeMillis() - latestSyncOrPollMs >= 180_000L
         ) {
-            delay(600L)
+            delay(3_200L)
             checkPendingNewTopicsOnce()
         }
     }
@@ -4759,6 +4775,7 @@ internal fun LinDoApp(
                                                     detail = activeTopicDetail,
                                                     targetPostNumber = activeTargetPostNumber,
                                                     resumedFromHistory = activeResumedFromHistory,
+                                                    targetPostFooter = activeTargetFocusFooter,
                                                     targetFloorJumpNonce = targetFloorJumpNonce,
                                                     isAuthorized = isAuthorized,
                                                     initialReplyDraft = pendingReplyDraft,
@@ -4847,9 +4864,15 @@ internal fun LinDoApp(
                                         notifListState = messagesNotifListState,
                                         pmListState = messagesPmListState,
                                         onRequestLogin = ::showLoginOptions,
-                                        onSelectTopicId = { tid, title, postNum ->
+                                        onSelectTopicId = { tid, title, postNum, focusFooter ->
                                             currentTab = MainTab.HOME
-                                            openTopicById(tid, title, postNum, forceRefresh = true)
+                                            openTopicById(
+                                                tid,
+                                                title,
+                                                postNum,
+                                                forceRefresh = true,
+                                                focusPostFooter = focusFooter
+                                            )
                                         },
                                         onSelectMessageTopic = { topic ->
                                             currentTab = MainTab.HOME
@@ -4987,6 +5010,7 @@ internal fun LinDoApp(
                                 detail = activeTopicDetail,
                                 targetPostNumber = activeTargetPostNumber,
                                 resumedFromHistory = activeResumedFromHistory,
+                                targetPostFooter = activeTargetFocusFooter,
                                 targetFloorJumpNonce = targetFloorJumpNonce,
                                 isAuthorized = isAuthorized,
                                 initialReplyDraft = pendingReplyDraft,
@@ -5111,7 +5135,15 @@ internal fun LinDoApp(
                                                 notifListState = messagesNotifListState,
                                                 pmListState = messagesPmListState,
                                                 onRequestLogin = ::showLoginOptions,
-                                                onSelectTopicId = { tid, title, postNum -> openTopicById(tid, title, postNum, forceRefresh = true) },
+                                                onSelectTopicId = { tid, title, postNum, focusFooter ->
+                                                    openTopicById(
+                                                        tid,
+                                                        title,
+                                                        postNum,
+                                                        forceRefresh = true,
+                                                        focusPostFooter = focusFooter
+                                                    )
+                                                },
                                                 onSelectMessageTopic = { topic -> openTopic(topic) },
                                                 onInspectUser = { uname -> inspectedUsername = uname },
                                                 onInspectBadge = { badge -> inspectedBadge = badge },
@@ -5285,9 +5317,16 @@ internal fun LinDoApp(
                             showNotificationsSheet = false
                             syncUserProfile()
                         },
-                        onSelectNotification = { tid, title, postNum ->
+                        onSelectNotification = { tid, title, postNum, focusFooter ->
                             showNotificationsSheet = false
-                            if (tid > 0) openTopicById(tid, title, postNum, forceRefresh = true, returnSheet = MobileDetailReturnSheet.Notifications)
+                            if (tid > 0) openTopicById(
+                                tid,
+                                title,
+                                postNum,
+                                forceRefresh = true,
+                                returnSheet = MobileDetailReturnSheet.Notifications,
+                                focusPostFooter = focusFooter
+                            )
                         },
                         onInspectUser = { uname ->
                             inspectedUsername = uname
@@ -9452,6 +9491,7 @@ internal fun CommunityTopicReaderPane(
     detail: TopicDetailModel?,
     targetPostNumber: Int? = null,
     resumedFromHistory: Boolean = false,
+    targetPostFooter: Boolean = false,
     targetFloorJumpNonce: Int = 0,
     isAuthorized: Boolean = UserApiKeyAuthManager.isAuthorized(),
     initialReplyDraft: CloudDraftItem? = null,
@@ -9925,25 +9965,73 @@ internal fun CommunityTopicReaderPane(
         }
     }
 
-    // 首帧已由 LazyListState(firstVisibleItemIndex = initialFirstVisibleIndex) 直接落位到目标楼层，彻底杜绝闪现 1 楼内容；此处仅补高亮与边界校准
-    var jumpedToTargetFloor by remember(summary.id, targetPostNumber, targetFloorJumpNonce) { mutableStateOf(false) }
-    var resumedFloorBanner by remember(summary.id, targetPostNumber, resumedFromHistory, targetFloorJumpNonce) {
+    // 首帧已由 LazyListState(firstVisibleItemIndex = initialFirstVisibleIndex) 直接落位到目标楼层，彻底杜绝闪现 1 楼内容；
+    // 当来自 Boost/点赞/表态通知（targetPostFooter = true）时，直接滚至目标楼层底部的「赞与 Boost 展示区」并短暂跟随异步图片增高。
+    val readerDensity = LocalDensity.current
+    var jumpedToTargetFloor by remember(summary.id, targetPostNumber, targetPostFooter, targetFloorJumpNonce) { mutableStateOf(false) }
+    var resumedFloorBanner by remember(summary.id, targetPostNumber, resumedFromHistory, targetPostFooter, targetFloorJumpNonce) {
         mutableStateOf<Int?>(null)
     }
-    LaunchedEffect(summary.id, targetPostNumber, resumedFromHistory, targetFloorJumpNonce, posts.size) {
+    LaunchedEffect(summary.id, targetPostNumber, targetPostFooter, resumedFromHistory, targetFloorJumpNonce, posts.size) {
         val targetFloor = targetPostNumber
-        if (!jumpedToTargetFloor && targetFloor != null && targetFloor > 1 && posts.isNotEmpty()) {
+        if (!jumpedToTargetFloor && targetFloor != null && (targetFloor > 1 || targetPostFooter) && posts.isNotEmpty()) {
             val targetIdx = resolveJumpPostIndex(posts, targetFloor, allowNearestFallback = true)
             if (targetIdx != null) {
                 jumpedToTargetFloor = true
-                val expectedItemIndex = if (targetIdx == 0) 0 else targetIdx + 1
-                if (readerListState.firstVisibleItemIndex != expectedItemIndex) {
-                    readerListState.scrollToItem(expectedItemIndex)
+                val targetPost = posts[targetIdx]
+                highlightedFloor = targetPost.postNumber
+                if (targetPostFooter) {
+                    val targetPostKey = targetPost.id
+                    val targetPostItemIndex = targetIdx + 1
+                    val footerBreathingPx = with(readerDensity) { 84.dp.roundToPx() }
+                    if (readerListState.layoutInfo.visibleItemsInfo.none { it.key == targetPostKey }) {
+                        readerListState.scrollToItem(targetPostItemIndex, 0)
+                    }
+                    suspend fun alignPostFooterOnce(): Int? {
+                        val layout = readerListState.layoutInfo
+                        val itemInfo = layout.visibleItemsInfo.firstOrNull { it.key == targetPostKey }
+                            ?: return null
+                        val viewportHeight = (layout.viewportEndOffset - layout.viewportStartOffset).coerceAtLeast(1)
+                        if (targetIdx == 0 && itemInfo.size <= viewportHeight - footerBreathingPx) {
+                            val headerSize = layout.visibleItemsInfo.firstOrNull { it.index == 0 }?.size ?: 0
+                            if (headerSize > 0 && headerSize + itemInfo.size <= viewportHeight - footerBreathingPx) {
+                                if (readerListState.firstVisibleItemIndex != 0 || readerListState.firstVisibleItemScrollOffset != 0) {
+                                    readerListState.scrollToItem(0, 0)
+                                }
+                            } else if (readerListState.firstVisibleItemIndex != itemInfo.index || readerListState.firstVisibleItemScrollOffset != 0) {
+                                readerListState.scrollToItem(itemInfo.index, 0)
+                            }
+                            return itemInfo.size
+                        }
+                        val desiredOffset = (itemInfo.size - viewportHeight + footerBreathingPx).coerceAtLeast(0)
+                        if (readerListState.firstVisibleItemIndex != itemInfo.index ||
+                            kotlin.math.abs(readerListState.firstVisibleItemScrollOffset - desiredOffset) > 12
+                        ) {
+                            readerListState.scrollToItem(itemInfo.index, desiredOffset)
+                        }
+                        return itemInfo.size
+                    }
+                    androidx.compose.runtime.withFrameNanos { }
+                    var lastMeasuredSize = alignPostFooterOnce() ?: -1
+                    val followStartMs = System.currentTimeMillis()
+                    while (System.currentTimeMillis() - followStartMs < 1_200L) {
+                        if (readerListState.isScrollInProgress) break
+                        delay(120L)
+                        if (readerListState.isScrollInProgress) break
+                        val curSize = readerListState.layoutInfo.visibleItemsInfo
+                            .firstOrNull { it.key == targetPostKey }?.size
+                        if (curSize != null && curSize != lastMeasuredSize) {
+                            lastMeasuredSize = alignPostFooterOnce() ?: curSize
+                        }
+                    }
+                } else {
+                    val expectedItemIndex = if (targetIdx == 0) 0 else targetIdx + 1
+                    if (readerListState.firstVisibleItemIndex != expectedItemIndex) {
+                        readerListState.scrollToItem(expectedItemIndex)
+                    }
                 }
-                val landedFloor = posts[targetIdx].postNumber
-                highlightedFloor = landedFloor
-                if (resumedFromHistory && landedFloor > 1) {
-                    resumedFloorBanner = landedFloor
+                if (resumedFromHistory && !targetPostFooter && targetPost.postNumber > 1) {
+                    resumedFloorBanner = targetPost.postNumber
                 }
             }
         }
@@ -9969,7 +10057,7 @@ internal fun CommunityTopicReaderPane(
         filterMode == TopicRepliesFilterMode.ALL &&
         !changingReaderFilter &&
         posts.isNotEmpty() &&
-        (targetPostNumber == null || targetPostNumber <= 1 || jumpedToTargetFloor)
+        (targetPostNumber == null || (targetPostNumber <= 1 && !targetPostFooter) || jumpedToTargetFloor)
     LaunchedEffect(summary.id, canPersistReadingFloor, readerListState, floorByPostId, posts.firstOrNull()?.postNumber) {
         if (!canPersistReadingFloor) return@LaunchedEffect
         val firstLoadedFloor = posts.firstOrNull()?.postNumber
@@ -10205,10 +10293,21 @@ internal fun CommunityTopicReaderPane(
         val initVisible = currentReaderListState.layoutInfo.visibleItemsInfo.mapNotNull { item ->
             latestFloorByPostId[item.key as? Int]
         }.toSet()
-        ScreenTrackEngine.onTopicEntered(topicId = summary.id, initialVisiblePosts = initVisible)
+        val matchedDetail = latestDetail?.takeIf { it.id == summary.id }
+        val initReadPosts = matchedDetail?.posts?.asSequence()
+            ?.filter { it.isRead }
+            ?.map { it.postNumber }
+            ?.toSet()
+            .orEmpty()
+        ScreenTrackEngine.onTopicEntered(
+            topicId = summary.id,
+            initialVisiblePosts = initVisible,
+            initialReadPosts = initReadPosts,
+            initialLastReadPostNumber = matchedDetail?.lastReadPostNumber ?: 0
+        )
         ScreenTrackEngine.markTopicVisitedLocally(
             topicId = summary.id,
-            initialFloor = latestDetail?.lastReadPostNumber ?: 0
+            initialFloor = matchedDetail?.lastReadPostNumber ?: 0
         )
         var tickAccumulatorMs = 0L
         while (isAuthorized && UserApiKeyAuthManager.isAuthorized()) {
@@ -10226,6 +10325,17 @@ internal fun CommunityTopicReaderPane(
                 ScreenTrackEngine.tickAndEnqueue(nowMs)
             }
         }
+    }
+
+    LaunchedEffect(summary.id, isAuthorized, detail?.id, detail?.lastReadPostNumber, posts) {
+        if (!isAuthorized || !UserApiKeyAuthManager.isAuthorized()) return@LaunchedEffect
+        val matchedDetail = detail?.takeIf { it.id == summary.id } ?: return@LaunchedEffect
+        val alreadyRead = posts.asSequence().filter { it.isRead }.map { it.postNumber }.toList()
+        ScreenTrackEngine.markAlreadyReadPosts(
+            topicId = summary.id,
+            postNumbers = alreadyRead,
+            lastReadPostNumber = matchedDetail.lastReadPostNumber ?: 0
+        )
     }
 
     // 当已读到话题实际最后一个可见楼层时，自动对齐推进至 highestPostNumber（解决末尾存在已删除/隐藏楼层导致 Feed 圆点残留的问题）
@@ -10463,7 +10573,6 @@ internal fun CommunityTopicReaderPane(
         }
     }
 
-    val readerDensity = LocalDensity.current
     var isInPlaceRefreshing by remember(summary.id) { mutableStateOf(false) }
     var readerRefreshNotice by remember(summary.id) { mutableStateOf<String?>(null) }
     var readerNeedsSiteVerify by remember(summary.id) { mutableStateOf(false) }
@@ -10653,6 +10762,55 @@ internal fun CommunityTopicReaderPane(
     val isTopicClosed = detail?.closed == true
     val isDetailInitialLoading = detail == null && isLoading
     val isReplyLocked = (isTopicArchived || isTopicClosed) && !isStaffUser
+    val opFloorPost = remember(posts) { posts.firstOrNull { it.postNumber == 1 } }
+    val currentLoginUser = UserApiKeyAuthManager.currentUser
+    val isCurrentUserTopicOp = readerAuthorized &&
+        currentLoginUser != null &&
+        effectiveOpUsername.isNotBlank() &&
+        currentLoginUser.username.equals(effectiveOpUsername, ignoreCase = true)
+    val canQuickEditMainPost = detail != null &&
+        !isTopicArchived &&
+        isCurrentUserTopicOp &&
+        (if (opFloorPost != null) opFloorPost.canEdit else (detail.canEditTopic || streamIds.isNotEmpty()))
+    var loadingOpEdit by remember(summary.id) { mutableStateOf(false) }
+
+    fun triggerQuickEditMainPost() {
+        val currentDetail = latestDetail ?: return
+        if (loadingOpEdit) return
+        val loadedOp = currentDetail.posts.firstOrNull { it.postNumber == 1 }
+        if (loadedOp != null) {
+            if (!loadedOp.canEdit) {
+                readerActionNotice = "主贴暂不可编辑"
+                return
+            }
+            editingPost = loadedOp
+            return
+        }
+        loadingOpEdit = true
+        scope.launch {
+            try {
+                val fetched = LinuxDoRepository.fetchTopicDetail(
+                    topicId = currentDetail.id,
+                    trackVisit = false,
+                    targetPostNumber = 1
+                )
+                if (latestDetail?.id != currentDetail.id) return@launch
+                val opPost = fetched.posts.firstOrNull { it.postNumber == 1 }
+                when {
+                    opPost == null -> readerActionNotice = "未能获取主贴内容，请稍后再试"
+                    !opPost.canEdit -> readerActionNotice = "主贴暂不可编辑"
+                    else -> editingPost = opPost
+                }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                readerActionNotice = error.message ?: "加载主贴失败，请稍后重试"
+            } finally {
+                loadingOpEdit = false
+            }
+        }
+    }
+
     fun openTopicReply() {
         if (!readerAuthorized) {
             onRequestLogin()
@@ -10740,6 +10898,32 @@ internal fun CommunityTopicReaderPane(
             ) {
                 val moreActionChipMod = Modifier
                     .pointerHoverIcon(PointerIcon.Hand)
+                if (canQuickEditMainPost) {
+                    Row(
+                        modifier = moreActionChipMod
+                            .testTag("op_quick_edit_menu_action")
+                            .clickable(enabled = !loadingOpEdit) {
+                                showTopMoreMenu = false
+                                triggerQuickEditMainPost()
+                            }
+                            .padding(horizontal = 5.dp, vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = LinDoIcons.Edit,
+                            contentDescription = null,
+                            modifier = Modifier.size(14.dp),
+                            tint = palette.brandGold
+                        )
+                        Text(
+                            text = if (loadingOpEdit) "加载主贴…" else "编辑主贴",
+                            fontSize = 12.2.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = palette.brandGold
+                        )
+                    }
+                }
                 if (detail?.archetype == "private_message" && isAuthorized) {
                     val isArchivedPm = detail.archived
                     Row(
@@ -12211,6 +12395,31 @@ internal fun CommunityTopicReaderPane(
                 }
 
                 Spacer(modifier = Modifier.width(8.dp))
+                if (canQuickEditMainPost) {
+                    Row(
+                        modifier = Modifier
+                            .heightIn(min = 38.dp)
+                            .clip(RoundedCornerShape(19.dp))
+                            .background(palette.subtleSurface.copy(alpha = 0.78f))
+                            .border(0.5.dp, palette.hairline, RoundedCornerShape(19.dp))
+                            .pointerHoverIcon(PointerIcon.Hand)
+                            .testTag("op_quick_edit_topic_button")
+                            .clickable(enabled = !loadingOpEdit) { triggerQuickEditMainPost() }
+                            .padding(horizontal = 12.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Icon(LinDoIcons.Edit, null, Modifier.size(14.dp), tint = palette.brandGold)
+                        Text(
+                            text = if (loadingOpEdit) "加载主贴…" else "编辑主贴",
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = palette.inkPrimary,
+                            maxLines = 1
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                }
                 floorCounter(Modifier)
             }
         }
@@ -12412,6 +12621,33 @@ internal fun CommunityTopicReaderPane(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                if (canQuickEditMainPost && !isDetailInitialLoading) {
+                    Row(
+                        modifier = Modifier
+                            .height(48.dp)
+                            .floatingGlass(palette)
+                            .clip(CircleShape)
+                            .testTag("op_quick_edit_topic_button")
+                            .clickable(enabled = !loadingOpEdit) { triggerQuickEditMainPost() }
+                            .padding(horizontal = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Icon(
+                            imageVector = LinDoIcons.Edit,
+                            contentDescription = "编辑主贴",
+                            modifier = Modifier.size(15.dp),
+                            tint = palette.brandGold
+                        )
+                        Text(
+                            text = if (loadingOpEdit) "加载…" else "编辑主贴",
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = palette.inkPrimary,
+                            maxLines = 1
+                        )
+                    }
+                }
                 floorCounter(Modifier.floatingGlass(palette))
                 if (!isDetailInitialLoading) {
                     if (isReplyLocked) {
@@ -15438,7 +15674,7 @@ internal fun CommunityMessagesScreen(
     notifListState: androidx.compose.foundation.lazy.LazyListState = rememberLazyListState(),
     pmListState: androidx.compose.foundation.lazy.LazyListState = rememberLazyListState(),
     onRequestLogin: () -> Unit,
-    onSelectTopicId: (Int, String, Int?) -> Unit,
+    onSelectTopicId: (Int, String, Int?, Boolean) -> Unit,
     onSelectMessageTopic: (TopicSummary) -> Unit,
     onInspectUser: (String) -> Unit = {},
     onInspectBadge: (GrantedBadge) -> Unit = {},
@@ -16047,7 +16283,15 @@ internal fun CommunityMessagesScreen(
                                     }
                                     val kind = DiscourseNotificationKind.fromCode(item.notificationType)
                                     when {
-                                        item.topicId > 0 -> onSelectTopicId(item.topicId, item.title, item.postNumber)
+                                        item.topicId > 0 -> {
+                                            val focusFooter = kind.focusesPostFooterOnJump && item.badgeId <= 0
+                                            onSelectTopicId(
+                                                item.topicId,
+                                                item.title,
+                                                item.postNumber?.takeIf { it > 0 } ?: if (focusFooter) 1 else null,
+                                                focusFooter
+                                            )
+                                        }
                                         item.badgeId > 0 -> onInspectBadge(
                                             GrantedBadge(
                                                 id = item.badgeId,
@@ -18102,6 +18346,9 @@ internal fun LinDoMarkdownWorkbench(
     validationError: Boolean = false,
     externalFocusRequester: FocusRequester? = null,
     fillAvailableHeight: Boolean = false,
+    dockAtBottom: Boolean = false,
+    bottomDockTrailingActions: (@Composable androidx.compose.foundation.layout.RowScope.() -> Unit)? = null,
+    previewBottomDockBar: (@Composable () -> Unit)? = null,
     modifier: Modifier = Modifier,
     forumContext: ForumComposerContext = ForumComposerContext(),
     onTemplateTitle: (String) -> Unit = {}
@@ -18394,53 +18641,52 @@ internal fun LinDoMarkdownWorkbench(
 
     val visibleHint = validationHint?.takeIf { validationError || tfv.text.isNotBlank() }
 
-    Column(
-        modifier = modifier.fillMaxWidth(),
-        verticalArrangement = if (fillAvailableHeight) Arrangement.Top else Arrangement.spacedBy(6.dp)
-    ) {
-        // 1. 顶部创作工具栏（位于输入框正上方，高频图标直达 + 右侧带图标「工具」抽屉触发器）
+    @Composable
+    fun renderToolbarRow() {
         if (activeViewMode == WorkbenchViewMode.SOURCE) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = 46.dp)
-                    .padding(horizontal = if (fillAvailableHeight) 8.dp else 0.dp),
+                    .testTag("composer_toolbar_dock")
+                    .heightIn(min = if (dockAtBottom) 50.dp else 46.dp)
+                    .background(if (dockAtBottom) palette.cardSurface else Color.Transparent)
+                    .padding(horizontal = if (dockAtBottom) 6.dp else if (fillAvailableHeight) 8.dp else 0.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Row(
                     modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    WorkbenchDockIconButton(LinDoIcons.Image, LinDoComposerCopy.TOOLBAR_IMAGE.text, isUploadingMedia, enabled && !isUploadingMedia) {
+                    WorkbenchDockIconButton(LinDoIcons.Image, LinDoComposerCopy.TOOLBAR_IMAGE.text, isUploadingMedia, enabled && !isUploadingMedia, compact = dockAtBottom) {
                         pickMedia("image/*")
                     }
-                    WorkbenchDockIconButton(LinDoIcons.Smile, LinDoComposerCopy.TOOLBAR_EMOJI.text, activeSubPanel == WorkbenchSubPanel.EMOJI, enabled) {
+                    WorkbenchDockIconButton(LinDoIcons.Smile, LinDoComposerCopy.TOOLBAR_EMOJI.text, activeSubPanel == WorkbenchSubPanel.EMOJI, enabled, compact = dockAtBottom) {
                         openDrawerPanel(WorkbenchSubPanel.EMOJI)
                     }
-                    WorkbenchDockIconButton(LinDoIcons.AtSign, LinDoComposerCopy.TOOLBAR_MENTION.text, activeSubPanel == WorkbenchSubPanel.MENTION, enabled) {
+                    WorkbenchDockIconButton(LinDoIcons.AtSign, LinDoComposerCopy.TOOLBAR_MENTION.text, activeSubPanel == WorkbenchSubPanel.MENTION, enabled, compact = dockAtBottom) {
                         openDrawerPanel(WorkbenchSubPanel.MENTION)
                     }
-                    WorkbenchDockIconButton(LinDoIcons.Link, LinDoComposerCopy.TOOLBAR_LINK.text, activeSubPanel == WorkbenchSubPanel.LINK, enabled) {
+                    WorkbenchDockIconButton(LinDoIcons.Link, LinDoComposerCopy.TOOLBAR_LINK.text, activeSubPanel == WorkbenchSubPanel.LINK, enabled, compact = dockAtBottom) {
                         openDrawerPanel(WorkbenchSubPanel.LINK)
                     }
-                    WorkbenchDockIconButton(LinDoIcons.Bold, LinDoComposerCopy.TOOLBAR_BOLD.text, false, enabled) {
+                    WorkbenchDockIconButton(LinDoIcons.Bold, LinDoComposerCopy.TOOLBAR_BOLD.text, false, enabled, compact = dockAtBottom) {
                         wrapSelection("**", "**")
                     }
-                    WorkbenchDockIconButton(LinDoIcons.Code, LinDoComposerCopy.TOOLBAR_CODE_BLOCK.text, activeSubPanel == WorkbenchSubPanel.CODE_LANG, enabled) {
+                    WorkbenchDockIconButton(LinDoIcons.Code, LinDoComposerCopy.TOOLBAR_CODE_BLOCK.text, activeSubPanel == WorkbenchSubPanel.CODE_LANG, enabled, compact = dockAtBottom) {
                         openDrawerPanel(WorkbenchSubPanel.CODE_LANG)
                     }
-                    WorkbenchDockIconButton(LinDoIcons.Undo, LinDoComposerCopy.TOOLBAR_UNDO.text, enabled = enabled && undoStack.isNotEmpty()) {
+                    WorkbenchDockIconButton(LinDoIcons.Undo, LinDoComposerCopy.TOOLBAR_UNDO.text, enabled = enabled && undoStack.isNotEmpty(), compact = dockAtBottom) {
                         val previous = undoStack.removeAt(undoStack.lastIndex)
                         redoStack.add(tfv)
                         updateTfv(previous, false)
                     }
-                    WorkbenchDockIconButton(LinDoIcons.Redo, LinDoComposerCopy.TOOLBAR_REDO.text, enabled = enabled && redoStack.isNotEmpty()) {
+                    WorkbenchDockIconButton(LinDoIcons.Redo, LinDoComposerCopy.TOOLBAR_REDO.text, enabled = enabled && redoStack.isNotEmpty(), compact = dockAtBottom) {
                         val next = redoStack.removeAt(redoStack.lastIndex)
                         undoStack.add(tfv)
                         updateTfv(next, false)
                     }
                 }
-                if (visibleHint != null) {
+                if (!dockAtBottom && visibleHint != null) {
                     Text(
                         visibleHint,
                         fontSize = 11.5.sp,
@@ -18459,44 +18705,63 @@ internal fun LinDoMarkdownWorkbench(
                     moreToolsActive -> palette.brandGold
                     else -> palette.inkSecondary
                 }
-                Row(
-                    modifier = Modifier
-                        .padding(horizontal = 2.dp)
-                        .height(42.dp)
-                        .pointerHoverIcon(PointerIcon.Hand)
-                        .clickable(enabled = enabled) {
-                            openDrawerPanel(WorkbenchSubPanel.MORE_TOOLS)
-                        }
-                        .padding(horizontal = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Icon(
-                        imageVector = LinDoIcons.AppsGrid,
-                        contentDescription = LinDoComposerCopy.TOOLBAR_MORE_TOOLS.text,
-                        modifier = Modifier.size(16.dp),
-                        tint = moreToolsFg
-                    )
-                    Text(
-                        text = LinDoComposerCopy.TOOLBAR_TOOLS_SHORT.text,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = moreToolsFg,
-                        maxLines = 1
-                    )
+                if (dockAtBottom) {
+                    WorkbenchDockIconButton(
+                        icon = LinDoIcons.AppsGrid,
+                        label = LinDoComposerCopy.TOOLBAR_MORE_TOOLS.text,
+                        active = moreToolsActive,
+                        enabled = enabled,
+                        compact = true
+                    ) {
+                        openDrawerPanel(WorkbenchSubPanel.MORE_TOOLS)
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier
+                            .padding(horizontal = 2.dp)
+                            .height(42.dp)
+                            .pointerHoverIcon(PointerIcon.Hand)
+                            .clickable(enabled = enabled) {
+                                openDrawerPanel(WorkbenchSubPanel.MORE_TOOLS)
+                            }
+                            .padding(horizontal = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = LinDoIcons.AppsGrid,
+                            contentDescription = LinDoComposerCopy.TOOLBAR_MORE_TOOLS.text,
+                            modifier = Modifier.size(16.dp),
+                            tint = moreToolsFg
+                        )
+                        Text(
+                            text = LinDoComposerCopy.TOOLBAR_TOOLS_SHORT.text,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = moreToolsFg,
+                            maxLines = 1
+                        )
+                    }
                 }
-                if (externalViewMode == null) {
-                    WorkbenchDockIconButton(LinDoIcons.Eye, LinDoCommonCopy.PREVIEW.text, enabled = enabled) {
+                if (bottomDockTrailingActions != null) {
+                    Box(
+                        modifier = Modifier
+                            .padding(horizontal = 4.dp)
+                            .width(0.6.dp)
+                            .height(20.dp)
+                            .background(palette.hairline)
+                    )
+                    bottomDockTrailingActions()
+                } else if (externalViewMode == null) {
+                    WorkbenchDockIconButton(LinDoIcons.Eye, LinDoCommonCopy.PREVIEW.text, enabled = enabled, compact = dockAtBottom) {
                         keyboardBeforePreview = imeVisible
                         internalViewMode = WorkbenchViewMode.PREVIEW
                         keyboard?.hide()
                     }
                 }
             }
-            HorizontalDivider(
-                thickness = if (validationError && fillAvailableHeight) 0.9.dp else 0.5.dp,
-                color = if (validationError && fillAvailableHeight) MaterialTheme.colorScheme.error.copy(alpha = 0.72f) else palette.hairline
-            )
+        } else if (previewBottomDockBar != null) {
+            previewBottomDockBar()
         } else if (externalViewMode == null) {
             Row(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
@@ -18505,6 +18770,32 @@ internal fun LinDoMarkdownWorkbench(
                 WorkbenchDockIconButton(LinDoIcons.Edit, LinDoCommonCopy.CONTINUE_EDIT.text) {
                     internalViewMode = WorkbenchViewMode.SOURCE
                 }
+            }
+        }
+    }
+
+    @Composable
+    fun renderAuxiliaryBars() {
+        // 校验 / 字数提示条（底部 Dock 模式时置于底栏上方，避免窄屏截断或挤占工具按钮）
+        if (dockAtBottom && activeViewMode == WorkbenchViewMode.SOURCE && visibleHint != null) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(
+                        if (validationError) MaterialTheme.colorScheme.error.copy(alpha = 0.08f)
+                        else palette.subtleSurface.copy(alpha = 0.55f)
+                    )
+                    .padding(horizontal = 14.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    visibleHint,
+                    fontSize = 12.sp,
+                    fontWeight = if (validationError) FontWeight.Medium else FontWeight.Normal,
+                    color = if (validationError) MaterialTheme.colorScheme.error else palette.inkSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
         }
 
@@ -18733,14 +19024,30 @@ internal fun LinDoMarkdownWorkbench(
                 }
             }
         }
+    }
 
-        // 4. 核心创作画布 / 实时 AST 预览区（顶部工具栏下方占据全部可用空间）
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = if (fillAvailableHeight) Arrangement.Top else Arrangement.spacedBy(6.dp)
+    ) {
         val canvasModifier = if (fillAvailableHeight) {
             Modifier.fillMaxWidth().weight(1f)
         } else {
             Modifier.fillMaxWidth().height(defaultEditorHeight)
         }
 
+        if (!dockAtBottom) {
+            renderToolbarRow()
+            if (activeViewMode == WorkbenchViewMode.SOURCE) {
+                HorizontalDivider(
+                    thickness = if (validationError && fillAvailableHeight) 0.9.dp else 0.5.dp,
+                    color = if (validationError && fillAvailableHeight) MaterialTheme.colorScheme.error.copy(alpha = 0.72f) else palette.hairline
+                )
+            }
+            renderAuxiliaryBars()
+        }
+
+        // 4. 核心创作画布 / 实时 AST 预览区
         when (activeViewMode) {
             WorkbenchViewMode.SOURCE -> {
                 WorkbenchSourceEditorBox(
@@ -18774,6 +19081,19 @@ internal fun LinDoMarkdownWorkbench(
                     modifier = canvasModifier
                 )
             }
+        }
+
+        if (dockAtBottom) {
+            renderAuxiliaryBars()
+            HorizontalDivider(
+                thickness = if (validationError && activeViewMode == WorkbenchViewMode.SOURCE && fillAvailableHeight) 0.9.dp else 0.5.dp,
+                color = if (validationError && activeViewMode == WorkbenchViewMode.SOURCE && fillAvailableHeight) {
+                    MaterialTheme.colorScheme.error.copy(alpha = 0.72f)
+                } else {
+                    palette.hairline
+                }
+            )
+            renderToolbarRow()
         }
     }
 
@@ -18852,6 +19172,7 @@ private fun WorkbenchDockIconButton(
     label: String,
     active: Boolean = false,
     enabled: Boolean = true,
+    compact: Boolean = false,
     onClick: () -> Unit
 ) {
     val palette = LocalPalette.current
@@ -18862,7 +19183,7 @@ private fun WorkbenchDockIconButton(
     }
     Box(
         modifier = Modifier
-            .size(42.dp)
+            .then(if (compact) Modifier.width(38.dp).height(40.dp) else Modifier.size(42.dp))
             .then(if (enabled) Modifier.pointerHoverIcon(PointerIcon.Hand) else Modifier)
             .clickable(enabled = enabled, onClick = onClick),
         contentAlignment = Alignment.Center
@@ -21390,7 +21711,7 @@ internal fun GlobalSearchModalSheet(
 private fun UserNotificationsSheet(
     globalUnreadCount: Int = 0,
     onDismiss: () -> Unit,
-    onSelectNotification: (Int, String, Int?) -> Unit,
+    onSelectNotification: (Int, String, Int?, Boolean) -> Unit,
     onInspectUser: (String) -> Unit = {},
     onInspectBadge: (GrantedBadge) -> Unit = {},
     onOpenPrivateMessages: () -> Unit = {},
@@ -21655,7 +21976,15 @@ private fun UserNotificationsSheet(
                                         )
                                     }
                                     when {
-                                        item.topicId > 0 -> onSelectNotification(item.topicId, item.title, item.postNumber)
+                                        item.topicId > 0 -> {
+                                            val focusFooter = kind.focusesPostFooterOnJump && item.badgeId <= 0
+                                            onSelectNotification(
+                                                item.topicId,
+                                                item.title,
+                                                item.postNumber?.takeIf { it > 0 } ?: if (focusFooter) 1 else null,
+                                                focusFooter
+                                            )
+                                        }
                                         item.badgeId > 0 -> onInspectBadge(
                                             GrantedBadge(
                                                 id = item.badgeId,
@@ -25003,7 +25332,7 @@ fun LinDoReadRegressionPreview(scene: String, cooked: String = "", onClose: () -
     when (DebugPreviewScene.fromKey(scene)) {
         DebugPreviewScene.SEARCH -> GlobalSearchModalSheet("linux", onClose, { _, _, _ -> })
         DebugPreviewScene.BOOKMARKS -> UserBookmarksSheet(UserApiKeyAuthManager.currentUser?.username.orEmpty(), onClose, { _, _, _ -> })
-        DebugPreviewScene.NOTIFICATIONS -> UserNotificationsSheet(onDismiss = onClose, onSelectNotification = { _, _, _ -> })
+        DebugPreviewScene.NOTIFICATIONS -> UserNotificationsSheet(onDismiss = onClose, onSelectNotification = { _, _, _, _ -> })
         DebugPreviewScene.DRAFTS -> UserCloudDraftsSheet(onClose, { _ -> })
         DebugPreviewScene.HISTORY -> UserReadHistorySheet(onClose, {})
         DebugPreviewScene.ACTIVITY -> UserActivitiesSheet(UserApiKeyAuthManager.currentUser?.username.orEmpty(), onClose, { _, _, _ -> })
