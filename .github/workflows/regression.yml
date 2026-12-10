@@ -29,10 +29,13 @@ jobs:
           node-version: "22"
           cache: pnpm
           cache-dependency-path: desktop-tauri/pnpm-lock.yaml
-      - run: pnpm --dir desktop-tauri install --frozen-lockfile
-      - run: pnpm --dir desktop-tauri tsc --noEmit
-      - run: pnpm --dir desktop-tauri build
-      - run: pnpm --dir desktop-tauri test --maxWorkers 2 --testTimeout 15000
+      - name: Install desktop frontend dependencies, typecheck, build & test
+        working-directory: desktop-tauri
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm exec tsc --noEmit
+          pnpm build
+          pnpm exec vitest run --maxWorkers 2 --testTimeout 15000
 
       - name: Install Linux WebKitGTK & BoringSSL dependencies for Rust tests
         if: runner.os == 'Linux'

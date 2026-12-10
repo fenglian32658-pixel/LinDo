@@ -222,7 +222,14 @@ def run_main_frontend_journey(port):
     timed_out = False
 
     def resolve_capture_in_js():
-        view.run_javascript("window.__lindoResolveCapture && window.__lindoResolveCapture()", None, None, None)
+        script = "window.__lindoResolveCapture && window.__lindoResolveCapture()"
+        try:
+            if hasattr(view, "evaluate_javascript"):
+                view.evaluate_javascript(script, -1, None, None, None, None, None)
+            else:
+                view.run_javascript(script, None, None, None)
+        except Exception:
+            pass
 
     def on_shot_snapshot(web_view, async_result, shot_name):
         try:
@@ -294,16 +301,20 @@ def capture_connect_before_screenshot(port):
     window.add(view)
     window.show_all()
     timed_out = False
+    closed = False
 
     def close_window(from_timeout=False):
-        nonlocal timed_out
+        nonlocal timed_out, closed
+        if closed:
+            return False
+        closed = True
         if from_timeout:
             timed_out = True
         window.destroy()
         Gtk.main_quit()
         return False
 
-    def on_snapshot(web_view, async_result):
+    def on_snapshot(web_view, async_result, _user_data=None):
         try:
             surface = web_view.get_snapshot_finish(async_result)
             save_surface_png(surface, "connect-before-no-fix.png")
@@ -313,11 +324,14 @@ def capture_connect_before_screenshot(port):
             close_window()
 
     def trigger_snapshot():
+        if closed:
+            return False
         view.get_snapshot(
             WebKit2.SnapshotRegion.VISIBLE,
             WebKit2.SnapshotOptions.NONE,
             None,
             on_snapshot,
+            None,
         )
         return False
 
