@@ -155,6 +155,28 @@ const DEFAULT_PREFS: UserPreferences = {
   echRoutingMode: "smart_auto",
 };
 
+function sanitizeSplitFraction(value: unknown): number {
+  const numeric = typeof value === "number" ? value : Number(value);
+  if (!Number.isFinite(numeric)) return DEFAULT_PREFS.splitFraction;
+  return Math.min(0.75, Math.max(0.24, numeric));
+}
+
+function normalizeUserPreferences(raw?: Partial<UserPreferences> | null): UserPreferences {
+  const merged: UserPreferences = { ...DEFAULT_PREFS };
+  if (raw && typeof raw === "object") {
+    for (const [key, val] of Object.entries(raw)) {
+      if (val !== undefined && val !== null) {
+        (merged as unknown as Record<string, unknown>)[key] = val;
+      }
+    }
+  }
+  merged.splitFraction = sanitizeSplitFraction(merged.splitFraction);
+  if (!Number.isFinite(merged.fontScale) || merged.fontScale <= 0) {
+    merged.fontScale = DEFAULT_PREFS.fontScale;
+  }
+  return merged;
+}
+
 function localReplySlot(req: ComposerLaunchRequest, drafts: Record<string, LocalDraftRecord>): string {
   const floor = req.replyToPostNumber ?? 0;
   const existing = Object.values(drafts)
@@ -787,7 +809,7 @@ export const App: React.FC = () => {
       setAuthStatusHint(null);
     }
     setSavedAccounts(boot.state.savedAccounts ?? []);
-    setPreferences(boot.state.preferences ?? DEFAULT_PREFS);
+    setPreferences(normalizeUserPreferences(boot.state.preferences));
     setReadFloors(boot.state.readFloors ?? {});
     setDrafts(boot.state.drafts ?? {});
     setPinnedTopics(normalizePinnedTopicList(boot.state.pinnedTopics ?? []));
@@ -3165,7 +3187,7 @@ export const App: React.FC = () => {
     if (!container || !leftEl) return;
     const startX = e.clientX;
     const rect = container.getBoundingClientRect();
-    let latestFraction = preferences.splitFraction;
+    let latestFraction = sanitizeSplitFraction(preferences.splitFraction);
     let engaged = false;
     let rafId = 0;
 
@@ -3804,8 +3826,9 @@ export const App: React.FC = () => {
               (() => {
                 const railWidthPx = platform === "macos" ? 76 : 72;
                 const workspaceWidthPx = Math.max(320, windowWidth - railWidthPx);
-                const splitFractionPct = Math.round(preferences.splitFraction * 1000) / 10;
-                const leftSplitPx = Math.max(320, Math.round(workspaceWidthPx * preferences.splitFraction));
+                const safeSplitFraction = sanitizeSplitFraction(preferences.splitFraction);
+                const splitFractionPct = Math.round(safeSplitFraction * 1000) / 10;
+                const leftSplitPx = Math.max(320, Math.round(workspaceWidthPx * safeSplitFraction));
                 const rightSplitPx = Math.max(360, workspaceWidthPx - leftSplitPx);
                 const centeredFeedMaxWidthPx = readerCollapsed ? 820 : Math.max(leftSplitPx, 820);
                 const lockLeftInnerWidth = !isDraggingSplit && (feedCollapsed || paneAnimKind === "feed");

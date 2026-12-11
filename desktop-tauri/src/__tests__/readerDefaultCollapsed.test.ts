@@ -22,7 +22,11 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-async function boot(autoOpenFirstTopic: boolean, width = 1440): Promise<HTMLDivElement> {
+async function boot(
+  autoOpenFirstTopic: boolean,
+  width = 1440,
+  prefsOverride?: Record<string, unknown>
+): Promise<HTMLDivElement> {
   vi.stubGlobal("IntersectionObserver", class {
     observe() {}
     unobserve() {}
@@ -42,7 +46,11 @@ async function boot(autoOpenFirstTopic: boolean, width = 1440): Promise<HTMLDivE
           isAuthorized: true,
           state: {
             currentUser: { username: "reader", userId: 7 },
-            preferences: { splitFraction: 0.42, autoOpenFirstTopic, enableAnimations: false },
+            preferences: prefsOverride ?? {
+              splitFraction: 0.42,
+              autoOpenFirstTopic,
+              enableAnimations: false,
+            },
           },
         };
       }
@@ -184,5 +192,27 @@ describe("Right reader pane defaults to collapsed when no topic is open (per spl
     expect(right).not.toBeNull();
     expect(right.dataset.collapsed).toBe("false");
     expect(el.querySelector<HTMLElement>('[data-pane="left"]')!.dataset.centered).toBe("false");
+  });
+
+  it("falls back to a valid splitFraction when bootstrapped with partial preferences missing splitFraction", async () => {
+    const el = await boot(false, 1440, {
+      appearance: "dark",
+      autoOpenFirstTopic: false,
+      enableAnimations: true,
+    });
+    const left = () => el.querySelector<HTMLElement>('[data-pane="left"]')!;
+    const right = () => el.querySelector<HTMLElement>('[data-pane="right"]')!;
+
+    expect(right().dataset.collapsed).toBe("true");
+    expect(left().style.width).toBe("100%");
+
+    await act(async () => {
+      el.querySelector<HTMLElement>('[data-topic-id="601"]')!.click();
+      await new Promise((r) => setTimeout(r, 60));
+    });
+
+    expect(right().dataset.collapsed).toBe("false");
+    expect(left().style.width).toBe("42%");
+    expect(left().style.width).not.toContain("NaN");
   });
 });
